@@ -5,7 +5,8 @@
 //!   and agent cursor are drawn;
 //! - a blurred composer panel at the bottom (ext-background-effect).
 //!
-//! Escape in the composer, or 30 seconds, quits.
+//! Escape, or SKYDIVE_PROTO_SECS seconds (30 by default), quits. The composer
+//! holds the keyboard while it is open.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,13 @@ use gpui::{
 };
 use gpui_platform::application;
 
-const LIFETIME: Duration = Duration::from_secs(30);
+fn lifetime() -> Duration {
+    let secs = std::env::var("SKYDIVE_PROTO_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    Duration::from_secs(secs)
+}
 const INK_SPEED: f32 = 600.0; // pixels per second along the stroke
 
 struct Overlay {
@@ -248,7 +255,9 @@ fn main() {
                     layer: Layer::Overlay,
                     anchor: Anchor::BOTTOM,
                     margin: Some((px(0.), px(0.), px(90.), px(0.))),
-                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                    // While the composer is open it owns the keyboard, like a launcher:
+                    // on-demand focus never reached it on niri, so Escape went nowhere.
+                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
                     ..Default::default()
                 },
                 size(px(680.), px(64.)),
@@ -264,7 +273,7 @@ fn main() {
         .detach_and_log_err(cx);
 
         cx.spawn(async move |cx| {
-            cx.background_executor().timer(LIFETIME).await;
+            cx.background_executor().timer(lifetime()).await;
             cx.update(|cx| cx.quit());
         })
         .detach();
