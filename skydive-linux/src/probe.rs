@@ -18,14 +18,21 @@ use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use serde_json::{Value, json};
 
-use crate::auth;
+use crate::{auth, executor, wl};
 
 pub struct Options {
     pub platform: String,
     pub say: Option<String>,
     pub duration: Duration,
     pub out_dir: PathBuf,
+    /// Stream the real screen of `WAYLAND_DISPLAY` instead of a test pattern.
+    pub screen: bool,
+    /// Execute the model's commands with virtual input devices.
+    pub execute: bool,
 }
+
+/// Size of the video the model sees; also its coordinate space.
+pub const VIDEO_SIZE: (u32, u32) = (1024, 640);
 
 const SIGNALING_URL: &str = "https://chatgpt.com/realtime/sd";
 const CLIENT_VERSION: &str = "26.1213.1002518";
@@ -45,7 +52,10 @@ fn event_id() -> String {
     format!("evt_{nanos:x}")
 }
 
-fn build_pipeline(audio_out: &std::path::Path) -> Result<(gst::Pipeline, gst::Element)> {
+fn build_pipeline(
+    audio_out: &std::path::Path,
+    screen: bool,
+) -> Result<(gst::Pipeline, gst::Element)> {
     let encoder = std::env::var("SKYDIVE_PROBE_VENC").unwrap_or_else(|_| {
         // x264enc streams drew a PLI every second and no model turn;
         // NVENC is decoded fine.
@@ -62,12 +72,22 @@ fn build_pipeline(audio_out: &std::path::Path) -> Result<(gst::Pipeline, gst::El
         Err(_) => "audiotestsrc is-live=true wave=silence".into(),
     };
     let fps = std::env::var("SKYDIVE_PROBE_FPS").unwrap_or_else(|_| "30".into());
+    let (vw, vh) = VIDEO_SIZE;
+    let video = if screen {
+        format!(
+            "appsrc name=screen is-live=true format=time do-timestamp=true \
+               ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale \
+               ! video/x-raw,width={vw},height={vh}"
+        )
+    } else {
+        format!("videotestsrc is-live=true pattern=ball ! video/x-raw,width={vw},height={vh},framerate={fps}/1")
+    };
     let description = format!(
         "webrtcbin name=rtc bundle-policy=max-bundle \
          {audio} ! audioconvert ! audioresample \
            ! audio/x-raw,rate=48000,channels=2 ! opusenc ! rtpopuspay pt=111 \
            ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111 ! rtc. \
-         videotestsrc is-live=true pattern=ball ! video/x-raw,width=1024,height=640,framerate={fps}/1 \
+         {video} \
            ! videoconvert ! {encoder} \
            ! video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 pt=102 aggregate-mode=zero-latency \
            ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000,packetization-mode=(string)1 \
@@ -121,7 +141,7 @@ pub fn run(options: Options) -> Result<()> {
     let credentials = auth::credentials().context("getting ChatGPT credentials")?;
     eprintln!("probe: signed in, account {}…", &credentials.account_id[..8]);
 
-    let (pipeline, rtc) = build_pipeline(&audio_path)?;
+    let (pipeline, rtc) = build_pipeline(&audio_path, options.screen)?;
     let (tx, rx) = mpsc::channel::<Event>();
 
     // webrtcbin hands out data channels only once it is at least READY.
@@ -204,6 +224,32 @@ pub fn run(options: Options) -> Result<()> {
     }
 
     pipeline.set_state(gst::State::Playing)?;
+
+    if options.screen {
+        let appsrc = pipeline
+            .by_name("screen")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        std::thread::spawn(move || {
+            if let Err(err) = stream_screen(&appsrc) {
+                eprintln!("probe: screen capture stopped: {err:#}");
+            }
+        });
+    }
+
+    let (job_tx, report_rx) = if options.execute {
+        let (job_tx, job_rx) = mpsc::channel::<executor::Job>();
+        let (report_tx, report_rx) = mpsc::channel::<executor::Report>();
+        std::thread::spawn(move || {
+            if let Err(err) = executor::run(VIDEO_SIZE, job_rx, report_tx) {
+                eprintln!("probe: executor stopped: {err:#}");
+            }
+        });
+        (Some(job_tx), Some(report_rx))
+    } else {
+        (None, None)
+    };
 
     // The screen goes one way: make the video transceiver send-only.
     for index in 0.. {
@@ -291,7 +337,32 @@ pub fn run(options: Options) -> Result<()> {
                         eprintln!("probe: <- session.closed");
                         closing = true;
                     }
-                    other => eprintln!("probe: <- {other}"),
+                    "computer.commands" => {
+                        for update in parsed["updates"].as_array().into_iter().flatten() {
+                            let op = update["op"].as_str().unwrap_or("");
+                            let command = &update["command"];
+                            eprintln!(
+                                "probe: <- {op} {}",
+                                serde_json::to_string(if command.is_null() { update } else { command })?
+                                    .chars()
+                                    .take(200)
+                                    .collect::<String>()
+                            );
+                            if op != "ready" {
+                                continue;
+                            }
+                            if command["type"] == "computer.hangup" {
+                                closing = true;
+                            }
+                            if let Some(job_tx) = &job_tx {
+                                let _ = job_tx.send(executor::Job {
+                                    command_id: update["command_id"].as_str().unwrap_or("").to_string(),
+                                    command: command.clone(),
+                                });
+                            }
+                        }
+                    }
+                    other => eprintln!("probe: <- {other} {}", text.chars().take(300).collect::<String>()),
                 }
             }
             Some(Event::ChannelClosed) => {
@@ -299,6 +370,19 @@ pub fn run(options: Options) -> Result<()> {
                 break;
             }
             None => {}
+        }
+
+        if let Some(report_rx) = &report_rx {
+            while let Ok(report) = report_rx.try_recv() {
+                let message = json!({
+                    "type": "computer.command.results",
+                    "event_id": event_id(),
+                    "results": [report.to_result()],
+                    "held_modifiers": report.held_modifiers,
+                });
+                channel.send_string(Some(&message.to_string()));
+                writeln!(log, "{}", json!({ "dir": "out", "msg": message }))?;
+            }
         }
 
         let elapsed_open = opened_at.map(|t| t.elapsed()).unwrap_or_default();
@@ -323,6 +407,45 @@ pub fn run(options: Options) -> Result<()> {
     pipeline.set_state(gst::State::Null)?;
     eprintln!("probe: voice {}", audio_path.display());
     Ok(())
+}
+
+/// Push frames of the first Wayland output into the video branch, ~30 fps.
+fn stream_screen(appsrc: &gstreamer_app::AppSrc) -> Result<()> {
+    let mut capturer = wl::Capturer::connect()?;
+    let mut caps_set = false;
+    let period = Duration::from_millis(33);
+    loop {
+        let started = Instant::now();
+        let frame = capturer.capture()?;
+        if !caps_set {
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", frame.gst_format)
+                .field("width", frame.width as i32)
+                .field("height", frame.height as i32)
+                .field("framerate", gst::Fraction::new(30, 1))
+                .build();
+            appsrc.set_caps(Some(&caps));
+            eprintln!("probe: capturing {}x{} {}", frame.width, frame.height, frame.gst_format);
+            caps_set = true;
+        }
+        // Rows must be tightly packed for these caps.
+        let row = frame.width as usize * 4;
+        let data = if frame.stride as usize == row {
+            frame.data
+        } else {
+            frame
+                .data
+                .chunks(frame.stride as usize)
+                .flat_map(|r| r[..row].to_vec())
+                .collect()
+        };
+        if appsrc.push_buffer(gst::Buffer::from_slice(data)).is_err() {
+            return Ok(());
+        }
+        if let Some(rest) = period.checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
+    }
 }
 
 /// Print what actually flowed: RTP counters and the ICE pair.

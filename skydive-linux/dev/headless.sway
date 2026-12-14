@@ -1,0 +1,9 @@
+# Invisible test desktop for the Skydive helper: no includes, so nothing here
+# touches the systemd user environment the way /etc/sway/config.d does.
+output HEADLESS-1 resolution 1920x1200 position 0 0 scale 1
+default_border pixel 2
+focus_follows_mouse no
+seat seat0 fallback true
+# No terminal: the model must not get a shell on the real machine.
+exec nix run nixpkgs#gnome-calculator
+exec nix run nixpkgs#mousepad
