@@ -86,7 +86,7 @@ fn build_pipeline(
     // the encoder fed.
     let video = if let Some((fd, node)) = screen {
         format!(
-            "pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=100 \
+            "pipewiresrc name=capture fd={fd} path={node} do-timestamp=true keepalive-time=100 \
                ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale \
                ! video/x-raw,width={vw},height={vh} ! videorate ! video/x-raw,framerate=30/1 \
                ! tee name=seen \
@@ -100,6 +100,7 @@ fn build_pipeline(
             "videotestsrc is-live=true pattern=ball ! video/x-raw,width={vw},height={vh},framerate={fps}/1"
         )
     };
+    let abs_capture_time = crate::abs_capture_time::URI;
     let description = format!(
         "webrtcbin name=rtc bundle-policy=max-bundle \
          {audio} ! audioconvert ! audioresample \
@@ -108,13 +109,16 @@ fn build_pipeline(
          {video} \
            ! videoconvert ! {encoder} \
            ! video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 pt=102 aggregate-mode=zero-latency \
-           ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000,packetization-mode=(string)1 \
+           ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000,packetization-mode=(string)1,extmap-1=(string){abs_capture_time} \
            ! rtc."
     );
     let pipeline = gst::parse::launch(&description)?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
     let rtc = pipeline.by_name("rtc").unwrap();
+    if let Some(capture) = pipeline.by_name("capture") {
+        crate::abs_capture_time::stamp_captures(&capture.static_pad("src").unwrap());
+    }
 
     // Incoming voice: depayload and keep it as Ogg/Opus for listening later.
     let pipeline_weak = pipeline.downgrade();
@@ -154,6 +158,7 @@ fn build_pipeline(
 
 pub fn run(options: Options) -> Result<()> {
     gst::init()?;
+    crate::abs_capture_time::register()?;
     std::fs::create_dir_all(&options.out_dir)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let log_path = options.out_dir.join(format!("probe-{stamp}.jsonl"));
@@ -509,7 +514,7 @@ fn signal(
         "session": {
             "type": "skydive",
             "context": format!("Screen {vw}×{vh}.\nDefault save folder: \"~/Documents/Skydive\""),
-            "frame_telemetry": false,
+            "frame_telemetry": true,
             "input": [],
             "computer": {
                 "platform": platform,

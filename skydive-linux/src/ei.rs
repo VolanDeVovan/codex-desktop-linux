@@ -91,12 +91,15 @@ fn keysym_name(name: &str) -> Option<&'static str> {
     })
 }
 
+/// `held_modifiers` names. The server takes the macOS names on every
+/// platform profile ("alt" and "win" are rejected), so Alt is `option` and
+/// Super is `cmd`.
 fn modifier_name(keysym: xkb::Keysym) -> Option<&'static str> {
     match keysym {
         xkb::Keysym::Control_L | xkb::Keysym::Control_R => Some("ctrl"),
-        xkb::Keysym::Alt_L | xkb::Keysym::Alt_R => Some("alt"),
+        xkb::Keysym::Alt_L | xkb::Keysym::Alt_R => Some("option"),
         xkb::Keysym::Shift_L | xkb::Keysym::Shift_R => Some("shift"),
-        xkb::Keysym::Super_L | xkb::Keysym::Super_R => Some("win"),
+        xkb::Keysym::Super_L | xkb::Keysym::Super_R => Some("cmd"),
         _ => None,
     }
 }

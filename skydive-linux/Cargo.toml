@@ -25,6 +25,7 @@ rustix = { version = "1", features = ["event"] }
 xkbcommon = "0.8"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
+gstreamer-rtp = { version = "0.24", features = ["v1_24"] }
 
 [patch.crates-io]
 # Recommended by the GPUI README: bounded idle callbacks on Linux, and an EGL
