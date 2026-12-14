@@ -64,8 +64,7 @@ fn main() -> Result<()> {
 /// Open the portal session, move the pointer across the shared monitor and
 /// type a word: proves capture and input without the server.
 fn portal_check() -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    let desktop = runtime.block_on(portal::open())?;
+    let desktop = portal::open()?;
     println!(
         "portal: node {} size {}x{}",
         desktop.node_id, desktop.size.0, desktop.size.1
@@ -79,6 +78,9 @@ fn portal_check() -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     input.type_text("12*7=")?;
+    // Text outside the layout goes through the clipboard.
+    desktop.paster().set_text("Привет, ü ✓")?;
+    println!("portal: clipboard set");
     input.pump(Duration::from_millis(300))?;
     println!("portal: input sent");
     Ok(())

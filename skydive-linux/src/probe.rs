@@ -167,11 +167,9 @@ pub fn run(options: Options) -> Result<()> {
         &credentials.account_id[..8]
     );
 
-    // The portal session (and the runtime its D-Bus proxies live on) must
-    // outlive the pipeline.
-    let runtime = tokio::runtime::Runtime::new()?;
+    // The portal session must outlive the pipeline.
     let desktop = if options.screen {
-        let desktop = runtime.block_on(portal::open())?;
+        let desktop = portal::open()?;
         eprintln!(
             "probe: portal shares node {} ({}x{})",
             desktop.node_id, desktop.size.0, desktop.size.1
@@ -271,10 +269,11 @@ pub fn run(options: Options) -> Result<()> {
 
     let (job_tx, report_rx) = if let (true, Some(desktop)) = (options.execute, &desktop) {
         let eis_fd = desktop.eis_fd.try_clone()?;
+        let paster = desktop.paster();
         let (job_tx, job_rx) = mpsc::channel::<executor::Job>();
         let (report_tx, report_rx) = mpsc::channel::<executor::Report>();
         std::thread::spawn(move || {
-            if let Err(err) = executor::run(eis_fd, video, job_rx, report_tx) {
+            if let Err(err) = executor::run(eis_fd, paster, video, job_rx, report_tx) {
                 eprintln!("probe: executor stopped: {err:#}");
             }
         });
@@ -451,7 +450,6 @@ pub fn run(options: Options) -> Result<()> {
     std::thread::sleep(Duration::from_millis(300));
     pipeline.set_state(gst::State::Null)?;
     drop(desktop);
-    drop(runtime);
     eprintln!("probe: voice {}", audio_path.display());
     Ok(())
 }

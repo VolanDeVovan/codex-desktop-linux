@@ -419,6 +419,31 @@ impl EiInput {
         Ok(())
     }
 
+    /// Whether every character of `text` is in the keyboard layout.
+    pub fn can_type(&mut self, text: &str) -> bool {
+        text.chars()
+            .all(|c| self.key_pos(keysym_for_char(c)).is_some())
+    }
+
+    /// Press keys named like the model names them ("ctrl", "v") together.
+    pub fn chord(&mut self, keys: &[&str]) -> Result<()> {
+        let mut codes = Vec::new();
+        for key in keys {
+            let keysym = keysym_for_key(key).ok_or_else(|| anyhow!("unknown key {key}"))?;
+            let pos = self
+                .key_pos(keysym)
+                .ok_or_else(|| anyhow!("{key} is not in the keyboard layout"))?;
+            codes.push(pos.code);
+        }
+        for code in &codes {
+            self.send_key(*code, true)?;
+        }
+        for code in codes.iter().rev() {
+            self.send_key(*code, false)?;
+        }
+        Ok(())
+    }
+
     /// Type text; every character must exist in the layout.
     pub fn type_text(&mut self, text: &str) -> Result<()> {
         let missing: String = text

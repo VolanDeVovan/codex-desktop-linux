@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::ei::{EiInput as Input, keysym_for_char, keysym_for_key};
+use crate::portal::Paster;
 
 pub struct Job {
     pub command_id: String,
@@ -58,7 +59,7 @@ fn coordinate(value: &Value, current: f64) -> Option<f64> {
         .map(|n| current + n)
 }
 
-fn execute(input: &mut Input, command: &Value) -> Result<&'static str> {
+fn execute(input: &mut Input, paster: &Paster, command: &Value) -> Result<&'static str> {
     let kind = command["type"].as_str().unwrap_or("");
     match kind {
         "computer.move" => {
@@ -100,7 +101,15 @@ fn execute(input: &mut Input, command: &Value) -> Result<&'static str> {
             let text = command["text"]
                 .as_str()
                 .ok_or_else(|| anyhow!("text without text"))?;
-            input.type_text(text)?;
+            if input.can_type(text) {
+                input.type_text(text)?;
+            } else {
+                // Characters outside the layout: paste through the portal's
+                // clipboard.
+                paster.set_text(text)?;
+                std::thread::sleep(Duration::from_millis(50));
+                input.chord(&["ctrl", "v"])?;
+            }
         }
         "computer.scroll" => {
             let dy = command["dy"]
@@ -131,6 +140,7 @@ fn execute(input: &mut Input, command: &Value) -> Result<&'static str> {
 /// libei connection serviced in between.
 pub fn run(
     eis_fd: OwnedFd,
+    paster: Paster,
     extent: (u32, u32),
     jobs: Receiver<Job>,
     reports: Sender<Report>,
@@ -145,7 +155,7 @@ pub fn run(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let (status, error) = match execute(&mut input, &job.command) {
+        let (status, error) = match execute(&mut input, &paster, &job.command) {
             Ok(status) => (status, None),
             Err(err) => ("failed", Some(err.to_string())),
         };

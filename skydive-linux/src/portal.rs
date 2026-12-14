@@ -1,21 +1,32 @@
 //! One xdg-desktop-portal session that both shares a monitor (ScreenCast)
 //! and accepts input (RemoteDesktop): one permission dialog, then a restore
-//! token so later sessions start without it.
+//! token so later sessions start without it. The same session owns the
+//! clipboard, which is how text outside the keyboard layout gets in.
 
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
+use ashpd::desktop::clipboard::{Clipboard, RequestClipboardOptions, SetSelectionOptions};
 use ashpd::desktop::remote_desktop::{
     ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
+use futures_util::StreamExt;
+
+const TEXT_MIME_TYPES: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 
 pub struct DesktopSession {
-    // Dropping the session closes it; keep the proxies alive with it.
+    // Dropping the session closes it; keep the proxies and the runtime that
+    // drives them alive with it.
     _remote: RemoteDesktop,
-    _session: Session<RemoteDesktop>,
+    _session: Arc<Session<RemoteDesktop>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    clipboard: Arc<Clipboard>,
+    clipboard_text: Arc<Mutex<String>>,
     /// PipeWire remote with access to the shared monitor.
     pub pipewire_fd: OwnedFd,
     pub node_id: u32,
@@ -34,7 +45,49 @@ fn token_path() -> PathBuf {
     base.join("codex-skydive-linux/portal-restore-token")
 }
 
-pub async fn open() -> Result<DesktopSession> {
+/// Puts text on the clipboard of the portal session; cheap to clone and
+/// usable from any thread.
+#[derive(Clone)]
+pub struct Paster {
+    runtime: Arc<tokio::runtime::Runtime>,
+    session: Arc<Session<RemoteDesktop>>,
+    clipboard: Arc<Clipboard>,
+    text: Arc<Mutex<String>>,
+}
+
+impl Paster {
+    /// Offer `text` as the clipboard selection; the compositor fetches it
+    /// when something pastes.
+    pub fn set_text(&self, text: &str) -> Result<()> {
+        *self.text.lock().unwrap() = text.to_owned();
+        self.runtime
+            .block_on(self.clipboard.set_selection(
+                &self.session,
+                SetSelectionOptions::default().set_mime_types(TEXT_MIME_TYPES),
+            ))
+            .context("Clipboard.SetSelection")
+    }
+}
+
+impl DesktopSession {
+    pub fn paster(&self) -> Paster {
+        Paster {
+            runtime: self.runtime.clone(),
+            session: self._session.clone(),
+            clipboard: self.clipboard.clone(),
+            text: self.clipboard_text.clone(),
+        }
+    }
+}
+
+/// Open the session; shows the portal dialog unless a stored restore token
+/// is still valid.
+pub fn open() -> Result<DesktopSession> {
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    runtime.clone().block_on(open_async(runtime))
+}
+
+async fn open_async(runtime: Arc<tokio::runtime::Runtime>) -> Result<DesktopSession> {
     let token_file = token_path();
     let token = std::fs::read_to_string(&token_file).ok();
 
@@ -44,6 +97,9 @@ pub async fn open() -> Result<DesktopSession> {
     let screencast = Screencast::new()
         .await
         .context("no ScreenCast portal on this desktop")?;
+    let clipboard = Clipboard::new()
+        .await
+        .context("no Clipboard portal on this desktop")?;
     let session = remote
         .create_session(CreateSessionOptions::default())
         .await
@@ -72,12 +128,20 @@ pub async fn open() -> Result<DesktopSession> {
         .response()
         .context("ScreenCast.SelectSources")?;
 
+    clipboard
+        .request(&session, RequestClipboardOptions::default())
+        .await
+        .context("Clipboard.RequestClipboard")?;
+
     let selected = remote
         .start(&session, None, StartOptions::default())
         .await?
         .response()
         .context("the user declined screen sharing and remote control")?;
 
+    if !selected.is_clipboard_enabled() {
+        return Err(anyhow!("the portal did not grant the clipboard"));
+    }
     if let Some(new_token) = selected.restore_token() {
         if let Some(dir) = token_file.parent() {
             std::fs::create_dir_all(dir)?;
@@ -103,9 +167,53 @@ pub async fn open() -> Result<DesktopSession> {
         .await
         .context("RemoteDesktop.ConnectToEIS")?;
 
+    // Answer paste requests with the current text. Subscribed before
+    // returning, so no request is missed.
+    let clipboard = Arc::new(clipboard);
+    let clipboard_text = Arc::new(Mutex::new(String::new()));
+    let session = Arc::new(session);
+    let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
+    {
+        let clipboard = clipboard.clone();
+        let text = clipboard_text.clone();
+        let session = session.clone();
+        runtime.spawn(async move {
+            let transfers = clipboard
+                .receive_selection_transfer::<RemoteDesktop>()
+                .await;
+            let mut transfers = match transfers {
+                Ok(stream) => {
+                    let _ = subscribed_tx.send(Ok(()));
+                    Box::pin(stream)
+                }
+                Err(err) => {
+                    let _ = subscribed_tx.send(Err(err));
+                    return;
+                }
+            };
+            while let Some((_, _mime, serial)) = transfers.next().await {
+                let bytes = text.lock().unwrap().clone().into_bytes();
+                let ok = match clipboard.selection_write(&session, serial).await {
+                    Ok(fd) => {
+                        let fd: OwnedFd = fd.into();
+                        std::fs::File::from(fd).write_all(&bytes).is_ok()
+                    }
+                    Err(_) => false,
+                };
+                let _ = clipboard.selection_write_done(&session, serial, ok).await;
+            }
+        });
+    }
+    subscribed_rx
+        .await?
+        .context("Clipboard.SelectionTransfer")?;
+
     Ok(DesktopSession {
         _remote: remote,
         _session: session,
+        runtime,
+        clipboard,
+        clipboard_text,
         pipewire_fd,
         node_id,
         size,

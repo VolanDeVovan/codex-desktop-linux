@@ -18,13 +18,16 @@ start() {
     echo "$state/env"
     return
   fi
-  rm -rf "$state"
-  mkdir -p "$state/data" "$state/config"
-  local mutter portal gnome_portal app
+  # Portal permissions and restore tokens of the test session live here
+  # and survive restarts; the user's own are not touched.
+  rm -f "$state/env" "$state/pid"
+  mkdir -p "$state/data" "$state/state"
+  local mutter portal gnome_portal calculator editor
   mutter="$(pkg mutter)"
   portal="$(pkg xdg-desktop-portal)"
   gnome_portal="$(pkg xdg-desktop-portal-gnome)"
-  app="$(pkg gnome-calculator)"
+  calculator="$(pkg gnome-calculator)"
+  editor="$(pkg gnome-text-editor)"
 
   cat >"$state/session.sh" <<EOF
 set -u
@@ -40,13 +43,16 @@ XDG_DATA_HOME="$state/data" $portal/libexec/xdg-permission-store --replace >"$st
 $gnome_portal/libexec/xdg-desktop-portal-gnome --replace >"$state/portal-gnome.log" 2>&1 &
 sleep 1
 $portal/libexec/xdg-desktop-portal --replace >"$state/portal.log" 2>&1 &
-$app/bin/gnome-calculator >"$state/app.log" 2>&1 &
+$editor/bin/gnome-text-editor --ignore-session --standalone >"$state/editor.log" 2>&1 &
+sleep 1
+$calculator/bin/gnome-calculator >"$state/calculator.log" 2>&1 &
 cat >"$state/env" <<ENV
 export DBUS_SESSION_BUS_ADDRESS='\$DBUS_SESSION_BUS_ADDRESS'
 export WAYLAND_DISPLAY=$display
 export XDG_CURRENT_DESKTOP=GNOME
 export XDG_SESSION_TYPE=wayland
 export GSETTINGS_BACKEND=memory
+export XDG_STATE_HOME=$state/state
 unset DISPLAY
 ENV
 wait
