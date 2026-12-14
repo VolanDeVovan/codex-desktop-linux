@@ -1,0 +1,21 @@
+[package]
+name = "codex-skydive-linux"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[[bin]]
+name = "codex-skydive-linux"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
+
+[patch.crates-io]
+# Recommended by the GPUI README: bounded idle callbacks on Linux, and an EGL
+# error instead of a panic on drivers that report EGL_SUCCESS after a failure.
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
