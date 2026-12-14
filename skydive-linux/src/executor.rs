@@ -1,13 +1,14 @@
-//! Runs `computer.*` commands from the model against the Wayland input
-//! devices, one at a time, and reports each result.
+//! Runs `computer.*` commands from the model through libei, one at a time,
+//! and reports each result.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::os::fd::OwnedFd;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use crate::wl::{Input, keysym_for_char, keysym_for_key};
+use crate::ei::{EiInput as Input, keysym_for_char, keysym_for_key};
 
 pub struct Job {
     pub command_id: String,
@@ -85,14 +86,14 @@ fn execute(input: &mut Input, command: &Value) -> Result<&'static str> {
             } else {
                 return Err(anyhow!("press without key or character"));
             };
-            input.press(&keysym)?;
+            input.press(keysym)?;
         }
         "computer.hold" => {
             let key = command["key"]
                 .as_str()
                 .ok_or_else(|| anyhow!("hold without key"))?;
             let keysym = keysym_for_key(key).ok_or_else(|| anyhow!("unknown key {key}"))?;
-            input.hold(&keysym)?;
+            input.hold(keysym)?;
         }
         "computer.release" => input.release_all()?,
         "computer.text" => {
@@ -117,8 +118,8 @@ fn execute(input: &mut Input, command: &Value) -> Result<&'static str> {
             std::thread::sleep(Duration::from_millis(ms));
         }
         // Drawn by the overlay, not by the input devices.
-        "computer.label" | "computer.box" | "computer.line" | "computer.rect"
-        | "computer.fill" | "computer.clear" => {}
+        "computer.label" | "computer.box" | "computer.line" | "computer.rect" | "computer.fill"
+        | "computer.clear" => {}
         "computer.stop" | "computer.hangup" => {}
         "computer.hotkey" => return Err(anyhow!("no symbolic hotkeys on this platform")),
         other => return Err(anyhow!("unsupported command {other}")),
@@ -126,10 +127,24 @@ fn execute(input: &mut Input, command: &Value) -> Result<&'static str> {
     Ok("succeeded")
 }
 
-/// Executor thread: takes jobs until the sender is dropped.
-pub fn run(extent: (u32, u32), jobs: Receiver<Job>, reports: Sender<Report>) -> Result<()> {
-    let mut input = Input::connect(extent)?;
-    for job in jobs {
+/// Executor thread: takes jobs until the sender is dropped, and keeps the
+/// libei connection serviced in between.
+pub fn run(
+    eis_fd: OwnedFd,
+    extent: (u32, u32),
+    jobs: Receiver<Job>,
+    reports: Sender<Report>,
+) -> Result<()> {
+    let mut input = Input::connect(eis_fd, extent)?;
+    loop {
+        let job = match jobs.recv_timeout(Duration::from_millis(50)) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                input.pump(Duration::ZERO)?;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let (status, error) = match execute(&mut input, &job.command) {
             Ok(status) => (status, None),
             Err(err) => ("failed", Some(err.to_string())),

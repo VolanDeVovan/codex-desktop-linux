@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, Context, Corners, FocusHandle, Hsla, KeyDownEvent, LineCap, LineJoin, PathBuilder,
     PathStyle, Pixels, Point, Size, StrokeOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, canvas, div, hsla, layer_shell::*, point,
-    prelude::*, px, rgba, size,
+    WindowBounds, WindowKind, WindowOptions, canvas, div, hsla, layer_shell::*, point, prelude::*,
+    px, rgba, size,
 };
 use gpui_platform::application;
 
@@ -155,7 +155,12 @@ impl Render for Overlay {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(div().text_size(px(30.)).text_color(rgba(0xffffffff)).child("Skydive overlay"))
+                    .child(
+                        div()
+                            .text_size(px(30.))
+                            .text_color(rgba(0xffffffff))
+                            .child("Skydive overlay"),
+                    )
                     .child(
                         div()
                             .text_size(px(18.))

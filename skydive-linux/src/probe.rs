@@ -18,21 +18,29 @@ use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use serde_json::{Value, json};
 
-use crate::{auth, executor, wl};
+use crate::{auth, executor, portal};
 
 pub struct Options {
     pub platform: String,
     pub say: Option<String>,
     pub duration: Duration,
     pub out_dir: PathBuf,
-    /// Stream the real screen of `WAYLAND_DISPLAY` instead of a test pattern.
+    /// Share a monitor and take input through the desktop portals instead
+    /// of a test pattern.
     pub screen: bool,
-    /// Execute the model's commands with virtual input devices.
+    /// Execute the model's commands (needs `screen`).
     pub execute: bool,
 }
 
-/// Size of the video the model sees; also its coordinate space.
-pub const VIDEO_SIZE: (u32, u32) = (1024, 640);
+/// Width of the video the model sees; the height follows the monitor.
+const VIDEO_WIDTH: u32 = 1024;
+
+/// Video size for a monitor: 1024 wide, same aspect, even height.
+fn video_size(monitor: (u32, u32)) -> (u32, u32) {
+    let height =
+        (VIDEO_WIDTH as f64 * monitor.1 as f64 / monitor.0 as f64 / 2.0).round() as u32 * 2;
+    (VIDEO_WIDTH, height)
+}
 
 const SIGNALING_URL: &str = "https://chatgpt.com/realtime/sd";
 const CLIENT_VERSION: &str = "26.1213.1002518";
@@ -54,7 +62,9 @@ fn event_id() -> String {
 
 fn build_pipeline(
     audio_out: &std::path::Path,
-    screen: bool,
+    snapshots: &std::path::Path,
+    screen: Option<(i32, u32)>,
+    (vw, vh): (u32, u32),
 ) -> Result<(gst::Pipeline, gst::Element)> {
     let encoder = std::env::var("SKYDIVE_PROBE_VENC").unwrap_or_else(|_| {
         // x264enc streams drew a PLI every second and no model turn;
@@ -72,15 +82,23 @@ fn build_pipeline(
         Err(_) => "audiotestsrc is-live=true wave=silence".into(),
     };
     let fps = std::env::var("SKYDIVE_PROBE_FPS").unwrap_or_else(|_| "30".into());
-    let (vw, vh) = VIDEO_SIZE;
-    let video = if screen {
+    // pipewiresrc repeats the last frame (keepalive) so a still screen keeps
+    // the encoder fed.
+    let video = if let Some((fd, node)) = screen {
         format!(
-            "appsrc name=screen is-live=true format=time do-timestamp=true \
+            "pipewiresrc fd={fd} path={node} do-timestamp=true keepalive-time=100 \
                ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale \
-               ! video/x-raw,width={vw},height={vh}"
+               ! video/x-raw,width={vw},height={vh} ! videorate ! video/x-raw,framerate=30/1 \
+               ! tee name=seen \
+             seen. ! queue leaky=downstream ! videorate ! video/x-raw,framerate=1/2 ! videoconvert \
+               ! pngenc ! multifilesink location={}/screen-%04d.png \
+             seen. ! queue",
+            snapshots.display()
         )
     } else {
-        format!("videotestsrc is-live=true pattern=ball ! video/x-raw,width={vw},height={vh},framerate={fps}/1")
+        format!(
+            "videotestsrc is-live=true pattern=ball ! video/x-raw,width={vw},height={vh},framerate={fps}/1"
+        )
     };
     let description = format!(
         "webrtcbin name=rtc bundle-policy=max-bundle \
@@ -102,11 +120,16 @@ fn build_pipeline(
     let pipeline_weak = pipeline.downgrade();
     let audio_out = audio_out.to_path_buf();
     rtc.connect_pad_added(move |_, pad| {
-        let Some(pipeline) = pipeline_weak.upgrade() else { return };
+        let Some(pipeline) = pipeline_weak.upgrade() else {
+            return;
+        };
         if pad.direction() != gst::PadDirection::Src {
             return;
         }
-        let caps = pad.current_caps().map(|c| c.to_string()).unwrap_or_default();
+        let caps = pad
+            .current_caps()
+            .map(|c| c.to_string())
+            .unwrap_or_default();
         eprintln!("probe: incoming stream {caps}");
         let sink = if caps.contains("OPUS") {
             let bin = gst::parse::bin_from_description(
@@ -139,9 +162,32 @@ pub fn run(options: Options) -> Result<()> {
     eprintln!("probe: log {}", log_path.display());
 
     let credentials = auth::credentials().context("getting ChatGPT credentials")?;
-    eprintln!("probe: signed in, account {}…", &credentials.account_id[..8]);
+    eprintln!(
+        "probe: signed in, account {}…",
+        &credentials.account_id[..8]
+    );
 
-    let (pipeline, rtc) = build_pipeline(&audio_path, options.screen)?;
+    // The portal session (and the runtime its D-Bus proxies live on) must
+    // outlive the pipeline.
+    let runtime = tokio::runtime::Runtime::new()?;
+    let desktop = if options.screen {
+        let desktop = runtime.block_on(portal::open())?;
+        eprintln!(
+            "probe: portal shares node {} ({}x{})",
+            desktop.node_id, desktop.size.0, desktop.size.1
+        );
+        Some(desktop)
+    } else {
+        None
+    };
+    let video = video_size(desktop.as_ref().map(|d| d.size).unwrap_or((1024, 640)));
+    let screen = desktop
+        .as_ref()
+        .map(|d| (std::os::fd::AsRawFd::as_raw_fd(&d.pipewire_fd), d.node_id));
+    // What the model saw, one frame every two seconds.
+    let snapshots = options.out_dir.join(format!("probe-{stamp}-screen"));
+    std::fs::create_dir_all(&snapshots)?;
+    let (pipeline, rtc) = build_pipeline(&audio_path, &snapshots, screen, video)?;
     let (tx, rx) = mpsc::channel::<Event>();
 
     // webrtcbin hands out data channels only once it is at least READY.
@@ -195,10 +241,8 @@ pub fn run(options: Options) -> Result<()> {
                     eprintln!("probe: create-offer failed");
                     return;
                 };
-                rtc_inner.emit_by_name::<()>(
-                    "set-local-description",
-                    &[&offer, &None::<gst::Promise>],
-                );
+                rtc_inner
+                    .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
                 let rtc_wait = rtc_inner.clone();
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_secs(5);
@@ -225,24 +269,12 @@ pub fn run(options: Options) -> Result<()> {
 
     pipeline.set_state(gst::State::Playing)?;
 
-    if options.screen {
-        let appsrc = pipeline
-            .by_name("screen")
-            .unwrap()
-            .downcast::<gstreamer_app::AppSrc>()
-            .unwrap();
-        std::thread::spawn(move || {
-            if let Err(err) = stream_screen(&appsrc) {
-                eprintln!("probe: screen capture stopped: {err:#}");
-            }
-        });
-    }
-
-    let (job_tx, report_rx) = if options.execute {
+    let (job_tx, report_rx) = if let (true, Some(desktop)) = (options.execute, &desktop) {
+        let eis_fd = desktop.eis_fd.try_clone()?;
         let (job_tx, job_rx) = mpsc::channel::<executor::Job>();
         let (report_tx, report_rx) = mpsc::channel::<executor::Report>();
         std::thread::spawn(move || {
-            if let Err(err) = executor::run(VIDEO_SIZE, job_rx, report_tx) {
+            if let Err(err) = executor::run(eis_fd, video, job_rx, report_tx) {
                 eprintln!("probe: executor stopped: {err:#}");
             }
         });
@@ -291,15 +323,14 @@ pub fn run(options: Options) -> Result<()> {
         match event {
             Some(Event::OfferReady(sdp)) => {
                 writeln!(log, "{}", json!({ "dir": "offer", "sdp": sdp }))?;
-                let answer = signal(&credentials, &options.platform, &sdp, &mut log)?;
+                let answer = signal(&credentials, &options.platform, video, &sdp, &mut log)?;
                 let sdp = gst_sdp::SDPMessage::parse_buffer(answer.as_bytes())
                     .map_err(|_| anyhow!("answer is not valid SDP"))?;
-                let answer =
-                    gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, sdp);
-                rtc.emit_by_name::<()>(
-                    "set-remote-description",
-                    &[&answer, &None::<gst::Promise>],
+                let answer = gst_webrtc::WebRTCSessionDescription::new(
+                    gst_webrtc::WebRTCSDPType::Answer,
+                    sdp,
                 );
+                rtc.emit_by_name::<()>("set-remote-description", &[&answer, &None::<gst::Promise>]);
                 eprintln!("probe: answer applied after {:?}", started.elapsed());
             }
             Some(Event::ChannelOpen) => {
@@ -307,7 +338,11 @@ pub fn run(options: Options) -> Result<()> {
                 eprintln!("probe: data channel open after {:?}", started.elapsed());
             }
             Some(Event::Message(text)) => {
-                writeln!(log, "{}", json!({ "dir": "in", "at_ms": started.elapsed().as_millis(), "msg": serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text.clone())) }))?;
+                writeln!(
+                    log,
+                    "{}",
+                    json!({ "dir": "in", "at_ms": started.elapsed().as_millis(), "msg": serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text.clone())) })
+                )?;
                 let parsed: Value = serde_json::from_str(&text).unwrap_or_default();
                 let kind = parsed["type"].as_str().unwrap_or("?");
                 match kind {
@@ -343,10 +378,14 @@ pub fn run(options: Options) -> Result<()> {
                             let command = &update["command"];
                             eprintln!(
                                 "probe: <- {op} {}",
-                                serde_json::to_string(if command.is_null() { update } else { command })?
-                                    .chars()
-                                    .take(200)
-                                    .collect::<String>()
+                                serde_json::to_string(if command.is_null() {
+                                    update
+                                } else {
+                                    command
+                                })?
+                                .chars()
+                                .take(200)
+                                .collect::<String>()
                             );
                             if op != "ready" {
                                 continue;
@@ -356,13 +395,19 @@ pub fn run(options: Options) -> Result<()> {
                             }
                             if let Some(job_tx) = &job_tx {
                                 let _ = job_tx.send(executor::Job {
-                                    command_id: update["command_id"].as_str().unwrap_or("").to_string(),
+                                    command_id: update["command_id"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
                                     command: command.clone(),
                                 });
                             }
                         }
                     }
-                    other => eprintln!("probe: <- {other} {}", text.chars().take(300).collect::<String>()),
+                    other => eprintln!(
+                        "probe: <- {other} {}",
+                        text.chars().take(300).collect::<String>()
+                    ),
                 }
             }
             Some(Event::ChannelClosed) => {
@@ -405,47 +450,10 @@ pub fn run(options: Options) -> Result<()> {
     pipeline.send_event(gst::event::Eos::new());
     std::thread::sleep(Duration::from_millis(300));
     pipeline.set_state(gst::State::Null)?;
+    drop(desktop);
+    drop(runtime);
     eprintln!("probe: voice {}", audio_path.display());
     Ok(())
-}
-
-/// Push frames of the first Wayland output into the video branch, ~30 fps.
-fn stream_screen(appsrc: &gstreamer_app::AppSrc) -> Result<()> {
-    let mut capturer = wl::Capturer::connect()?;
-    let mut caps_set = false;
-    let period = Duration::from_millis(33);
-    loop {
-        let started = Instant::now();
-        let frame = capturer.capture()?;
-        if !caps_set {
-            let caps = gst::Caps::builder("video/x-raw")
-                .field("format", frame.gst_format)
-                .field("width", frame.width as i32)
-                .field("height", frame.height as i32)
-                .field("framerate", gst::Fraction::new(30, 1))
-                .build();
-            appsrc.set_caps(Some(&caps));
-            eprintln!("probe: capturing {}x{} {}", frame.width, frame.height, frame.gst_format);
-            caps_set = true;
-        }
-        // Rows must be tightly packed for these caps.
-        let row = frame.width as usize * 4;
-        let data = if frame.stride as usize == row {
-            frame.data
-        } else {
-            frame
-                .data
-                .chunks(frame.stride as usize)
-                .flat_map(|r| r[..row].to_vec())
-                .collect()
-        };
-        if appsrc.push_buffer(gst::Buffer::from_slice(data)).is_err() {
-            return Ok(());
-        }
-        if let Some(rest) = period.checked_sub(started.elapsed()) {
-            std::thread::sleep(rest);
-        }
-    }
 }
 
 /// Print what actually flowed: RTP counters and the ICE pair.
@@ -457,17 +465,32 @@ fn dump_stats(rtc: &gst::Element) {
         }
     });
     rtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
-    let Ok(stats) = rx.recv_timeout(Duration::from_secs(2)) else { return };
+    let Ok(stats) = rx.recv_timeout(Duration::from_secs(2)) else {
+        return;
+    };
     for (_, value) in stats.iter() {
-        let Ok(entry) = value.get::<gst::Structure>() else { continue };
+        let Ok(entry) = value.get::<gst::Structure>() else {
+            continue;
+        };
         let kind = entry.name().to_string();
-        if !(kind.contains("rtp") || kind.contains("candidate-pair") || kind.contains("transport")) {
+        if !(kind.contains("rtp") || kind.contains("candidate-pair") || kind.contains("transport"))
+        {
             continue;
         }
         let pick = |field: &str| entry.value(field).ok().map(|v| format!("{field}={v:?}"));
         let fields: Vec<String> = [
-            "kind", "media-type", "ssrc", "packets-sent", "bytes-sent", "packets-received",
-            "bytes-received", "frames-encoded", "pli-count", "fir-count", "nack-count", "state",
+            "kind",
+            "media-type",
+            "ssrc",
+            "packets-sent",
+            "bytes-sent",
+            "packets-received",
+            "bytes-received",
+            "frames-encoded",
+            "pli-count",
+            "fir-count",
+            "nack-count",
+            "state",
         ]
         .iter()
         .filter_map(|f| pick(f))
@@ -480,13 +503,14 @@ fn dump_stats(rtc: &gst::Element) {
 fn signal(
     credentials: &auth::Credentials,
     platform: &str,
+    (vw, vh): (u32, u32),
     offer: &str,
     log: &mut File,
 ) -> Result<String> {
     let body = json!({
         "session": {
             "type": "skydive",
-            "context": "Screen 1024×640, inspect 1126×704.\nDefault save folder: \"~/Documents/Skydive\"",
+            "context": format!("Screen {vw}×{vh}.\nDefault save folder: \"~/Documents/Skydive\""),
             "frame_telemetry": false,
             "input": [],
             "computer": {
@@ -524,9 +548,15 @@ fn signal(
         "{}",
         json!({ "dir": "answer", "status": status.as_u16(), "content_type": content_type, "body": text })
     )?;
-    eprintln!("probe: realtime/sd -> {status} ({content_type}, {} bytes)", text.len());
+    eprintln!(
+        "probe: realtime/sd -> {status} ({content_type}, {} bytes)",
+        text.len()
+    );
     if !status.is_success() {
-        bail!("realtime/sd rejected the offer: {status}: {}", &text[..text.len().min(600)]);
+        bail!(
+            "realtime/sd rejected the offer: {status}: {}",
+            &text[..text.len().min(600)]
+        );
     }
     if content_type.contains("json") {
         let value: Value = serde_json::from_str(&text)?;
@@ -534,7 +564,12 @@ fn signal(
             .as_str()
             .or_else(|| value["transport"]["sdp"].as_str())
             .or_else(|| value["answer"]["sdp"].as_str())
-            .ok_or_else(|| anyhow!("JSON answer without sdp; keys: {:?}", value.as_object().map(|o| o.keys().collect::<Vec<_>>())))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "JSON answer without sdp; keys: {:?}",
+                    value.as_object().map(|o| o.keys().collect::<Vec<_>>())
+                )
+            })?;
         Ok(sdp.to_string())
     } else {
         Ok(text)

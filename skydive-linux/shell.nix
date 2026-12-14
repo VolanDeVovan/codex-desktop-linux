@@ -2,7 +2,8 @@
 # GPUI tracks the latest stable Rust, ahead of nixpkgs, so the toolchain comes
 # from rust-overlay.
 let
-  rustOverlay = import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/master.tar.gz");
+  # Pinned: an unpinned tarball re-downloads (and rebuilds the toolchain) hourly.
+  rustOverlay = import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/4740c1e9f7ac4f135d7944780e1e891f5605a9cd.tar.gz");
   pkgs = import <nixpkgs> { overlays = [ rustOverlay ]; };
   runtimeLibs = with pkgs; [ wayland libxkbcommon vulkan-loader fontconfig freetype ];
   gstLibs = with pkgs.gst_all_1; [
@@ -12,6 +13,7 @@ let
     gst-plugins-bad
     gst-plugins-ugly
     pkgs.libnice
+    pkgs.pipewire
   ];
 in
 pkgs.mkShell {

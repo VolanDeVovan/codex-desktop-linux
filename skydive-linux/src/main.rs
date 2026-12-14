@@ -1,10 +1,11 @@
 //! Linux Skydive helper for ChatGPT Community.
 
 mod auth;
+mod ei;
 mod executor;
 mod overlay_proto;
+mod portal;
 mod probe;
-mod wl;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use anyhow::{Result, bail};
 
 const USAGE: &str = "usage:
   codex-skydive-linux overlay-proto
+  codex-skydive-linux portal-check
   codex-skydive-linux probe [--platform NAME] [--say TEXT] [--seconds N] [--out DIR] [--screen] [--execute]";
 
 fn main() -> Result<()> {
@@ -22,6 +24,7 @@ fn main() -> Result<()> {
             overlay_proto::run();
             Ok(())
         }
+        Some("portal-check") => portal_check(),
         Some("probe") => {
             let mut options = probe::Options {
                 platform: "windows".to_string(),
@@ -56,4 +59,27 @@ fn main() -> Result<()> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+/// Open the portal session, move the pointer across the shared monitor and
+/// type a word: proves capture and input without the server.
+fn portal_check() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let desktop = runtime.block_on(portal::open())?;
+    println!(
+        "portal: node {} size {}x{}",
+        desktop.node_id, desktop.size.0, desktop.size.1
+    );
+    let mut input = ei::EiInput::connect(desktop.eis_fd.try_clone()?, desktop.size)?;
+    for (x, y) in [
+        (100.0, 100.0),
+        (desktop.size.0 as f64 / 2.0, desktop.size.1 as f64 / 2.0),
+    ] {
+        input.move_to(x, y)?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    input.type_text("12*7=")?;
+    input.pump(Duration::from_millis(300))?;
+    println!("portal: input sent");
+    Ok(())
 }
