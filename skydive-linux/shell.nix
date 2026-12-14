@@ -5,12 +5,20 @@ let
   rustOverlay = import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/master.tar.gz");
   pkgs = import <nixpkgs> { overlays = [ rustOverlay ]; };
   runtimeLibs = with pkgs; [ wayland libxkbcommon vulkan-loader fontconfig freetype ];
+  gstLibs = with pkgs.gst_all_1; [
+    gstreamer
+    gst-plugins-base
+    gst-plugins-good
+    gst-plugins-bad
+    gst-plugins-ugly
+    pkgs.libnice
+  ];
 in
 pkgs.mkShell {
   packages = [
     (pkgs.rust-bin.stable."1.100.0".default.override { extensions = [ "rust-src" "clippy" "rustfmt" ]; })
     pkgs.pkg-config
   ];
-  buildInputs = runtimeLibs;
+  buildInputs = runtimeLibs ++ gstLibs ++ [ pkgs.glib ];
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
 }
