@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Invisible niri for Skydive tests. niri has no headless backend to pick, so
-# it runs nested (winit) as the only window of the headless sway stand: its
-# window is "on screen" there and renders, and nothing shows on the real
-# desktop. It gets a private D-Bus session with xdg-desktop-portal and
+# it runs nested (winit) as a window of the headless sway stand: its window
+# is "on screen" there and renders, and nothing shows on the real desktop.
+# A nested niri has no GBM device and so no screencast stream: the stand
+# shows the surfaces, the probe and the virtual pointer and keyboard
+# (`codex-skydive-linux wlr-hand`), not a session. It gets a private D-Bus session with xdg-desktop-portal and
 # xdg-desktop-portal-gnome, which is how niri serves the ScreenCast portal.
 #
 #   dev/headless-niri.sh start       # prints the env file
@@ -13,7 +15,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 state="${XDG_RUNTIME_DIR:?}/skydive-niri"
 
-pkg() { nix build --no-link --print-out-paths "nixpkgs#$1" | grep -v -- '-man$' | head -1; }
+# shellcheck source=stand-lib.sh
+source "$here/stand-lib.sh"
 
 start() {
   if [ -f "$state/env" ] && [ -f "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2>/dev/null; then
@@ -22,8 +25,15 @@ start() {
   fi
   rm -f "$state/env" "$state/pid" "$state/niri.sock"
   mkdir -p "$state/data" "$state/state" "$state/config" "$state/cache"
-  local outer niri portal gnome_portal calculator
-  outer="$("$here/headless-sway.sh" start)"
+  install_desktop_file "$state/data"
+  local outer niri portal gnome_portal calculator editor
+  # shellcheck disable=SC1090
+  outer="$(source "$("$here/headless-sway.sh" start)" && echo "$WAYLAND_DISPLAY")"
+  [ -n "$outer" ] || {
+    echo "the headless sway gave no display for niri to nest in" >&2
+    exit 1
+  }
+  editor="$(pkg gnome-text-editor)"
   niri="$(pkg niri)"
   portal="$(pkg xdg-desktop-portal)"
   gnome_portal="$(pkg xdg-desktop-portal-gnome)"
@@ -41,11 +51,6 @@ layout { background-color "#2f7a96"; gaps 16; }
 // A nested niri keeps off the session bus unless told otherwise; the
 // portal needs its org.gnome.Mutter.ScreenCast there.
 debug { dbus-interfaces-in-non-session-instances; }
-// Keep Skydive's own surfaces out of what the model sees.
-layer-rule {
-    match namespace="^skydive-"
-    block-out-from "screencast"
-}
 KDL
 
   cat >"$state/session.sh" <<EOS
@@ -70,6 +75,8 @@ $portal/libexec/xdg-permission-store --replace >"$state/permission-store.log" 2>
 $gnome_portal/libexec/xdg-desktop-portal-gnome --replace >"$state/portal-gnome.log" 2>&1 &
 sleep 1
 $portal/libexec/xdg-desktop-portal --replace >"$state/portal.log" 2>&1 &
+$editor/bin/gnome-text-editor --ignore-session --standalone >"$state/editor.log" 2>&1 &
+sleep 1
 $calculator/bin/gnome-calculator >"$state/calculator.log" 2>&1 &
 cat >"$state/env" <<ENV
 export DBUS_SESSION_BUS_ADDRESS='\$DBUS_SESSION_BUS_ADDRESS'

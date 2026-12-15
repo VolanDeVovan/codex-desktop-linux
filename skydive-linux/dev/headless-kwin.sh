@@ -8,10 +8,12 @@
 #   dev/headless-kwin.sh shot FILE    # screenshot (spectacle)
 #   dev/headless-kwin.sh stop
 set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
 state="${XDG_RUNTIME_DIR:?}/skydive-kwin"
 display=wayland-skydive-kwin
 
-pkg() { nix build --no-link --print-out-paths "nixpkgs#$1" | grep -v -- '-man$' | head -1; }
+# shellcheck source=stand-lib.sh
+source "$here/stand-lib.sh"
 
 start() {
   if [ -f "$state/env" ] && [ -f "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2>/dev/null; then
@@ -20,6 +22,7 @@ start() {
   fi
   rm -f "$state/env" "$state/pid"
   mkdir -p "$state/data" "$state/state" "$state/config" "$state/cache"
+  install_desktop_file "$state/data"
   local kwin portal kde_portal calc editor
   kwin="$(pkg kdePackages.kwin)"
   portal="$(pkg xdg-desktop-portal)"

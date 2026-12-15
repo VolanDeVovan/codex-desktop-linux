@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# Invisible GNOME for Skydive tests: headless mutter with a virtual monitor,
-# xdg-desktop-portal + xdg-desktop-portal-gnome on a private D-Bus session.
-# The real portal stack (ScreenCast, RemoteDesktop, Clipboard) without
-# touching the user's desktop, session bus, dconf or permission store.
+# Invisible GNOME for Skydive tests: headless mutter with a virtual monitor
+# and XWayland, xdg-desktop-portal + xdg-desktop-portal-gnome on a private
+# D-Bus session. The real portal stack (ScreenCast, RemoteDesktop,
+# Clipboard) without touching the user's desktop, session bus, dconf,
+# configuration or permission store.
 #
 #   dev/headless-gnome.sh start    # prints the env file
 #   dev/headless-gnome.sh run CMD  # runs CMD inside the test session
 #   dev/headless-gnome.sh stop
+#
+# SKYDIVE_GNOME_NO_INPUT=1 at start leaves the RemoteDesktop portal out: a
+# desktop that shares its screen and gives no way to control it.
 set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
 state="${XDG_RUNTIME_DIR:?}/skydive-gnome"
 display=wayland-skydive-gnome
 
-pkg() { nix build --no-link --print-out-paths "nixpkgs#$1" | grep -v -- '-man$' | head -1; }
+# shellcheck source=stand-lib.sh
+source "$here/stand-lib.sh"
 
 start() {
   if [ -f "$state/env" ] && [ -f "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2>/dev/null; then
@@ -21,7 +27,8 @@ start() {
   # Portal permissions and restore tokens of the test session live here
   # and survive restarts; the user's own are not touched.
   rm -f "$state/env" "$state/pid"
-  mkdir -p "$state/data" "$state/state"
+  mkdir -p "$state/data" "$state/state" "$state/config"
+  install_desktop_file "$state/data"
   local mutter portal gnome_portal calculator editor
   mutter="$(pkg mutter)"
   portal="$(pkg xdg-desktop-portal)"
@@ -29,16 +36,38 @@ start() {
   calculator="$(pkg gnome-calculator)"
   editor="$(pkg gnome-text-editor)"
 
+  # The portal reads its backends and its configuration from one folder.
+  rm -rf "$state/portals"
+  mkdir -p "$state/portals"
+  ln -s "$gnome_portal"/share/xdg-desktop-portal/portals/*.portal "$state/portals/"
+  if [ -n "${SKYDIVE_GNOME_NO_INPUT:-}" ]; then
+    printf '[preferred]\ndefault=gnome\norg.freedesktop.impl.portal.RemoteDesktop=none\n' \
+      >"$state/portals/portals.conf"
+  fi
+
   cat >"$state/session.sh" <<EOF
 set -u
 export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
 export GSETTINGS_BACKEND=memory
-export XDG_DESKTOP_PORTAL_DIR=$gnome_portal/share/xdg-desktop-portal/portals
+export XDG_DESKTOP_PORTAL_DIR=$state/portals
+export XDG_CONFIG_HOME=$state/config XDG_STATE_HOME=$state/state
+export XDG_DATA_DIRS="$state/data:\${XDG_DATA_DIRS:-/usr/share}"
 unset DISPLAY WAYLAND_DISPLAY
-$mutter/bin/mutter --headless --wayland --no-x11 --virtual-monitor 1920x1200 \
+$mutter/bin/mutter --headless --wayland --virtual-monitor 1920x1200 \
   --wayland-display $display >"$state/mutter.log" 2>&1 &
 for _ in \$(seq 100); do [ -S "\$XDG_RUNTIME_DIR/$display" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=$display
+# Mutter picks the X display itself and names it in its log.
+x_display=
+for _ in \$(seq 50); do
+  x_display="\$(sed -n 's/.*Using public X11 display \\(:[0-9]*\\).*/\\1/p' "$state/mutter.log")"
+  [ -n "\$x_display" ] && break
+  sleep 0.1
+done
+# Mutter keeps the X authority in a file it names itself; a GNOME session
+# publishes it to its clients, here it is the newest one.
+x_authority="\$(ls -t "\$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* | head -1)"
+export DISPLAY=\$x_display XAUTHORITY=\$x_authority
 XDG_DATA_HOME="$state/data" $portal/libexec/xdg-permission-store --replace >"$state/permission-store.log" 2>&1 &
 $gnome_portal/libexec/xdg-desktop-portal-gnome --replace >"$state/portal-gnome.log" 2>&1 &
 sleep 1
@@ -53,7 +82,10 @@ export XDG_CURRENT_DESKTOP=GNOME
 export XDG_SESSION_TYPE=wayland
 export GSETTINGS_BACKEND=memory
 export XDG_STATE_HOME=$state/state
-unset DISPLAY
+export XDG_CONFIG_HOME=$state/config
+export XDG_DATA_DIRS='\$XDG_DATA_DIRS'
+export DISPLAY=\$x_display
+export XAUTHORITY=\$x_authority
 ENV
 wait
 EOF
@@ -75,7 +107,6 @@ stop() {
   if [ -f "$state/pid" ]; then
     kill -- "-$(cat "$state/pid")" 2>/dev/null || true
   fi
-  pkill -f -- "--wayland-display $display" 2>/dev/null || true
   rm -f "$state/pid" "$state/env"
 }
 
