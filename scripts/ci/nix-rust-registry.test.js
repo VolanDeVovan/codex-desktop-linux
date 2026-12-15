@@ -31,6 +31,7 @@ test("Nix Rust dependencies use the checksum-verified static crates.io endpoint"
     "./global-dictation-linux/Cargo.lock",
     "./linux-features/pet-overlay/kwin-helper/Cargo.lock",
     "./linux-features/mcp-helper-reaper/reaper/Cargo.lock",
+    "./skydive-linux/Cargo.lock",
     "./nix/watchbound-Cargo.lock",
   ]) {
     assert.ok(
@@ -40,5 +41,11 @@ test("Nix Rust dependencies use the checksum-verified static crates.io endpoint"
   }
 
   assert.equal((flake.match(/staticCratesBuildRustPackage \{/g) ?? []).length, 5);
+  // The Skydive helper builds with a newer toolchain and the same vendoring.
+  assert.match(
+    flake,
+    /skydiveBuildRustPackage = \(pkgs\.makeRustPlatform \{[^}]*\}\)\.buildRustPackage\.override \{\s*importCargoLock = staticCratesImportCargoLock;/,
+  );
+  assert.equal((flake.match(/skydiveBuildRustPackage \{/g) ?? []).length, 1);
   assert.doesNotMatch(flake, /pkgs\.rustPlatform\.buildRustPackage \{/);
 });

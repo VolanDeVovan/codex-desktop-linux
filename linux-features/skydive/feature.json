@@ -1,0 +1,10 @@
+{
+  "id": "skydive",
+  "name": "Skydive",
+  "description": "Opt-in Skydive for Linux: the assistant sees a shared screen, works the pointer and keyboard through the desktop portals, talks and draws on screen.",
+  "defaultEnabled": false,
+  "entrypoints": {
+    "patchDescriptors": "./patch.js",
+    "stageHook": "./stage.sh"
+  }
+}
