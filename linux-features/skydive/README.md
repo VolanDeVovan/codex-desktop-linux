@@ -12,23 +12,26 @@ change or refuse this client at any time.
 
 ## What it needs
 
-- A Wayland session with `xdg-desktop-portal` and its ScreenCast portal: the
-  screen is always shared through the portal's own dialog.
-- A way to work the pointer and keyboard. Skydive uses the compositor's
-  virtual pointer and virtual keyboard where it has them (niri, sway,
-  Hyprland, river, Wayfire, labwc), and the RemoteDesktop portal with libei
-  where it does not (GNOME 45 and later, KDE Plasma 6.4 and later, COSMIC 1.7
-  and later).
-- A place for its own surfaces: layer-shell, or XWayland on GNOME.
+- A Wayland session with `xdg-desktop-portal`: the screen is always shared
+  through the portal's own dialog.
+- A way to work the pointer and keyboard. Skydive asks the portal for it
+  (RemoteDesktop with libei: GNOME, KDE Plasma, COSMIC) and uses the
+  compositor's virtual pointer and virtual keyboard where the portal offers
+  no input (wlroots compositors, niri, Hyprland).
+- A place for its own surfaces: layer-shell, or XWayland where the
+  compositor has no layer-shell (GNOME).
 - A hardware H.264 encoder in GStreamer: `nvh264enc` (NVIDIA, the tested
   path) or `vah264enc` (VA-API, not tested). The service did not accept the
   software `x264enc` stream.
 - GStreamer with the base, good and bad plugin sets, `libnice`, and the
   PipeWire plugin.
 - PipeWire with PulseAudio compatibility for the microphone and the voice.
+  Without it Skydive works typed.
 
-A desktop that lacks one of the first three is not supported: Skydive says
-which one is missing and starts nothing. An X11 session is one of them.
+Skydive looks at the desktop every time it is opened and every time a
+session starts, and keeps nothing about it in between. A desktop that lacks
+one of the first three is not supported: Skydive says which one is missing
+and starts nothing. An X11 session is one of them.
 
 ## Enabling
 
@@ -56,8 +59,9 @@ PipeWire GStreamer plugin 1.6 or newer.
 ## Using it
 
 ChatGPT starts the helper in the background (turn **Start with ChatGPT** off
-to start it on first use). Skydive has no global shortcut of its own: bind
-these commands to keys in your desktop.
+to start it on first use) and the helper leaves with it. Skydive has no
+global shortcut of its own: bind these two commands to keys in your
+desktop's settings.
 
 | Command | What it does | macOS key |
 |---|---|---|
@@ -67,7 +71,8 @@ these commands to keys in your desktop.
 The Nix package puts `codex-skydive-linux` on `PATH`. Elsewhere the binary
 is at `resources/native/codex-skydive-linux` inside the app: link it into
 `PATH` or bind the full path. Run without ChatGPT, `toggle` starts the helper
-itself.
+itself. The helper belongs to the desktop session it was started in and
+leaves when that session ends; the next `toggle` starts a new one.
 
 In the composer: type and press Return; Esc clears the text, then leaves the
 keyboard to the applications, and twice within a second stops the task;
@@ -76,55 +81,70 @@ move the pointer or press a key yourself, the model's actions are held back
 and answered as interrupted.
 
 Starting Skydive is the consent to let the model work the pointer and
-keyboard. The first session asks through the portal which screen to share
-(on GNOME and KDE the same dialog also grants the input, and GNOME's needs
-**Allow Remote Interaction** turned on); the choice is remembered (**Screen
-sharing choice → Forget** in the settings asks again). The session ends when
-the share is stopped from the desktop.
+keyboard. The first session asks through the portal which screen to share;
+where the portal also gives the input, the same dialog grants it (GNOME's
+needs **Allow Remote Interaction** turned on). The choice is remembered
+(**Screen sharing choice → Forget** in the settings asks again). `stop` works
+at any moment, the portal's dialog included. The session ends when the share
+is stopped from the desktop.
+
+Before an action that cannot be taken back the model may ask for a review:
+the pointer goes to the place, the status pill counts the seconds down, and
+then the model acts. Touching the mouse or the keyboard in that time takes
+the task back.
 
 The native packages and the Nix package install a desktop file,
 `io.github.volandevovan.CodexSkydiveLinux.desktop`, so that the portal knows
 Skydive by name in its dialogs.
 
-### Custom instructions
+### Settings
 
-**Settings → General → Skydive → Custom instructions** is sent to the model
-at the start of every session, the same way the macOS app does. On first run
-it is filled with a description of the detected desktop: compositor, keyboard
-layouts, and on niri the key binds from its config. The model is given the
-Windows key profile (`win` is Super), so instructions about shortcuts matter
-on a tiling compositor. The text lives in
-`~/.config/codex-skydive-linux/settings.json`.
+**Settings → General → Skydive.**
+
+- **Custom instructions**: your own words for the model, sent at the start
+  of every session the same way the macOS app does. Empty until you write
+  something. What the model has to know about the desktop itself (that it is
+  Linux, which keys the keyboard profile has, how text gets typed here, where
+  Skydive's own controls are) is worked out at the start of every session
+  and sent along; it is not kept here.
+- **Open with voice**, **Mouse speed**, **Start with ChatGPT**.
+- **Save task recordings**, off by default: keeps the last 20 sessions under
+  `$XDG_STATE_HOME/codex-skydive-linux/sessions/` (what the model was told,
+  what you typed and what it did).
+
+The settings live in `~/.config/codex-skydive-linux/settings.json`.
 
 ## Where it differs from macOS
 
 - There is one pointer on Wayland: the model moves yours. A halo marks where
-  the model put it.
+  the model put it. For the same reason a review has no button to approve it
+  early: a hand on the mouse is the user taking over.
 - Skydive's own surfaces are in the picture the model gets. It is told so,
   and a click of the model on Skydive's controls is refused.
-- The service rejects the "user is active" notice on the profile Linux has to
-  use, so the model learns of your hand from interrupted actions only.
+- The service knows two keyboard profiles, macOS and Windows; Linux gets the
+  Windows one (`win` is Super), and the model is told what is different.
+- The service rejects the "user is active" notice on that profile, so the
+  model learns of your hand from interrupted actions only.
 - Text the keyboard layout cannot type goes in by spare keys of Skydive's own
-  virtual keyboard, by `ei_text` on KDE and COSMIC, and through the clipboard
-  and Ctrl+V on GNOME.
-- niri up to 26.04 does not run its own key bindings for keys of a virtual
-  keyboard: the model's keys reach applications, not niri's shortcuts.
+  virtual keyboard, by `ei_text` where the compositor has it, and through
+  the portal session's clipboard and Ctrl+V where it does not.
+- A compositor may keep its own shortcuts for physical keyboards: the
+  model's keys then reach applications only.
+- The model scrolls by pixels of the picture; toolkits turn a pixel scroll
+  into their own distance, so the same number moves a GTK or Qt view further
+  than a browser page.
+- The model does not always say when it is done: the status pill then stays
+  on "Working" until the next request or `stop`.
 - No blur behind the pills unless the compositor offers
   `ext-background-effect`.
-- No memory, notes and canvas windows, recordings, or onboarding.
+- No memory, notes and canvas windows, or onboarding.
 
 ## Looking inside
 
-- `codex-skydive-linux status` prints the helper's state, with what the
-  desktop offers or why it is not supported.
-- `codex-skydive-linux check` shares a screen and takes the input without a
-  session: the whole path up to the service.
-- Sessions are logged to `~/.local/state/codex-skydive-linux/sessions/*.jsonl`
-  (they contain what you typed and what the model did), the helper's output
-  to `helper.log` next to them.
-- `SKYDIVE_TAP=DIR` writes one JPEG a second of the video the model gets.
-- `SKYDIVE_VENC`, `SKYDIVE_MIC_SRC`, `SKYDIVE_AUDIO_SINK` replace the encoder,
-  microphone and speaker pipeline pieces.
+`codex-skydive-linux status` prints what the desktop offers and what Skydive
+would do with it, or why the desktop is not supported, and the helper's
+state. The helper's own output goes to
+`$XDG_STATE_HOME/codex-skydive-linux/helper.log` when ChatGPT starts it.
 
 ## Tests
 
@@ -136,7 +156,9 @@ cargo test --manifest-path skydive-linux/Cargo.toml
 `skydive-linux/dev/` starts invisible desktops for looking at the surfaces
 and for end-to-end runs: `headless-sway.sh` (virtual pointer and keyboard),
 `headless-gnome.sh` (portal input, XWayland surfaces; `gnome-hand.sh` answers
-the portal dialog), `headless-kwin.sh` (portal input; `kwin-hand.sh`) and
-`headless-niri.sh` (niri nested in the headless sway: surfaces, the portal
-dialog and `codex-skydive-linux wlr-hand`, but a nested niri cannot
-screencast).
+the portal dialog), `headless-kwin.sh` (portal input) and `headless-niri.sh`
+(niri nested in the headless sway: surfaces and the portal dialog, but a
+nested niri cannot screencast). Each runs the debug build inside the stand
+with a runtime directory of its own (`helper ARGS`), and the stand tools of
+`cargo build --features stand` (`tool ARGS`): canned surfaces, a check of
+capture and input without the service, and test hands.
