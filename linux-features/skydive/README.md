@@ -14,10 +14,14 @@ change or refuse this client at any time.
 
 - Wayland with `xdg-desktop-portal`. Skydive asks for one session that shares
   a monitor (ScreenCast), takes input (RemoteDesktop, through libei) and owns
-  the clipboard. GNOME and KDE have all three.
-- Where the portal has no RemoteDesktop (niri, sway, Hyprland today), Skydive
-  runs **view only**: it sees the screen, talks and draws, points with a
-  highlight, and you do the clicking and typing. The model is told so.
+  the clipboard. GNOME (45 and later) and KDE Plasma (6.4 and later) have
+  all three. COSMIC (1.7 and later) has no Clipboard portal: Skydive works
+  there, but enters only text the keyboard layout can type.
+- Where the portal has no RemoteDesktop (niri, sway and the other wlroots
+  compositors, Hyprland today), Skydive runs **view only**: it sees the
+  screen, talks and draws, points with a highlight, and you do the clicking
+  and typing. The model is told so.
+- An X11 session has neither portal: Skydive does not work there.
 - A hardware H.264 encoder in GStreamer: `nvh264enc` (NVIDIA, the tested
   path) or `vah264enc` (VA-API, not tested). The service did not accept the
   software `x264enc` stream.
@@ -78,13 +82,22 @@ layer-rule {
 }
 ```
 
-Hyprland:
+Hyprland (0.55 and later, Lua config; bind the two commands the same way):
+
+```lua
+hl.layer_rule({ match = { namespace = "^skydive-" }, no_screen_share = true })
+```
+
+Hyprland up to 0.52:
 
 ```
 bind = SUPER, space, exec, codex-skydive-linux toggle
 bind = SUPER SHIFT, period, exec, codex-skydive-linux stop
 layerrule = noscreenshare, ^skydive-
 ```
+
+KDE Plasma has the overlay (layer-shell) but no rule a client can set for
+it: like on sway, the model sees Skydive's own surfaces.
 
 sway has no such rule: the model sees the overlay and is told so.
 
@@ -117,6 +130,8 @@ on a tiling compositor. The text lives in
   use, so the model learns of your hand from interrupted actions only.
 - GNOME has no layer-shell: Skydive is one regular window with the composer,
   the status and the model's labels as a list; boxes and lines are not drawn.
+  The window is as small as what it shows; GNOME decides where it sits and
+  it goes behind the application the model clicks.
 - No blur behind the pills unless the compositor offers
   `ext-background-effect`.
 - No memory, notes and canvas windows, recordings, or onboarding.
@@ -140,5 +155,8 @@ node --test linux-features/skydive/test.js
 cargo test --manifest-path skydive-linux/Cargo.toml
 ```
 
-`skydive-linux/dev/headless-sway.sh` and `dev/headless-gnome.sh` start
-invisible compositors for looking at the surfaces and for end-to-end runs.
+`skydive-linux/dev/` starts invisible compositors for looking at the surfaces
+and for end-to-end runs: `headless-sway.sh`, `headless-gnome.sh` (with
+`gnome-hand.sh` to answer the portal dialog), `headless-kwin.sh` (with
+`kwin-hand.sh`) and `headless-niri.sh` (niri nested in the headless sway; it
+shows the surfaces and the portal dialog, but a nested niri cannot screencast).

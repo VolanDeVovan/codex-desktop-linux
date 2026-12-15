@@ -26,6 +26,10 @@ const COMPOSER_HEIGHT: f32 = 52.0;
 const COMPACT_HEIGHT: f32 = 40.0;
 const BLOSSOM_SIZE: f32 = 84.0;
 const STATUS_HEIGHT: f32 = 32.0;
+const WINDOW_WIDTH: f32 = 460.0;
+const WINDOW_PADDING: f32 = 14.0;
+const WINDOW_GAP: f32 = 10.0;
+const WINDOW_LABELS: usize = 6;
 const FRAME: Duration = Duration::from_millis(33);
 
 /// Compositors known to blur behind surfaces that ask for it.
@@ -552,13 +556,19 @@ impl Render for Composer {
         }
         // The regular window: composer, status, the model's labels.
         let hub_clear = hub.clone();
+        // No layer-shell means no say in where the window sits or what it
+        // covers, so it stays as small as what it shows.
+        let wanted = size(px(WINDOW_WIDTH), px(window_height(&labels)));
+        if window.viewport_size() != wanted {
+            window.resize(wanted);
+        }
         root.bg(rgba(0x171a2cff))
             // No title bar on GNOME: the window moves by its background.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .p(px(14.))
+            .p(px(WINDOW_PADDING))
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(WINDOW_GAP))
             .child(pill)
             .child(
                 div()
@@ -577,18 +587,34 @@ impl Render for Composer {
                         }))
                     }),
             )
-            .children(labels.into_iter().rev().take(6).map(|text| {
+            .children(labels.into_iter().rev().take(WINDOW_LABELS).map(|text| {
                 div()
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(10.))
                     .bg(rgba(0xffffff14))
                     .text_size(px(14.))
+                    .line_height(px(20.))
                     .text_color(rgba(TEXT))
                     .child(SharedString::from(text))
             }))
             .into_any_element()
     }
+}
+
+/// Height of the regular window for the labels it lists: the composer, the
+/// status line and one row per label, wrapped lines counted by length.
+fn window_height(labels: &[String]) -> f32 {
+    let rows: f32 = labels
+        .iter()
+        .rev()
+        .take(WINDOW_LABELS)
+        .map(|text| {
+            let lines = text.chars().count().div_ceil(52).max(1) as f32;
+            WINDOW_GAP + 12.0 + lines * 20.0
+        })
+        .sum();
+    WINDOW_PADDING * 2.0 + COMPOSER_HEIGHT + WINDOW_GAP + 22.0 + rows
 }
 
 /// The voice indicator: six petals that swell with the microphone level,
@@ -816,7 +842,11 @@ impl Surfaces {
             ComposerKind::Focused => (560.0, COMPOSER_HEIGHT, KeyboardInteractivity::Exclusive),
             ComposerKind::Passive => (250.0, COMPACT_HEIGHT, KeyboardInteractivity::None),
             ComposerKind::Blossom => (BLOSSOM_SIZE, BLOSSOM_SIZE, KeyboardInteractivity::None),
-            ComposerKind::Window => (460.0, 250.0, KeyboardInteractivity::None),
+            ComposerKind::Window => (
+                WINDOW_WIDTH,
+                window_height(&[]),
+                KeyboardInteractivity::None,
+            ),
         };
         let options = if kind == ComposerKind::Window {
             WindowOptions {

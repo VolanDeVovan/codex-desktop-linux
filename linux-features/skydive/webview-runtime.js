@@ -91,8 +91,12 @@
       ".cls-sd-code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;color:" + dim + ";text-align:right;user-select:text}",
       ".cls-sd-switch{position:relative;width:34px;height:20px;flex:none;border:0;border-radius:999px;padding:0;background:" + border + ";cursor:pointer;transition:background .15s}",
       ".cls-sd-switch:after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:999px;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .15s}",
-      ".cls-sd-switch[aria-checked=true]{background:var(--text-primary,var(--token-foreground,#0a84ff))}",
-      ".cls-sd-switch[aria-checked=true]:after{transform:translateX(14px)}",
+      /* On: the track takes the text colour itself. The page defines
+         --text-primary as currentColor, which on a button is the button's
+         own colour, not the text's: the track came out washed out. */
+      ".cls-sd-switch{color:inherit}",
+      ".cls-sd-switch[aria-checked=true]{background:currentColor}",
+      ".cls-sd-switch[aria-checked=true]:after{transform:translateX(14px);background:var(--color-surface,Canvas)}",
     ].join("");
     document.head.appendChild(style);
   }

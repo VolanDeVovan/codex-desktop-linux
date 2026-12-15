@@ -26,7 +26,9 @@ pub struct DesktopSession {
     _remote: RemoteDesktop,
     _session: Arc<Session<RemoteDesktop>>,
     runtime: Arc<tokio::runtime::Runtime>,
-    clipboard: Arc<Clipboard>,
+    /// None where the desktop has RemoteDesktop but no Clipboard portal
+    /// (COSMIC): text the layout cannot type is then refused.
+    clipboard: Option<Arc<Clipboard>>,
     clipboard_text: Arc<Mutex<String>>,
     /// PipeWire remote with access to the shared monitor.
     pub pipewire_fd: OwnedFd,
@@ -161,7 +163,7 @@ fn token_path() -> PathBuf {
 pub struct Paster {
     runtime: Arc<tokio::runtime::Runtime>,
     session: Arc<Session<RemoteDesktop>>,
-    clipboard: Arc<Clipboard>,
+    clipboard: Option<Arc<Clipboard>>,
     text: Arc<Mutex<String>>,
 }
 
@@ -169,9 +171,12 @@ impl Paster {
     /// Offer `text` as the clipboard selection; the compositor fetches it
     /// when something pastes.
     pub fn set_text(&self, text: &str) -> Result<()> {
+        let clipboard = self.clipboard.as_ref().ok_or_else(|| {
+            anyhow!("this desktop has no Clipboard portal: only text the keyboard layout has can be typed")
+        })?;
         *self.text.lock().unwrap() = text.to_owned();
         self.runtime
-            .block_on(self.clipboard.set_selection(
+            .block_on(clipboard.set_selection(
                 &self.session,
                 SetSelectionOptions::default().set_mime_types(TEXT_MIME_TYPES),
             ))
@@ -217,9 +222,7 @@ async fn open_async(
     let screencast = Screencast::new()
         .await
         .context("no ScreenCast portal on this desktop")?;
-    let clipboard = Clipboard::new()
-        .await
-        .context("no Clipboard portal on this desktop")?;
+    let clipboard = Clipboard::new().await.ok();
     let session = remote
         .create_session(CreateSessionOptions::default())
         .await
@@ -248,10 +251,14 @@ async fn open_async(
         .response()
         .context("ScreenCast.SelectSources")?;
 
-    clipboard
-        .request(&session, RequestClipboardOptions::default())
-        .await
-        .context("Clipboard.RequestClipboard")?;
+    let clipboard = match clipboard {
+        Some(clipboard) => clipboard
+            .request(&session, RequestClipboardOptions::default())
+            .await
+            .is_ok()
+            .then_some(clipboard),
+        None => None,
+    };
 
     let selected = remote
         .start(&session, None, StartOptions::default())
@@ -259,8 +266,11 @@ async fn open_async(
         .response()
         .context("the user declined screen sharing and remote control")?;
 
-    if !selected.is_clipboard_enabled() {
-        return Err(anyhow!("the portal did not grant the clipboard"));
+    let clipboard = clipboard.filter(|_| selected.is_clipboard_enabled());
+    if clipboard.is_none() {
+        eprintln!(
+            "skydive: no clipboard from the portal; text outside the keyboard layout cannot be entered"
+        );
     }
     if let Some(new_token) = selected.restore_token() {
         if let Some(dir) = token_file.parent() {
@@ -289,12 +299,11 @@ async fn open_async(
 
     // Answer paste requests with the current text. Subscribed before
     // returning, so no request is missed.
-    let clipboard = Arc::new(clipboard);
+    let clipboard = clipboard.map(Arc::new);
     let clipboard_text = Arc::new(Mutex::new(String::new()));
     let session = Arc::new(session);
     let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
-    {
-        let clipboard = clipboard.clone();
+    if let Some(clipboard) = clipboard.clone() {
         let text = clipboard_text.clone();
         let session = session.clone();
         runtime.spawn(async move {
@@ -323,6 +332,8 @@ async fn open_async(
                 let _ = clipboard.selection_write_done(&session, serial, ok).await;
             }
         });
+    } else {
+        let _ = subscribed_tx.send(Ok(()));
     }
     subscribed_rx
         .await?

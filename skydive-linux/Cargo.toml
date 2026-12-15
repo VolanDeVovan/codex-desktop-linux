@@ -21,7 +21,7 @@ gstreamer-sdp = { version = "0.24", features = ["v1_24"] }
 gstreamer-webrtc = { version = "0.24", features = ["v1_24"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde_json = "1"
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "process"] }
 xkbcommon = "0.8"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }

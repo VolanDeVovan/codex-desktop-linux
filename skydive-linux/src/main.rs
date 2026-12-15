@@ -28,6 +28,7 @@ const USAGE: &str = "usage:
   codex-skydive-linux instructions           print the description of this desktop
   codex-skydive-linux ui-demo SCENE [SECS]   surfaces with canned state: composer, working, voice, review
   codex-skydive-linux portal-check
+  codex-skydive-linux eis-hand FD WxH [click:X,Y key:A+B type:TEXT wait:S]...   test input on an EIS socket
   codex-skydive-linux probe [--platform NAME] [--say TEXT] [--seconds N] [--out DIR] [--screen] [--execute]";
 
 fn main() -> Result<()> {
@@ -69,6 +70,7 @@ fn main() -> Result<()> {
             ui_demo(&scene, Duration::from_secs(seconds))
         }
         "portal-check" => portal_check(),
+        "eis-hand" => eis_hand(args),
         "probe" => {
             let mut options = probe::Options {
                 platform: "windows".to_string(),
@@ -129,8 +131,25 @@ fn run(show: bool) -> Result<()> {
     if show {
         hub.open();
     }
-    ui::run(hub);
+    ui::run(hub.clone());
     let _ = std::fs::remove_file(config::control_socket());
+    leave(&hub)
+}
+
+/// Quit asked the session to close; let it take the pipeline down before
+/// the process leaves. Exiting under a running encoder hangs in the
+/// drivers' exit handlers, and a hung helper keeps the portal session.
+fn leave(hub: &control::Hub) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while hub.shared.lock().unwrap().live() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Whatever still hangs after that must not outlive the helper.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    });
     Ok(())
 }
 
@@ -215,5 +234,41 @@ fn portal_check() -> Result<()> {
     println!("portal: clipboard set");
     input.pump(Duration::from_millis(300))?;
     println!("portal: input sent");
+    Ok(())
+}
+
+/// Test hand for the headless stands: plays clicks and keys on an EIS
+/// socket inherited as file descriptor `FD` (dev/kwin-hand.py gets one from
+/// KWin), so a test can answer a portal dialog the way a user would.
+fn eis_hand(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (Some(fd), Some(extent)) = (args.next(), args.next()) else {
+        bail!("{USAGE}");
+    };
+    let (width, height) = extent
+        .split_once('x')
+        .ok_or_else(|| anyhow::anyhow!("extent is WxH"))?;
+    // SAFETY: the caller passed this descriptor to us and nothing else in
+    // this process owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd.parse()?) };
+    let mut input = ei::EiInput::connect(fd, (width.parse()?, height.parse()?))?;
+    for step in args {
+        let (verb, value) = step.split_once(':').unwrap_or((step.as_str(), ""));
+        match verb {
+            "click" => {
+                let (x, y) = value
+                    .split_once(',')
+                    .ok_or_else(|| anyhow::anyhow!("click:X,Y"))?;
+                input.move_to(x.parse()?, y.parse()?)?;
+                input.pump(Duration::from_millis(150))?;
+                input.click("left", 1)?;
+            }
+            "key" => input.chord(&value.split('+').collect::<Vec<_>>())?,
+            "type" => input.type_text(value)?,
+            "wait" => std::thread::sleep(Duration::from_secs_f64(value.parse()?)),
+            _ => bail!("unknown step {step}"),
+        }
+        input.pump(Duration::from_millis(200))?;
+    }
     Ok(())
 }
