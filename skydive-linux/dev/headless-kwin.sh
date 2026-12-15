@@ -3,9 +3,11 @@
 # backend, xdg-desktop-portal + xdg-desktop-portal-kde on a private D-Bus
 # session. Nothing on the real desktop changes.
 #
-#   dev/headless-kwin.sh start        # prints the env file
-#   dev/headless-kwin.sh run CMD      # runs CMD inside the test session
-#   dev/headless-kwin.sh shot FILE    # screenshot (spectacle)
+#   dev/headless-kwin.sh start         # prints the env file
+#   dev/headless-kwin.sh run CMD       # runs CMD inside the test session
+#   dev/headless-kwin.sh helper ARGS   # the debug helper inside it, e.g. `helper toggle`
+#   dev/headless-kwin.sh tool ARGS     # the debug skydive-stand inside it, e.g. `tool check`
+#   dev/headless-kwin.sh shot FILE     # screenshot (spectacle)
 #   dev/headless-kwin.sh stop
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -82,29 +84,8 @@ EOS
   echo "$state/env"
 }
 
-case "${1:-start}" in
-start) start ;;
-stop)
-  if [ -f "$state/pid" ]; then
-    kill -- "-$(cat "$state/pid")" 2>/dev/null || true
-  fi
-  rm -f "$state/pid" "$state/env"
-  ;;
-run)
-  shift
-  env_file="$(start)"
-  # shellcheck disable=SC1090
-  source "$env_file"
-  exec "$@"
-  ;;
-shot)
-  env_file="$(start)"
-  # shellcheck disable=SC1090
-  source "$env_file"
-  exec nix run nixpkgs#kdePackages.spectacle -- --background --nonotify --fullscreen --output "${2:?file}"
-  ;;
-*)
-  echo "usage: $0 start|run CMD...|shot FILE|stop" >&2
-  exit 2
-  ;;
-esac
+shot() {
+  exec nix run nixpkgs#kdePackages.spectacle -- --background --nonotify --fullscreen --output "$1"
+}
+
+stand_main "$@"

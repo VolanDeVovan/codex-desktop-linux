@@ -5,8 +5,10 @@
 # Clipboard) without touching the user's desktop, session bus, dconf,
 # configuration or permission store.
 #
-#   dev/headless-gnome.sh start    # prints the env file
-#   dev/headless-gnome.sh run CMD  # runs CMD inside the test session
+#   dev/headless-gnome.sh start         # prints the env file
+#   dev/headless-gnome.sh run CMD       # runs CMD inside the test session
+#   dev/headless-gnome.sh helper ARGS   # the debug helper inside it, e.g. `helper toggle`
+#   dev/headless-gnome.sh tool ARGS     # the debug skydive-stand inside it, e.g. `tool check`
 #   dev/headless-gnome.sh stop
 #
 # SKYDIVE_GNOME_NO_INPUT=1 at start leaves the RemoteDesktop portal out: a
@@ -102,25 +104,4 @@ EOF
   echo "$state/env"
 }
 
-stop() {
-  if [ -f "$state/pid" ]; then
-    kill -- "-$(cat "$state/pid")" 2>/dev/null || true
-  fi
-  rm -f "$state/pid" "$state/env"
-}
-
-case "${1:-start}" in
-start) start ;;
-stop) stop ;;
-run)
-  shift
-  env_file="$(start)"
-  # shellcheck disable=SC1090
-  source "$env_file"
-  exec "$@"
-  ;;
-*)
-  echo "usage: $0 start|stop|run CMD..." >&2
-  exit 2
-  ;;
-esac
+stand_main "$@"

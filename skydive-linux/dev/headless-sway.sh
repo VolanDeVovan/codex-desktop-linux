@@ -4,9 +4,11 @@
 # This is the desktop of the `wlr` input backend: no RemoteDesktop portal,
 # virtual pointer and keyboard instead. Nothing shows on the real desktop.
 #
-#   dev/headless-sway.sh start       # prints the env file
-#   dev/headless-sway.sh run CMD     # runs CMD inside the test session
-#   dev/headless-sway.sh shot FILE   # screenshot (grim)
+#   dev/headless-sway.sh start         # prints the env file
+#   dev/headless-sway.sh run CMD       # runs CMD inside the test session
+#   dev/headless-sway.sh helper ARGS   # the debug helper inside it, e.g. `helper toggle`
+#   dev/headless-sway.sh tool ARGS     # the debug skydive-stand inside it, e.g. `tool check`
+#   dev/headless-sway.sh shot FILE     # screenshot (grim)
 #   dev/headless-sway.sh stop
 #
 # SKYDIVE_SWAY_RENDERER picks the wlroots renderer (default pixman).
@@ -89,29 +91,6 @@ EOS
   echo "$state/env"
 }
 
-case "${1:-start}" in
-start) start ;;
-stop)
-  if [ -f "$state/pid" ]; then
-    kill -- "-$(cat "$state/pid")" 2>/dev/null || true
-  fi
-  rm -f "$state/pid" "$state/env"
-  ;;
-run)
-  shift
-  env_file="$(start)"
-  # shellcheck disable=SC1090
-  source "$env_file"
-  exec "$@"
-  ;;
-shot)
-  env_file="$(start)"
-  # shellcheck disable=SC1090
-  source "$env_file"
-  exec nix run nixpkgs#grim -- "${2:?file}"
-  ;;
-*)
-  echo "usage: $0 start|run CMD...|shot FILE|stop" >&2
-  exit 2
-  ;;
-esac
+shot() { exec nix run nixpkgs#grim -- "$1"; }
+
+stand_main "$@"
