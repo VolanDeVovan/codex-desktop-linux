@@ -969,13 +969,11 @@ impl Session {
 
     fn command(&mut self, id: Id, command: Command, state: &mut State) -> Flow {
         match command {
-            Command::Draw(shape) => {
-                state.shapes.push(shape);
-                state.phase = Phase::Working;
-                self.answer(id, Status::Succeeded, state);
-            }
-            Command::Clear => {
-                state.shapes.clear();
+            Command::Ink(op) => {
+                if op != crate::ink::Op::Clear {
+                    state.phase = Phase::Working;
+                }
+                state.ink.apply(op, Instant::now());
                 self.answer(id, Status::Succeeded, state);
             }
             Command::Hangup => {

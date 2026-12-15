@@ -1,7 +1,7 @@
 //! What is drawn inside the surfaces. The views are the same on every
 //! desktop; what they are shown in is the shell's.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Bounds, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, LineCap, LineJoin, MouseButton,
@@ -10,7 +10,7 @@ use gpui::{
 };
 
 use super::{Act, Shown, UiAction};
-use crate::session::protocol::{Shape, ShapeKind};
+use crate::ink::{self, Mark, Tool};
 use crate::state::{ComposerKind, DebugKind, DebugLine, DebugMark, DebugPanel};
 
 pub const TOP_OFFSET: f32 = 12.0;
@@ -51,21 +51,32 @@ fn with_alpha(color: u32, alpha: f32) -> Rgba {
     rgba(color & 0xffff_ff00 | a)
 }
 
-fn stroke_path(points: &[Point<Pixels>], width: f32) -> Option<gpui::Path> {
-    if points.len() < 2 {
-        return None;
+/// A line of ink: a dot when it has one point.
+fn paint_line(window: &mut Window, points: &[Point<Pixels>], width: f32, cap: LineCap, color: Rgba) {
+    match points {
+        [] => {}
+        [dot] => {
+            let r = px(width / 2.0);
+            let bounds = Bounds::from_corners(point(dot.x - r, dot.y - r), point(dot.x + r, dot.y + r));
+            window.paint_quad(fill(bounds, color).corner_radii(r));
+        }
+        [first, rest @ ..] => {
+            let mut builder =
+                PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: width,
+                    line_cap: cap,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                }));
+            builder.move_to(*first);
+            for p in rest {
+                builder.line_to(*p);
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
     }
-    let mut builder = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
-        line_width: width,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Default::default()
-    }));
-    builder.move_to(points[0]);
-    for p in &points[1..] {
-        builder.line_to(*p);
-    }
-    builder.build().ok()
 }
 
 fn fill_path(points: &[Point<Pixels>]) -> Option<gpui::Path> {
@@ -110,77 +121,92 @@ impl Render for Overlay {
         let sy = f32::from(viewport.height) / overlay.video.1.max(1) as f32;
         let at = move |(x, y): (f32, f32)| point(px(x * sx), px(y * sy));
 
-        let strokes: Vec<Shape> = overlay
-            .shapes
-            .iter()
-            .filter(|shape| shape.kind != ShapeKind::Label)
-            .cloned()
-            .collect();
+        // The ink: markers under everything, then what the marker sits
+        // under on text, then pens, then text; each stroke grows along its
+        // length at its speed.
+        let now = Instant::now();
+        let scale = sx.max(0.01);
+        let strokes = |tool: Tool| -> Vec<(Vec<Point<Pixels>>, f32, u32)> {
+            overlay
+                .ink
+                .marks()
+                .iter()
+                .filter_map(|placed| match &placed.mark {
+                    Mark::Stroke(stroke) if stroke.tool == tool => Some((
+                        ink::prefix(&stroke.points, placed.drawn(now))
+                            .into_iter()
+                            .map(at)
+                            .collect(),
+                        stroke.width * scale,
+                        stroke.color,
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (markers, pens) = (strokes(Tool::Marker), strokes(Tool::Pen));
         let mut root = div().size_full().relative().child(
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
-                    for shape in &strokes {
-                        let (a, b) = (at(shape.from), at(shape.to));
-                        if let Some(color) = shape.fill {
-                            window.paint_quad(fill(Bounds::from_corners(a, b), rgba(color)));
-                        }
-                        let Some(color) = shape.stroke else { continue };
-                        let outline = match shape.kind {
-                            ShapeKind::Line => vec![a, b],
-                            _ => vec![a, point(b.x, a.y), b, point(a.x, b.y), a],
-                        };
-                        if let Some(path) = stroke_path(&outline, shape.width * sx.max(1.0)) {
-                            window.paint_path(path, rgba(color));
-                        }
+                    for (points, width, color) in &markers {
+                        let highlight = with_alpha(*color, ink::MARKER_ALPHA);
+                        paint_line(window, points, *width, LineCap::Butt, highlight);
                     }
                 },
             )
             .absolute()
             .size_full(),
         );
-
-        // Labels sit on platters so they read on any background.
-        for shape in overlay
-            .shapes
+        let texts: Vec<&ink::Text> = overlay
+            .ink
+            .marks()
             .iter()
-            .filter(|shape| shape.kind == ShapeKind::Label)
-        {
-            let color = shape.stroke.unwrap_or(TEXT);
-            let dark_text = (color >> 24) + ((color >> 16) & 0xff) + ((color >> 8) & 0xff) < 240;
-            let font = (shape.size * sx).max(11.0);
-            let pad = font * 0.45;
-            let origin = at(shape.from);
+            .filter_map(|placed| match &placed.mark {
+                Mark::Text(text) => Some(text),
+                Mark::Stroke(_) => None,
+            })
+            .collect();
+        let text_box = |text: &ink::Text| {
+            let font = (text.size * scale).max(9.0);
+            let origin = at(text.at);
+            div()
+                .absolute()
+                .left(origin.x)
+                .top(origin.y)
+                .text_size(px(font))
+                .line_height(px(font * 1.25))
+                .max_w(px(f32::from(viewport.width) * 0.7))
+                .child(SharedString::from(text.text.clone()))
+        };
+        for text in texts.iter().filter(|text| text.background.is_some()) {
+            let background = text.background.unwrap_or_default();
             root = root.child(
-                div()
-                    .absolute()
-                    .left(origin.x - px(pad))
-                    .top(origin.y - px(pad * 0.6))
-                    .px(px(pad))
-                    .py(px(pad * 0.6))
-                    .rounded(px(font * 0.6))
-                    .bg(if dark_text {
-                        rgba(0xf4f5f8e6)
-                    } else {
-                        rgba(0x14161ed8)
-                    })
-                    .border_1()
-                    .border_color(rgba(0xffffff38))
-                    .text_size(px(font))
-                    .line_height(px(font * 1.25))
-                    .text_color(rgba(color))
-                    .when(shape.emphasized, |label| {
-                        label.font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .max_w(px(f32::from(viewport.width) * 0.6))
-                    .child(SharedString::from(shape.text.clone())),
+                text_box(text)
+                    .text_color(rgba(0))
+                    .bg(with_alpha(background, ink::MARKER_ALPHA)),
             );
         }
+        root = root.child(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    for (points, width, color) in &pens {
+                        paint_line(window, points, *width, LineCap::Round, rgba(*color));
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+        for text in texts {
+            root = root.child(text_box(text).text_color(rgba(text.color)));
+        }
+        let mut moving = overlay.ink.drawing(now);
 
         // The model's pointer: a halo where it last went, a ripple on
         // clicks. Both move by the clock, and only then are frames asked
         // for.
-        let mut moving = false;
         if let Some((position, since)) = overlay.pointer {
             let rested = since.elapsed().as_secs_f32() - HALO_STAYS;
             let alpha = if overlay.working {

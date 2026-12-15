@@ -20,6 +20,7 @@ pub mod control;
 pub mod core;
 pub mod desktop;
 pub mod hands;
+pub mod ink;
 pub mod input;
 pub mod session;
 pub mod state;

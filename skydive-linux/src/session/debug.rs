@@ -6,6 +6,8 @@
 
 use serde_json::Value;
 
+use crate::ink;
+
 /// The longest text the panel quotes.
 const QUOTED: usize = 60;
 
@@ -70,6 +72,27 @@ fn raw(command: &Value) -> String {
     }
 }
 
+/// A drawing of the ink profile, in words.
+fn ink_words(command: &Value) -> Option<String> {
+    let pair = |(x, y): ink::Point| format!("{}, {}", number(x.into()), number(y.into()));
+    Some(match ink::Op::from_command(command)? {
+        ink::Op::Clear => "clear the ink".into(),
+        ink::Op::Text(text) => format!("write {} at {}", quote(&text.text), pair(text.at)),
+        ink::Op::Stroke(stroke) => {
+            let tool = match stroke.tool {
+                ink::Tool::Pen => "pen",
+                ink::Tool::Marker => "marker",
+                ink::Tool::Eraser => "erase",
+            };
+            let first = pair(*stroke.points.first()?);
+            match stroke.points.len() {
+                1 => format!("{tool} at {first}"),
+                n => format!("{tool} {first} → {} ({n} points)", pair(*stroke.points.last()?)),
+            }
+        }
+    })
+}
+
 /// What a command asks for, in words.
 pub fn describe(command: &Value) -> String {
     let kind = command["type"].as_str().unwrap_or("");
@@ -127,18 +150,9 @@ pub fn describe(command: &Value) -> String {
                 .map_or("?".into(), |ms| number(ms / 1000.0))
         ),
         "computer.confirm.cancel" => "take the review back".into(),
-        "computer.clear" => "clear the drawings".into(),
-        "computer.label" => format!(
-            "draw label {} at {}",
-            quote(str_field("text").unwrap_or_default()),
-            at(&command["at"])
-        ),
-        "computer.box" | "computer.line" | "computer.rect" | "computer.fill" => format!(
-            "draw {} {} → {}",
-            kind.trim_start_matches("computer."),
-            at(&command["from"]),
-            at(&command["to"])
-        ),
+        "computer.ink" | "computer.text1" | "computer.annotations.clear" => {
+            ink_words(command).unwrap_or_else(|| format!("ink ? {}", raw(command)))
+        }
         _ => format!(
             "{} {}",
             if kind.is_empty() { "?" } else { kind },
@@ -191,9 +205,14 @@ mod tests {
                 "review “discard document” at 256, 370 for 10 s",
             ),
             (
-                json!({"type":"computer.rect","from":[1,2],"to":[3,4]}),
-                "draw rect 1, 2 → 3, 4",
+                json!({"type":"computer.ink","style":"marker","points":[[1,2],[3,4],[5,6]]}),
+                "marker 1, 2 → 5, 6 (3 points)",
             ),
+            (
+                json!({"type":"computer.text1","at":[10,20],"text":"total"}),
+                "write “total” at 10, 20",
+            ),
+            (json!({"type":"computer.annotations.clear"}), "clear the ink"),
             (json!({"type":"computer.stop"}), "end of turn"),
         ];
         for (command, words) in cases {

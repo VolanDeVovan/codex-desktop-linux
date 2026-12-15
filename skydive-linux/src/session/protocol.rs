@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::hands::{Action, Coord, Report, Status};
+use crate::ink;
 use crate::input::{Button, keysym_for_key, typing::keysym_for_char};
 
 /// What the offer says this client can do beyond the base commands.
@@ -17,129 +18,9 @@ pub const COMMAND_EXTENSIONS: [&str; 2] = ["confirm", "hangup"];
 /// The longest pause and the longest review the helper will sit through.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ShapeKind {
-    Label,
-    Box,
-    Line,
-    Rect,
-    Fill,
-}
-
-/// One drawing of the model's, in video pixels and RGBA colours.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Shape {
-    pub kind: ShapeKind,
-    pub from: (f32, f32),
-    pub to: (f32, f32),
-    pub stroke: Option<u32>,
-    pub fill: Option<u32>,
-    pub width: f32,
-    pub text: String,
-    pub size: f32,
-    pub emphasized: bool,
-}
-
-/// The server's colour names and `#rrggbb[aa]`.
-fn color(name: &str) -> Option<u32> {
-    if let Some(hex) = name.strip_prefix('#') {
-        let value = u32::from_str_radix(hex, 16).ok()?;
-        return match hex.len() {
-            6 => Some(value << 8 | 0xff),
-            8 => Some(value),
-            _ => None,
-        };
-    }
-    Some(match name {
-        "black" => 0x101114ff,
-        "blue" => 0x3b8effff,
-        "cyan" => 0x35d0e6ff,
-        "gray" => 0x9aa0a8ff,
-        "green" => 0x32c276ff,
-        "orange" => 0xff9230ff,
-        "primary" => 0xf5f6f8ff,
-        "purple" => 0xa878ffff,
-        "red" => 0xff5148ff,
-        "secondary" => 0xc2c6cdff,
-        "white" => 0xffffffff,
-        "yellow" => 0xffd23cff,
-        _ => return None,
-    })
-}
-
-/// Point size and weight of the server's text styles (the macOS ones).
-fn text_style(name: &str) -> (f32, bool) {
-    match name {
-        "largetitle" => (26.0, false),
-        "title1" => (22.0, false),
-        "title2" => (17.0, false),
-        "title3" => (15.0, false),
-        "headline" => (13.0, true),
-        "callout" => (12.0, false),
-        "subheadline" => (11.0, false),
-        "footnote" => (10.0, false),
-        "caption1" => (10.0, false),
-        "caption2" => (9.0, false),
-        _ => (13.0, false),
-    }
-}
-
 fn point(value: &Value) -> Option<(f64, f64)> {
     let list = value.as_array()?;
     Some((list.first()?.as_f64()?, list.get(1)?.as_f64()?))
-}
-
-impl Shape {
-    fn parse(kind: ShapeKind, command: &Value) -> Option<Shape> {
-        let style = &command["style"];
-        let named = |field: &str| style[field].as_str().and_then(color);
-        let width = style["width"].as_f64().unwrap_or(2.5) as f32;
-        let at = |field: &str| point(&command[field]).map(|(x, y)| (x as f32, y as f32));
-        if kind == ShapeKind::Label {
-            let at = at("at")?;
-            let (mut size, emphasized) = text_style(style["text_style"].as_str().unwrap_or("body"));
-            if let Some(explicit) = style["size"].as_f64() {
-                size = explicit as f32;
-            }
-            return Some(Shape {
-                kind,
-                from: at,
-                to: at,
-                stroke: named("color").or(Some(0xffffffff)),
-                fill: None,
-                width,
-                text: command["text"].as_str()?.to_string(),
-                size,
-                emphasized: emphasized || style["emphasized"].as_bool().unwrap_or(false),
-            });
-        }
-        let (a, b) = (at("from")?, at("to")?);
-        let (from, to) = if kind == ShapeKind::Line {
-            (a, b)
-        } else {
-            ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)))
-        };
-        let stroke = named("stroke").or(named("color"));
-        Some(Shape {
-            kind,
-            from,
-            to,
-            stroke: match kind {
-                ShapeKind::Fill => None,
-                ShapeKind::Rect => stroke,
-                _ => stroke.or(Some(0xffffffff)),
-            },
-            fill: match kind {
-                ShapeKind::Fill => named("fill").or(stroke).or(Some(0xffffff40)),
-                ShapeKind::Rect => named("fill"),
-                _ => None,
-            },
-            width,
-            text: String::new(),
-            size: 0.0,
-            emphasized: false,
-        })
-    }
 }
 
 /// One command of the model's, ready to be carried out.
@@ -147,9 +28,8 @@ impl Shape {
 pub enum Command {
     /// For the hands.
     Act(Action),
-    Draw(Shape),
-    /// Wipe the drawings.
-    Clear,
+    /// Ink on the desktop, or `annotations.clear`.
+    Ink(ink::Op),
     /// The model is done with this turn.
     Stop,
     /// The model ends the session.
@@ -190,7 +70,6 @@ impl Command {
             Some(name) => keysym_for_key(name).ok_or(Command::Refused("unknown_key")),
             None => Err(INVALID),
         };
-        let draw = |kind| Shape::parse(kind, command).map_or(INVALID, Command::Draw);
         match command["type"].as_str().unwrap_or("") {
             // Seen: {x: {absolute}, y: {absolute}}.
             "computer.move" => match (coord(&command["x"]), coord(&command["y"])) {
@@ -242,12 +121,10 @@ impl Command {
                 _ => INVALID,
             },
             "computer.confirm.cancel" => Command::ReviewCancel,
-            "computer.clear" => Command::Clear,
-            "computer.label" => draw(ShapeKind::Label),
-            "computer.box" => draw(ShapeKind::Box),
-            "computer.line" => draw(ShapeKind::Line),
-            "computer.rect" => draw(ShapeKind::Rect),
-            "computer.fill" => draw(ShapeKind::Fill),
+            // The ink profile; the shapes are assumed, see `ink`.
+            "computer.ink" | "computer.text1" | "computer.annotations.clear" => {
+                ink::Op::from_command(command).map_or(INVALID, Command::Ink)
+            }
             _ => Command::Refused("unsupported_command"),
         }
     }
@@ -442,51 +319,30 @@ mod tests {
             Command::Refused("invalid_command")
         );
         assert_eq!(
-            parse(json!({"type":"computer.label","at":[1,2]})),
+            parse(json!({"type":"computer.text1","at":[1,2]})),
             Command::Refused("invalid_command")
         );
     }
 
     #[test]
-    fn parses_the_drawing_commands_the_server_sends() {
-        let Command::Draw(rect) = parse(
-            json!({"style":{"fill":"#32c27660","stroke":"green","width":3.0},
-            "type":"computer.rect","from":[954,190],"to":[754,110]}),
-        ) else {
-            panic!("a rectangle")
-        };
-        assert_eq!((rect.from, rect.to), ((754.0, 110.0), (954.0, 190.0)));
+    fn ink_commands_go_to_the_ink() {
+        assert!(matches!(
+            parse(json!({"type":"computer.ink","style":"pen","points":[[1,2],[3,4]]})),
+            Command::Ink(ink::Op::Stroke(_))
+        ));
         assert_eq!(
-            (rect.fill, rect.stroke),
-            (Some(0x32c27660), Some(0x32c276ff))
+            parse(json!({"type":"computer.annotations.clear"})),
+            Command::Ink(ink::Op::Clear)
         );
-        let Command::Draw(label) = parse(
-            json!({"at":[384,530],"style":{"color":"cyan","text_style":"largetitle"},
-            "type":"computer.label","text":"Label"}),
-        ) else {
-            panic!("a label")
-        };
         assert_eq!(
-            (label.kind, label.size, label.text.as_str()),
-            (ShapeKind::Label, 26.0, "Label")
+            parse(json!({"type":"computer.ink","points":[]})),
+            Command::Refused("invalid_command")
         );
-        let Command::Draw(fill) = parse(json!({"style":{"fill":"purple"},"type":"computer.fill",
-            "from":[754,270],"to":[954,350]}))
-        else {
-            panic!("a fill")
-        };
-        assert_eq!((fill.fill, fill.stroke), (Some(0xa878ffff), None));
-        let Command::Draw(line) = parse(
-            json!({"style":{"stroke":"orange","width":4.0},"type":"computer.line",
-            "from":[70,300],"to":[270,260]}),
-        ) else {
-            panic!("a line")
-        };
+        // The original profile is gone.
         assert_eq!(
-            (line.from, line.to, line.width),
-            ((70.0, 300.0), (270.0, 260.0), 4.0)
+            parse(json!({"type":"computer.rect","from":[1,2],"to":[3,4]})),
+            Command::Refused("unsupported_command")
         );
-        assert_eq!(parse(json!({"type":"computer.clear"})), Command::Clear);
     }
 
     #[test]

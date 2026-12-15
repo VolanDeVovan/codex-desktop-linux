@@ -415,7 +415,7 @@ impl Core {
             "voice": self.state.voice,
             "phase": format!("{:?}", self.state.phase),
             "status": self.state.status(Instant::now()),
-            "drawings": self.state.shapes.len(),
+            "drawings": self.state.ink.len(),
             "video": [self.state.video.0, self.state.video.1],
             "chatgpt": self.chatgpt.is_some(),
             "session": self.session.as_ref().map(Session::report),
@@ -621,13 +621,13 @@ impl Core {
         state.focused = state.focused && state.open;
         // Drawings stay where they are until the user clears them or hides
         // Skydive.
-        if state.shapes.is_empty() {
+        if state.ink.is_empty() {
             state.shared = None;
         }
     }
 
     fn clear_drawings(&mut self) {
-        self.state.shapes.clear();
+        self.state.ink.clear();
         if self.session.is_none() {
             self.state.shared = None;
         }

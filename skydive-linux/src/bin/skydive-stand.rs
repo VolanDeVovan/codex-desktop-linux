@@ -361,17 +361,34 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
         state.title = "Marking up the flyer".into();
         state.pointer = Some(((610.0, 372.0), now));
         state.clicked = Some(now);
+        // A circle round the typo, a marker over the dates, a correction,
+        // and an erased stroke.
+        let circle: Vec<[f64; 2]> = (0..=48)
+            .map(|i| {
+                let a = i as f64 / 48.0 * std::f64::consts::TAU;
+                [210.0 + 130.0 * a.cos(), 190.0 + 46.0 * a.sin()]
+            })
+            .collect();
         for command in [
-            json!({"type":"computer.box","style":{"stroke":"cyan"},"from":[90,150],"to":[330,230]}),
-            json!({"type":"computer.line","style":{"stroke":"orange","width":4.0},"from":[90,330],"to":[330,290]}),
-            json!({"type":"computer.rect","style":{"fill":"#32c27660","stroke":"green","width":3.0},"from":[700,150],"to":[930,230]}),
-            json!({"type":"computer.fill","style":{"fill":"#a878ff70"},"from":[700,290],"to":[930,370]}),
-            json!({"type":"computer.label","at":[110,170],"style":{"color":"white","text_style":"title2"},"text":"Опечатка: FESTVIAL"}),
-            json!({"type":"computer.label","at":[720,310],"style":{"color":"yellow","text_style":"headline"},"text":"Doors open after the show starts"}),
-            json!({"type":"computer.label","at":[380,470],"style":{"color":"black","text_style":"largetitle"},"text":"Two prices: $10 and $15"}),
+            json!({"type":"computer.ink","style":"marker","color":"yellow","width":18,
+                "points":[[700,300],[930,300]]}),
+            json!({"type":"computer.ink","style":"pen","color":"red","width":4,"speed":900,
+                "points":circle}),
+            json!({"type":"computer.ink","style":"pen","color":"orange","width":4,
+                "points":[[90,330],[180,300],[330,290]]}),
+            json!({"type":"computer.ink","style":"eraser","width":30,
+                "points":[[180,270],[180,330]]}),
+            json!({"type":"computer.text1","at":[110,250],"color":"red","size":22,
+                "text":"Опечатка: FESTVIAL"}),
+            json!({"type":"computer.text1","at":[700,320],"color":"white","background":"#101114",
+                "text":"Doors open after the show starts"}),
+            json!({"type":"computer.ink","style":"pen","color":"cyan","width":3,
+                "points":[[380,500],[640,500]]}),
+            json!({"type":"computer.text1","at":[380,460],"color":"cyan","size":26,
+                "text":"Two prices: $10 and $15"}),
         ] {
-            if let Command::Draw(shape) = Command::parse(&command) {
-                state.shapes.push(shape);
+            if let Command::Ink(op) = Command::parse(&command) {
+                state.ink.apply(op, now);
             }
         }
     }

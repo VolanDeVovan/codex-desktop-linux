@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::desktop::{SharedOutput, Surfaces};
 use crate::session::link::LinkLine;
-use crate::session::protocol::Shape;
+use crate::ink::Ink;
 
 /// How long a notice stays on the status pill.
 const NOTICE: Duration = Duration::from_secs(6);
@@ -189,8 +189,8 @@ pub struct State {
     pub notice: Option<(String, Instant)>,
     pub safety_check: bool,
     pub review: Option<Review>,
-    /// The model's drawings; they outlive the session until cleared.
-    pub shapes: Vec<Shape>,
+    /// The model's ink; it outlives the session until cleared.
+    pub ink: Ink,
     /// Where the model's pointer is going, in video pixels, and since when.
     pub pointer: Option<((f32, f32), Instant)>,
     pub clicked: Option<Instant>,
@@ -220,7 +220,7 @@ impl Default for State {
             notice: None,
             safety_check: false,
             review: None,
-            shapes: Vec::new(),
+            ink: Ink::default(),
             pointer: None,
             clicked: None,
             video: (1024, 640),
@@ -264,7 +264,7 @@ pub struct StatusLine {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Overlay {
-    pub shapes: Vec<Shape>,
+    pub ink: Ink,
     pub video: (u32, u32),
     pub pointer: Option<((f32, f32), Instant)>,
     pub clicked: Option<Instant>,
@@ -374,7 +374,7 @@ impl State {
             voice: self.voice,
             mic_level: self.mic_level,
         });
-        let clear = !self.shapes.is_empty() && self.phase != Phase::Working;
+        let clear = !self.ink.is_empty() && self.phase != Phase::Working;
         let status = match self.status(now) {
             None if !clear => None,
             text => Some(StatusLine {
@@ -389,9 +389,9 @@ impl State {
             lines: self.log.shown(),
         });
         let overlay =
-            (self.live() || !self.shapes.is_empty() || self.pointer.is_some() || debug.is_some())
+            (self.live() || !self.ink.is_empty() || self.pointer.is_some() || debug.is_some())
                 .then(|| Overlay {
-                    shapes: self.shapes.clone(),
+                    ink: self.ink.clone(),
                     video: self.video,
                     pointer: self.pointer,
                     clicked: self.clicked,
@@ -475,14 +475,11 @@ mod tests {
         let now = Instant::now();
         let mut state = State::default();
         assert_eq!(state.snapshot(now).overlay, None);
-        let crate::session::protocol::Command::Draw(shape) =
-            crate::session::protocol::Command::parse(&serde_json::json!({
-                "type": "computer.line", "from": [0, 0], "to": [10, 10]
-            }))
-        else {
-            panic!("a line")
-        };
-        state.shapes.push(shape);
+        let line = crate::ink::Op::from_command(&serde_json::json!({
+            "type": "computer.ink", "points": [[0, 0], [10, 10]]
+        }))
+        .expect("a line");
+        state.ink.apply(line, now);
         let snapshot = state.snapshot(now);
         assert!(snapshot.overlay.is_some());
         assert_eq!(
