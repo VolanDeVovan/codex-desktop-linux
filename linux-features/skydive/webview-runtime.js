@@ -1,9 +1,11 @@
-/* Skydive on Linux, settings in the General page. Appended to the webview
-   runtime entry as text: no line comments, every statement ends with a
-   semicolon or a brace. __SERVICES__ is the module that exports the
-   desktop appServices. */
+/* Skydive on Linux in the webview: the settings element of Settings →
+   Skydive, and the state and actions of the sidebar button. Appended to the
+   webview runtime entry as text: no line comments, every statement ends with
+   a semicolon or a brace. __SERVICES__ is the module that exports the
+   desktop appServices, __GLYPHS__ the button's glyphs by state and
+   __SETTINGS_PATH__ the settings section's route. */
 ;(() => {
-  const VERSION = "codex-linux-skydive-settings-v1";
+  const VERSION = "codex-linux-skydive-v2";
   if (globalThis.codexLinuxSkydiveVersion === VERSION) return;
   globalThis.codexLinuxSkydiveVersion = VERSION;
   const TAG = "codex-linux-skydive-settings";
@@ -71,7 +73,8 @@
     const style = node("style", { id: "codex-linux-skydive-style" });
     style.textContent = [
       TAG + "{display:block}",
-      ".cls-sd{display:flex;flex-direction:column;gap:8px;margin-bottom:24px}",
+      ".cls-sd{display:flex;flex-direction:column;gap:24px}",
+      ".cls-sd-section{display:flex;flex-direction:column;gap:8px}",
       ".cls-sd-title{font-size:15px;font-weight:500;color:" + fg + "}",
       ".cls-sd-group{display:flex;flex-direction:column;border:1px solid " + border + ";border-radius:10px}",
       ".cls-sd-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px}",
@@ -105,12 +108,11 @@
   }
   function mount(root) {
     installStyle();
-    const group = node("div", { className: "cls-sd-group" });
-    const section = node("section", { className: "cls-sd", "aria-label": "Skydive" }, [
-      node("div", { className: "cls-sd-title", text: "Skydive" }),
-      group,
-    ]);
-    root.replaceChildren(section);
+    const page = node("div", { className: "cls-sd" });
+    root.replaceChildren(page);
+    function show(...rows) {
+      page.replaceChildren(node("div", { className: "cls-sd-group" }, rows));
+    }
     let busy = false;
     function row(kind, label, hint, controls, extra = []) {
       const wide = kind === "text";
@@ -199,21 +201,116 @@
       }
       return row(item.kind, item.label, item.hint, [node("div", { className: "cls-sd-code", text: item.value ?? "" })], [error]);
     }
+    /* One group per section; the page is already titled Skydive, so a
+       section's own title shows only where there are several. */
     function render(sections) {
-      const open = row("action", "Open Skydive", "Shows the composer at the top of the screen. Ask by voice or type; Skydive sees the screen you share and works your apps.", [
-        button("Open", () => post({ action: "open" }).catch(() => {})),
-      ]);
-      group.replaceChildren(open, ...sections.flatMap((entry) => (entry.controls ?? []).map(control)));
+      page.replaceChildren(...sections.map((entry) => node("section", { className: "cls-sd-section", "aria-label": entry.title || null }, [
+        sections.length > 1 && entry.title ? node("div", { className: "cls-sd-title", text: entry.title }) : null,
+        node("div", { className: "cls-sd-group" }, (entry.controls ?? []).map(control)),
+      ])));
     }
     function unavailable(message) {
-      group.replaceChildren(row("info", "Skydive is not available", message, [button("Retry", load)]));
+      show(row("info", "Skydive is not available", message, [button("Retry", load)]));
     }
     function load() {
-      group.replaceChildren(row("info", "Skydive", "Starting…", []));
+      show(row("info", "Skydive", "Starting…", []));
       request({ action: "settings", refresh: true }, unavailable);
     }
     load();
   }
+  /* The sidebar button: the bundle draws it with the footer's own icon
+     button, tooltip and context menu, and reads everything else from here
+     through useSyncExternalStore. The state comes from the main process,
+     which answers a state request once the helper reports a change. */
+  const LABELS = { closed: "Open Skydive", visible: "Hide Skydive", working: "Stop Skydive" };
+  const GLYPHS = __GLYPHS__;
+  const listeners = new Set();
+  let info = null;
+  let current = null;
+  let pending = false;
+  let failure = null;
+  let failureTimer = 0;
+  let polling = false;
+  function openSettings() {
+    window.postMessage({ type: "navigate-to-route", path: __SETTINGS_PATH__ }, "*");
+  }
+  const menu = [
+    {
+      id: "skydive-settings",
+      message: { id: "settings.skydive.core.title", defaultMessage: "Skydive settings" },
+      onSelect: openSettings,
+      selectAfterClose: true,
+    },
+  ];
+  function phase() {
+    const launcher = info?.launcher;
+    return launcher?.working ? "working" : launcher?.visible ? "visible" : "closed";
+  }
+  function publish() {
+    if (info?.installed !== true) {
+      current = null;
+    } else {
+      const state = phase();
+      current = {
+        state,
+        label: failure ?? LABELS[state],
+        expanded: state === "working" ? undefined : state === "visible",
+        pending,
+        menu,
+        icon: GLYPHS[state],
+        activate,
+      };
+    }
+    for (const listener of [...listeners]) listener();
+  }
+  async function poll() {
+    if (polling) return;
+    polling = true;
+    try {
+      while (listeners.size > 0) {
+        try {
+          info = await post({ action: "state", since: info?.version ?? -1 }, 30000);
+          publish();
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        }
+      }
+    } finally {
+      polling = false;
+    }
+  }
+  async function activate() {
+    if (pending) return;
+    const state = phase();
+    const action = state === "working" ? "stop" : state === "visible" ? "hide" : "open";
+    pending = true;
+    failure = null;
+    clearTimeout(failureTimer);
+    publish();
+    try {
+      await post({ action });
+    } catch (error) {
+      console.warn("Skydive:", error instanceof Error ? error.message : error);
+      failure = action === "stop" ? "Couldn\u2019t stop Skydive" : "Couldn\u2019t open Skydive";
+      failureTimer = setTimeout(() => {
+        failure = null;
+        publish();
+      }, 4000);
+    } finally {
+      pending = false;
+      publish();
+    }
+  }
+  globalThis.codexLinuxSkydiveLauncher = {
+    subscribe(listener) {
+      listeners.add(listener);
+      poll();
+      return () => listeners.delete(listener);
+    },
+    snapshot() {
+      return current;
+    },
+  };
   if (!globalThis.customElements || customElements.get(TAG)) return;
   customElements.define(TAG, class extends HTMLElement {
     connectedCallback() {

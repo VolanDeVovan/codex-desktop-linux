@@ -2,19 +2,21 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const { findMatchingBrace } = require("../../scripts/patches/lib/minified-js.js");
+const { listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js");
 
 // Skydive on Linux: the official Linux build ships no Skydive code at all
 // (no helper controller, no settings page), so this feature adds its own.
 //
 // - main bundle: one fetch route for the webview, the settings socket of
 //   the macOS helper protocol, and the helper's lifecycle;
-// - webview runtime entry: a custom element that draws the settings;
-// - General settings page: that element as the first child of the page.
+// - webview runtime entry: the settings element and the sidebar button's
+//   state and actions;
+// - settings: a Skydive section of its own, Settings → Skydive, as on macOS;
+// - sidebar: the Skydive button right of the profile, as on macOS.
 
 const HANDLER_NAME = "linux-skydive";
-const RUNTIME_VERSION = "codex-linux-skydive-settings-v1";
-const SETTINGS_ELEMENT = "codex-linux-skydive-settings";
-const SETTINGS_COMPONENT = "codexLinuxSkydiveSettings";
+const RUNTIME_VERSION = "codex-linux-skydive-v2";
 
 function warn(message, patchName) {
   console.warn(`WARN: ${message} - skipping ${patchName}`);
@@ -115,7 +117,10 @@ function runtimeEntryServicesModule(source) {
 }
 
 function webviewRuntimeSource(servicesModule) {
-  return inlineSource("webview-runtime.js").replace("__SERVICES__", () => servicesModule);
+  return inlineSource("webview-runtime.js")
+    .replace("__SERVICES__", () => servicesModule)
+    .replace("__GLYPHS__", () => JSON.stringify(LAUNCHER_GLYPHS))
+    .replace("__SETTINGS_PATH__", () => JSON.stringify(SETTINGS_PATH));
 }
 
 function applyRuntimeEntryPatch(source) {
@@ -128,75 +133,361 @@ function applyRuntimeEntryPatch(source) {
   return `${source}\n${webviewRuntimeSource(servicesModule)}`;
 }
 
-// Settings: the official General settings page wraps its content in a page
-// component titled by the `general-settings` slug. Skydive leads the page
-// children with one custom element, named through a module-level binding the
-// way other Linux settings features name their components; the webview
-// runtime defines the element and owns its DOM.
-const GENERAL_SETTINGS_PAGE_NEEDLES = ['slug:"general-settings"', '"settings.general.groupTitle"'];
-const GENERAL_SETTINGS_PAGE_TITLE =
-  /\(0,([A-Za-z_$][\w$]*)\.jsx\)\([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?,\{slug:"general-settings"\}\)/g;
-const SETTINGS_BINDING = `;var ${SETTINGS_COMPONENT}=${JSON.stringify(SETTINGS_ELEMENT)};`;
+// The rest lives in the webview chunks, patched after they are unpacked.
+// The official webview is an rspack build: every module is a factory inside
+// `__webpack_modules__={id(module,exports,require){...},...}`, minified names
+// are only unique inside one factory, and a module may be copied into several
+// lazily loaded chunks.
+const ID = "[A-Za-z_$][\\w$]*";
+const REF = `${ID}(?:\\.${ID})*`;
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function inspectGeneralSettingsPage(source) {
-  const pages = [];
-  for (const title of source.matchAll(GENERAL_SETTINGS_PAGE_TITLE)) {
-    const jsx = escapeRegExp(title[1]);
-    const bodyStart = title.index + title[0].length;
-    const nextFunction = source.indexOf("function ", bodyStart);
-    const body = source.slice(bodyStart, nextFunction === -1 ? source.length : nextFunction);
-    // The page children: Linux settings components first, then the page
-    // content and anything other features put after it.
-    const pageCall = new RegExp(
-      `\\(0,${jsx}\\.jsxs\\)\\([A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)?,\\{(?:overview:[A-Za-z_$][\\w$]*,)?title:[A-Za-z_$][\\w$]*,children:\\[((?:\\(0,${jsx}\\.jsx\\)\\(codexLinux[A-Za-z]+,\\{\\}\\),)*)[A-Za-z_$][\\w$]*,`,
-      "g",
-    );
-    for (const call of body.matchAll(pageCall)) {
-      pages.push({
-        jsx: title[1],
-        patched: call[1].includes(`(${SETTINGS_COMPONENT},{})`),
-        insertAt: bodyStart + call.index + call[0].indexOf("children:[") + "children:[".length,
-      });
+function rspackModules(source) {
+  const start = source.indexOf("__webpack_modules__={");
+  if (start < 0) return [];
+  const header = new RegExp(`^,?("[^"]+"|${ID}|\\d+)(?:(?:\\(((?:${ID}(?:,${ID}){0,2})?)\\))|(?::(\\()?function\\(((?:${ID}(?:,${ID}){0,2})?)\\)))\\{`, "u");
+  const modules = [];
+  let index = start + "__webpack_modules__={".length;
+  while (index < source.length) {
+    const match = header.exec(source.slice(index, index + 200));
+    if (match == null) break;
+    const open = index + match[0].length - 1;
+    const close = findMatchingBrace(source, open);
+    if (close < 0) break;
+    modules.push({ id: match[1], params: (match[2] ?? match[4]).split(","), start: open, end: close + 1 });
+    index = close + 1;
+    if (match[3] != null && source[index] === ")") index += 1;
+  }
+  return modules;
+}
+
+function moduleAt(source, index) {
+  return rspackModules(source).find(({ start, end }) => start < index && index < end) ?? null;
+}
+
+// Module-level imports such as `var n=a("ABep"),r=a("QosV")`: names the
+// inserted code may use from anywhere in its factory.
+function moduleImports(body, requireParam) {
+  const imports = new Set();
+  if (requireParam == null) return imports;
+  const require = escapeRegExp(requireParam);
+  for (const match of body.matchAll(new RegExp(`[{};,]\\s*(?:var |let |const )?(${ID})=${require}\\("[^"]+"\\)(?=[,;])`, "gu"))) {
+    imports.add(match[1]);
+  }
+  return imports;
+}
+
+function imported(imports, ...references) {
+  return references.every((reference) => imports.has(reference.split(".")[0]));
+}
+
+function unique(source, pattern) {
+  const matches = [...source.matchAll(pattern)];
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// One webview asset as text, with edits collected before anything is written.
+function webviewAssets(extractedDir, needles) {
+  const assetsDir = path.join(extractedDir, "webview", "assets");
+  return listWebviewScriptAssets(extractedDir)
+    .map((name) => ({ name, file: path.join(assetsDir, name) }))
+    .map((asset) => ({ ...asset, source: fs.readFileSync(asset.file, "utf8") }))
+    .filter(({ source }) => needles.some((needle) => source.includes(needle)));
+}
+
+// Every contract either recognises its upstream site as already patched,
+// returns its edits, or throws; nothing is written unless all of them hold.
+function applyContracts(extractedDir, needles, contracts) {
+  const assets = webviewAssets(extractedDir, needles);
+  const edits = new Map();
+  for (const contract of contracts) {
+    for (const { asset, start, end, text } of contract(assets)) {
+      if (!edits.has(asset)) edits.set(asset, []);
+      edits.get(asset).push({ start, end, text });
     }
   }
-  const useCount = count(source, `(${SETTINGS_COMPONENT},{})`);
-  const bindingCount = count(source, SETTINGS_BINDING);
-  if (pages.length !== 1) return { state: "invalid" };
-  const [page] = pages;
-  if (page.patched && useCount === 1 && bindingCount === 1) return { state: "patched", page };
-  if (!page.patched && useCount === 0 && bindingCount === 0) return { state: "unpatched", page };
-  return { state: "invalid" };
-}
-
-function matchesGeneralSettingsPageContract(source) {
-  return inspectGeneralSettingsPage(source).state !== "invalid";
-}
-
-function applyGeneralSettingsPatch(source) {
-  const contract = inspectGeneralSettingsPage(source);
-  if (contract.state === "patched") return source;
-  if (contract.state !== "unpatched") {
-    warn("Could not find unique General settings page contract", "Skydive settings patch");
-    return source;
+  for (const [asset, list] of edits) {
+    list.sort((a, b) => b.start - a.start);
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].end > list[i - 1].start) throw Error(`overlapping edits in ${asset.name}`);
+    }
   }
-  const { insertAt, jsx } = contract.page;
-  const mounted = `${source.slice(0, insertAt)}(0,${jsx}.jsx)(${SETTINGS_COMPONENT},{}),${source.slice(insertAt)}`;
-  // Keep a trailing source map comment last.
-  const map = mounted.lastIndexOf("\n//# sourceMappingURL=");
-  return map === -1
-    ? `${mounted}\n${SETTINGS_BINDING}`
-    : `${mounted.slice(0, map)}\n${SETTINGS_BINDING}${mounted.slice(map)}`;
+  let changed = 0;
+  for (const [asset, list] of edits) {
+    let text = asset.source;
+    for (const edit of list) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+    fs.writeFileSync(asset.file, text, "utf8");
+    changed += 1;
+  }
+  return changed;
 }
+
+function extractedPatch(name, needles, contracts) {
+  return (extractedDir) => {
+    try {
+      return { matched: true, changed: applyContracts(extractedDir, needles, contracts) };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(`WARN: ${reason} - skipping ${name}`);
+      return { matched: false, changed: 0, reason };
+    }
+  };
+}
+
+function extractedPatchStatus(result, warnings) {
+  if (result?.matched !== true) {
+    return { status: "skipped-optional", reason: result?.reason ?? warnings[0] ?? null };
+  }
+  return result.changed > 0 ? "applied" : "already-applied";
+}
+
+// The glyphs: a six-petal blossom with a pointer in it (Skydive's mark), a
+// chevron while the composer is shown, a stop button while a task runs.
+const BLOSSOM =
+  "M6.76 4.38A3.3 3.3 0 0 1 13.24 4.38A3.3 3.3 0 0 1 16.48 10A3.3 3.3 0 0 1 13.24 15.62" +
+  "A3.3 3.3 0 0 1 6.76 15.62A3.3 3.3 0 0 1 3.52 10A3.3 3.3 0 0 1 6.76 4.38Z";
+const POINTER = "M7.05 6.55 13.35 9.2 10.75 10.75 9.2 13.35Z";
+const LAUNCHER_GLYPHS = {
+  closed: `<path d="${BLOSSOM}${POINTER}" fill="light-dark(#303238, white)" fill-opacity=".44" fill-rule="evenodd"/>`,
+  visible: '<path d="M5.5 8 10 12.5 14.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+  working:
+    '<path d="M10 1.75a8.25 8.25 0 1 1 0 16.5a8.25 8.25 0 1 1 0-16.5ZM8 7h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z" ' +
+    'fill="currentColor" fill-rule="evenodd"/>',
+};
+const NAV_GLYPH =
+  `<path d="${BLOSSOM}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>` +
+  `<path d="${POINTER}" fill="currentColor"/>`;
+
+// Settings → Skydive. The Linux build still carries the macOS section's slug,
+// `native-companion` (codex://settings/native-companion), in the settings
+// navigation with its page, label and icon stubbed out, the entry hidden and
+// the section left out of the section catalog. The patch fills in those five
+// sites: the label "Skydive", a blossom icon, the entry made visible, the
+// catalog entry where macOS has it (after appshots), and a page. The page is exported from the General
+// settings module, so it is drawn by the same settings page frame and titled
+// through the same slug lookup as every other section; its content is the
+// webview runtime's settings element.
+const SETTINGS_SLUG = "native-companion";
+const SETTINGS_PATH = `/settings/${SETTINGS_SLUG}`;
+const SETTINGS_ELEMENT = "codex-linux-skydive-settings";
+const SETTINGS_PAGE = "codexLinuxSkydiveSettingsPage";
+const NAV_ICON = "codexLinuxSkydiveNavIcon";
+const NAV_LABEL = `"${SETTINGS_SLUG}":{id:"settings.nav.skydive",defaultMessage:"Skydive"}`;
+const NAV_VISIBLE = `case"${SETTINGS_SLUG}":return{visible:!0,pending:!1};`;
+const SETTINGS_NEEDLES = [`"${SETTINGS_SLUG}"`, "GeneralSettings:()=>", '{slug:"appshots"}'];
+
+// The label map has General's message under both `native-companion` and
+// `family`; every copy of the module gets the Skydive label.
+function navigationLabelContract(assets) {
+  const pattern = new RegExp(`,"${SETTINGS_SLUG}":(${ID}),family:\\1,`, "g");
+  const owners = assets.filter(({ source }) => source.includes('"settings.nav.accessibility"') &&
+    (source.includes(`"${SETTINGS_SLUG}":`)));
+  const edits = [];
+  let patched = 0;
+  for (const asset of owners) {
+    const done = asset.source.split(`,${NAV_LABEL},family:`).length - 1;
+    const sites = [...asset.source.matchAll(pattern)];
+    const labelMaps = asset.source.split('{accessibility:{id:"settings.nav.accessibility"').length - 1;
+    if (done + sites.length !== labelMaps) throw Error(`could not resolve the settings navigation labels in ${asset.name}`);
+    patched += done;
+    for (const site of sites) {
+      edits.push({ asset, start: site.index, end: site.index + site[0].length, text: `,${NAV_LABEL},family:${site[1]},` });
+    }
+  }
+  if (patched + edits.length === 0) throw Error("could not find the settings navigation labels");
+  return edits;
+}
+
+// The navigation hides the section unless the macOS companion reports ready.
+function navigationVisibilityContract(assets) {
+  const pattern = new RegExp(`case"${SETTINGS_SLUG}":return\\{visible:[^{};]*?,pending:[^{};]*?\\};`, "g");
+  const sites = assets.flatMap((asset) => [...asset.source.matchAll(pattern)].map((site) => ({ asset, site })));
+  if (sites.length !== 1) throw Error(`could not resolve the settings navigation visibility (${sites.length})`);
+  const [{ asset, site }] = sites;
+  if (site[0] === NAV_VISIBLE) return [];
+  return [{ asset, start: site.index, end: site.index + site[0].length, text: NAV_VISIBLE }];
+}
+
+// Icons: `"native-companion":{component:<fallback icon>}` in the icon map.
+function navigationIconContract(assets) {
+  const pattern = new RegExp(`"${SETTINGS_SLUG}":\\{component:(${REF})\\}`, "g");
+  const sites = assets.flatMap((asset) => [...asset.source.matchAll(pattern)].map((site) => ({ asset, site })));
+  if (sites.length !== 1) throw Error(`could not resolve the settings navigation icon (${sites.length})`);
+  const [{ asset, site }] = sites;
+  if (site[1] === NAV_ICON) return [];
+  const module = moduleAt(asset.source, site.index);
+  if (module == null) throw Error("could not resolve the settings icon module");
+  const body = asset.source.slice(module.start, module.end);
+  const jsx = new Set([...body.matchAll(new RegExp(`\\(0,(${ID})\\.jsxs?\\)\\(`, "g"))].map((match) => match[1]));
+  if (jsx.size !== 1 || !imported(moduleImports(body, module.params[2]), [...jsx][0])) {
+    throw Error("could not resolve the settings icon module's JSX runtime");
+  }
+  const icon =
+    `;function ${NAV_ICON}(e){return(0,${[...jsx][0]}.jsx)("svg",{"aria-hidden":"true",width:"20",height:"20",` +
+    `viewBox:"0 0 20 20",...e,dangerouslySetInnerHTML:{__html:${JSON.stringify(NAV_GLYPH)}}})}`;
+  return [
+    { asset, start: site.index, end: site.index + site[0].length, text: `"${SETTINGS_SLUG}":{component:${NAV_ICON}}` },
+    { asset, start: module.end - 1, end: module.end - 1, text: icon },
+  ];
+}
+
+// The section catalog the navigation is built from: macOS lists Skydive
+// right after appshots.
+const CATALOG_ENTRY = `{slug:"${SETTINGS_SLUG}"}`;
+
+function catalogContract(assets) {
+  const owners = assets.flatMap((asset) => {
+    const anchors = asset.source.split('{slug:"appshots"},').length - 1;
+    return anchors === 0 ? [] : [{ asset, anchors }];
+  });
+  if (owners.length !== 1 || owners[0].anchors !== 1) throw Error("could not resolve the settings section catalog");
+  const [{ asset }] = owners;
+  const entries = asset.source.split(CATALOG_ENTRY).length - 1;
+  const at = asset.source.indexOf('{slug:"appshots"},') + '{slug:"appshots"},'.length;
+  if (entries === 1 && asset.source.startsWith(`${CATALOG_ENTRY},`, at)) return [];
+  if (entries !== 0) throw Error("could not resolve the settings section catalog");
+  return [{ asset, start: at, end: at, text: `${CATALOG_ENTRY},` }];
+}
+
+// Routes: `"native-companion":<General page loader>` in the settings route
+// table. Skydive's route loads the same module and takes its own export.
+function routeContract(assets) {
+  const pattern = new RegExp(`\\{"${SETTINGS_SLUG}":(${ID}|${REF}\\((async\\(\\)=>[^;]*?)\\.${SETTINGS_PAGE}\\)),`, "g");
+  const sites = assets.flatMap((asset) => [...asset.source.matchAll(pattern)].map((site) => ({ asset, site })));
+  if (sites.length !== 1) throw Error(`could not resolve the settings route (${sites.length})`);
+  const [{ asset, site }] = sites;
+  if (site[2] != null) return [];
+  const loader = unique(asset.source, new RegExp(`(?<![\\w$.])${escapeRegExp(site[1])}=(${REF})\\((async\\(\\)=>[^;]*?)\\.GeneralSettings\\)`, "g"));
+  if (loader == null) throw Error("could not resolve the General settings route loader");
+  return [{
+    asset,
+    start: site.index,
+    end: site.index + site[0].length,
+    text: `{"${SETTINGS_SLUG}":${loader[1]}(${loader[2]}.${SETTINGS_PAGE}),`,
+  }];
+}
+
+// The page, exported from the General settings module beside GeneralSettings.
+function settingsPageContract(assets) {
+  const owners = assets.filter(({ source }) => source.includes('slug:"general-settings"') && source.includes("GeneralSettings:()=>"));
+  if (owners.length !== 1) throw Error(`could not resolve the General settings module (${owners.length})`);
+  const [asset] = owners;
+  const exported = unique(asset.source, new RegExp(`(${ID})\\.d\\((${ID}),\\{((?:[\\w$]+:\\(\\)=>${ID},)*)GeneralSettings:\\(\\)=>${ID}`, "g"));
+  if (exported == null) throw Error("could not resolve the General settings exports");
+  if (exported[3].includes(`${SETTINGS_PAGE}:()=>`)) {
+    if (asset.source.split(`function ${SETTINGS_PAGE}(`).length !== 2) throw Error("partial Skydive settings page");
+    return [];
+  }
+  const module = moduleAt(asset.source, exported.index);
+  if (module == null) throw Error("could not resolve the General settings module");
+  const body = asset.source.slice(module.start, module.end);
+  const title = unique(body, new RegExp(`\\(0,(${ID})\\.jsx\\)\\((${REF}),\\{slug:"general-settings"\\}\\)`, "g"));
+  if (title == null) throw Error("could not resolve the settings page title");
+  const jsx = title[1];
+  const frame = unique(body, new RegExp(`\\(0,${escapeRegExp(jsx)}\\.jsxs?\\)\\((${REF}),\\{(?:overview:${ID},)?title:${ID},children:`, "g"));
+  if (frame == null || !imported(moduleImports(body, module.params[2]), jsx, title[2], frame[1])) {
+    throw Error("could not resolve the settings page frame");
+  }
+  const page =
+    `;function ${SETTINGS_PAGE}(){return(0,${jsx}.jsx)(${frame[1]},{title:(0,${jsx}.jsx)(${title[2]},{slug:"${SETTINGS_SLUG}"}),` +
+    `children:(0,${jsx}.jsx)("${SETTINGS_ELEMENT}",{})})}`;
+  const exportAt = exported.index + exported[0].lastIndexOf("GeneralSettings:()=>");
+  return [
+    { asset, start: exportAt, end: exportAt, text: `${SETTINGS_PAGE}:()=>${SETTINGS_PAGE},` },
+    { asset, start: module.end - 1, end: module.end - 1, text: page },
+  ];
+}
+
+const applySettingsPatch = extractedPatch("Skydive settings section", SETTINGS_NEEDLES, [
+  navigationLabelContract,
+  navigationVisibilityContract,
+  navigationIconContract,
+  catalogContract,
+  routeContract,
+  settingsPageContract,
+]);
+
+// The sidebar button, right of the profile at the bottom of the sidebar, as
+// on macOS. The footer row renders the profile as `leading` and the usage
+// meter and update button as `trailing`; the button joins `trailing`. It is
+// drawn with the footer's own icon button, tooltip and context menu (the
+// ones of the update button beside it; the glyph is scaled to two thirds of
+// the button the way macOS's own class does), and takes its state and actions from
+// the webview runtime's `codexLinuxSkydiveLauncher`. Without the runtime it
+// renders nothing.
+const LAUNCHER = "codexLinuxSkydiveLauncher";
+const LAUNCHER_NEEDLES = ["alignTrailingWithRows:!0", `function ${LAUNCHER}(`];
+
+function launcherSource({ jsx, react, tooltip, button, menu }) {
+  const j = `(0,${jsx}.jsx)`;
+  return (
+    `;function ${LAUNCHER}Subscribe(e){let t=globalThis.${LAUNCHER};return t?t.subscribe(e):()=>{}}` +
+    `function ${LAUNCHER}Snapshot(){let e=globalThis.${LAUNCHER};return e?e.snapshot():null}` +
+    `function ${LAUNCHER}(){let e=(0,${react}.useSyncExternalStore)(${LAUNCHER}Subscribe,${LAUNCHER}Snapshot);` +
+    `return null==e?null:${j}(${menu},{items:e.menu,children:${j}("div",{className:"contents",children:` +
+    `${j}(${tooltip},{side:"top",content:e.label,children:${j}(${button},{"data-skydive-launcher":!0,pill:!0,selected:!1,` +
+    `"aria-label":e.label,"aria-expanded":e.expanded,disabled:e.pending,disabledTone:"relaxed",onClick:e.activate,` +
+    `children:${j}("svg",{"aria-hidden":"true","data-no-autosize":!0,width:"100%",height:"100%",viewBox:"0 0 20 20",` +
+    `style:{overflow:"visible",scale:"0.666667"},` +
+    `dangerouslySetInnerHTML:{__html:e.icon}})})})})})}`
+  );
+}
+
+function sidebarButtonContract(assets) {
+  const footer = new RegExp(
+    `\\(0,(${ID})\\.jsx\\)\\(${REF},\\{alignTrailingWithRows:!0,leading:${ID},trailing:\\(0,\\1\\.jsxs\\)\\(\\1\\.Fragment,\\{children:\\[${ID},${ID}((?:,\\(0,\\1\\.jsx\\)\\(${ID},\\{\\}\\))*)\\]\\}\\)\\}\\)`,
+    "g",
+  );
+  const sites = assets.flatMap((asset) => [...asset.source.matchAll(footer)].map((site) => ({ asset, site })));
+  if (sites.length !== 1) throw Error(`could not resolve the sidebar footer (${sites.length})`);
+  const [{ asset, site }] = sites;
+  const jsx = site[1];
+  const mounted = `(0,${jsx}.jsx)(${LAUNCHER},{})`;
+  const definitions = asset.source.split(`function ${LAUNCHER}(`).length - 1;
+  if (site[2].includes(mounted)) {
+    if (definitions !== 1) throw Error("partial Skydive sidebar button");
+    return [];
+  }
+  if (definitions !== 0) throw Error("partial Skydive sidebar button");
+  const module = moduleAt(asset.source, site.index);
+  if (module == null) throw Error("could not resolve the sidebar footer module");
+  const body = asset.source.slice(module.start, module.end);
+  const j = escapeRegExp(jsx);
+  // The update button beside it: an icon button in a context menu wrapper,
+  // under a tooltip.
+  const update = unique(body, new RegExp(`\\(0,${j}\\.jsx\\)\\((${ID}),\\{children:\\(0,${j}\\.jsx\\)\\((${REF}),\\{pill:!0,"aria-label":`, "g"));
+  const tooltip = unique(body, new RegExp(`\\(0,${j}\\.jsx\\)\\((${REF}),\\{side:"top",content:${ID},children:${ID}\\}\\)`, "g"));
+  const wrapper = update && unique(body, new RegExp(`function ${escapeRegExp(update[1])}\\(${ID}\\)\\{`, "g"));
+  const wrapperEnd = wrapper && findMatchingBrace(body, wrapper.index + wrapper[0].length - 1);
+  const wrapperBody = wrapper && wrapperEnd > 0 ? body.slice(wrapper.index, wrapperEnd + 1) : "";
+  const menu = wrapperBody.includes("onSelect:") &&
+    unique(wrapperBody, new RegExp(`\\(0,${j}\\.jsx\\)\\((${REF}),\\{items:${ID},children:${ID}\\}\\)`, "g"));
+  const reactNames = new Set([...body.matchAll(new RegExp(`\\(0,(${ID})\\.use(?:State|Effect|SyncExternalStore)\\)\\(`, "g"))].map((match) => match[1]));
+  if (!update || !tooltip || !menu || reactNames.size !== 1) throw Error("could not resolve the sidebar footer's button, tooltip and menu");
+  const references = { jsx, react: [...reactNames][0], tooltip: tooltip[1], button: update[2], menu: menu[1] };
+  if (!imported(moduleImports(body, module.params[2]), ...Object.values(references))) {
+    throw Error("could not resolve the sidebar footer's imports");
+  }
+  const insertAt = site.index + site[0].length - "]})})".length;
+  return [
+    { asset, start: insertAt, end: insertAt, text: `,${mounted}` },
+    { asset, start: module.end - 1, end: module.end - 1, text: launcherSource(references) },
+  ];
+}
+
+const applySidebarButtonPatch = extractedPatch("Skydive sidebar button", LAUNCHER_NEEDLES, [sidebarButtonContract]);
 
 module.exports = {
-  applyGeneralSettingsPatch,
+  LAUNCHER,
+  SETTINGS_PATH,
   applyMainBundlePatch,
   applyRuntimeEntryPatch,
-  matchesGeneralSettingsPageContract,
+  applySettingsPatch,
+  applySidebarButtonPatch,
+  rspackModules,
   descriptors: [
     {
       id: "main-handler",
@@ -216,15 +507,20 @@ module.exports = {
       apply: applyRuntimeEntryPatch,
     },
     {
-      id: "settings",
-      phase: "webview-asset",
+      id: "settings-section",
+      phase: "extracted-app:post-webview",
       order: 20720,
       ciPolicy: "optional",
-      assetNeedles: GENERAL_SETTINGS_PAGE_NEEDLES,
-      assetMatch: matchesGeneralSettingsPageContract,
-      missingDescription: "General settings page bundle",
-      skipDescription: "Skydive settings patch",
-      apply: applyGeneralSettingsPatch,
+      apply: applySettingsPatch,
+      status: extractedPatchStatus,
+    },
+    {
+      id: "sidebar-button",
+      phase: "extracted-app:post-webview",
+      order: 20730,
+      ciPolicy: "optional",
+      apply: applySidebarButtonPatch,
+      status: extractedPatchStatus,
     },
   ],
 };

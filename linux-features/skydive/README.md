@@ -3,8 +3,8 @@
 Skydive is the assistant that watches a shared screen, talks, draws on it and
 works the pointer and keyboard. OpenAI ships it for macOS only: the official
 Linux build has no Skydive code at all. This optional feature adds a Linux
-client, `codex-skydive-linux`, and a **Skydive** section at the top of
-**Settings → General**.
+client, `codex-skydive-linux`, a Skydive button in the ChatGPT sidebar and a
+**Settings → Skydive** section, where the macOS app has them.
 
 It talks to the same service as the macOS app with the ChatGPT account the
 desktop app is signed in to. The service is unofficial ground on Linux: it can
@@ -59,9 +59,16 @@ PipeWire GStreamer plugin 1.6 or newer.
 ## Using it
 
 ChatGPT starts the helper in the background (turn **Start with ChatGPT** off
-to start it on first use) and the helper leaves with it. Skydive has no
-global shortcut of its own: bind these two commands to keys in your
-desktop's settings.
+to start it on first use) and the helper leaves with it.
+
+The Skydive button sits at the bottom of the sidebar, right of the profile.
+Its tooltip says what a click does: **Open Skydive** shows the composer,
+**Hide Skydive** hides it, **Stop Skydive** stops the running task. Its
+context menu has **Skydive settings**. The button shows when the helper is
+installed.
+
+Skydive has no global shortcut of its own: bind these two commands to keys
+in your desktop's settings.
 
 | Command | What it does | macOS key |
 |---|---|---|
@@ -103,7 +110,9 @@ Skydive by name in its dialogs.
 
 ### Settings
 
-**Settings → General → Skydive.**
+**Settings → Skydive** (`codex://settings/native-companion`, the macOS
+route), in the Integrations group of the settings navigation; also the
+sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
 
 - **Custom instructions**: your own words for the model, sent at the start
   of every session the same way the macOS app does. Empty until you write

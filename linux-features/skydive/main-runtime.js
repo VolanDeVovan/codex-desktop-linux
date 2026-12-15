@@ -22,7 +22,13 @@ function codexLinuxSkydiveHost() {
     pending: new Map(),
     waiters: [],
     launcher: { visible: false, working: false, settingsReady: false, canReopen: false },
+    version: 0,
+    watchers: new Set(),
   };
+  function changed() {
+    state.version += 1;
+    for (const wake of state.watchers) wake();
+  }
   function home() {
     return process.env.HOME || os.homedir();
   }
@@ -55,7 +61,7 @@ function codexLinuxSkydiveHost() {
       target.show();
       target.focus();
       target.webContents
-        .executeJavaScript(`window.postMessage({type:"navigate-to-route",path:"/settings/general-settings"},"*");void 0`)
+        .executeJavaScript(`window.postMessage({type:"navigate-to-route",path:"/settings/native-companion"},"*");void 0`)
         .catch(() => {});
     } catch {}
   }
@@ -72,12 +78,16 @@ function codexLinuxSkydiveHost() {
     }
     if (message == null || typeof message !== `object`) return;
     if (message.sequence === -1) {
-      state.launcher = {
+      const launcher = {
         visible: message.visible === true,
         working: message.working === true,
         settingsReady: message.settingsReady === true,
         canReopen: message.canReopen === true,
       };
+      if (JSON.stringify(launcher) !== JSON.stringify(state.launcher)) {
+        state.launcher = launcher;
+        changed();
+      }
       return;
     }
     const waiting = state.pending.get(message.sequence);
@@ -94,6 +104,7 @@ function codexLinuxSkydiveHost() {
       if (state.client !== socket) return;
       state.client = null;
       state.launcher = { visible: false, working: false, settingsReady: false, canReopen: false };
+      changed();
       for (const [sequence, waiting] of state.pending) {
         clearTimeout(waiting.timer);
         waiting.reject(Error(`The Skydive helper stopped`));
@@ -119,6 +130,7 @@ function codexLinuxSkydiveHost() {
         trusted = true;
         if (state.client && state.client !== socket) state.client.destroy();
         state.client = socket;
+        changed();
         for (const wake of state.waiters.splice(0)) wake();
       }
     });
@@ -197,10 +209,30 @@ function codexLinuxSkydiveHost() {
       state.client.write(JSON.stringify({ sequence, ...message }) + `\n`);
     });
   }
-  async function handle(body) {
+  function snapshot() {
+    return { version: state.version, installed: installed(), running: state.client != null, launcher: state.launcher };
+  }
+  /* The sidebar button asks with the version it has and gets an answer when
+     that is no longer the current one, or after 20 s. */
+  function changedSince(version, signal) {
+    if (version !== state.version || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        state.watchers.delete(done);
+        signal?.removeEventListener?.(`abort`, done);
+        resolve();
+      };
+      const timer = setTimeout(done, 20000);
+      state.watchers.add(done);
+      signal?.addEventListener?.(`abort`, done);
+    });
+  }
+  async function handle(body, signal) {
     switch (body.action) {
       case `state`:
-        return { installed: installed(), running: state.client != null, launcher: state.launcher };
+        if (typeof body.since === `number`) await changedSince(body.since, signal);
+        return snapshot();
       case `settings`: {
         const message = { refresh: body.refresh === true };
         if (typeof body.id === `string`) {
@@ -247,7 +279,7 @@ async function codexLinuxSkydiveFetch(requestId, request, signal) {
     } catch {
       throw Error(`Invalid Skydive request`);
     }
-    const answer = await codexLinuxSkydiveHost().handle(body && typeof body === `object` && !Array.isArray(body) ? body : {});
+    const answer = await codexLinuxSkydiveHost().handle(body && typeof body === `object` && !Array.isArray(body) ? body : {}, signal);
     return { response: Response.json(answer ?? null) };
   } catch (error) {
     return {
