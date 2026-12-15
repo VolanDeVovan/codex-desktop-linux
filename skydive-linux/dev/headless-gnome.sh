@@ -15,8 +15,20 @@
 # desktop that shares its screen and gives no way to control it.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-state="${XDG_RUNTIME_DIR:?}/skydive-gnome"
-display=wayland-skydive-gnome
+case "${SKYDIVE_GNOME_LAYOUT:-one}" in
+one)
+  state="${XDG_RUNTIME_DIR:?}/skydive-gnome" display=wayland-skydive-gnome
+  monitors="--virtual-monitor 1920x1200"
+  ;;
+two)
+  state="${XDG_RUNTIME_DIR:?}/skydive-gnome-two" display=wayland-skydive-gnome-two
+  monitors="--virtual-monitor 1920x1080 --virtual-monitor 3840x2160"
+  ;;
+*)
+  echo "SKYDIVE_GNOME_LAYOUT is one or two" >&2
+  exit 2
+  ;;
+esac
 
 # shellcheck source=stand-lib.sh
 source "$here/stand-lib.sh"
@@ -54,7 +66,7 @@ export GSETTINGS_BACKEND=memory
 export XDG_DESKTOP_PORTAL_DIR=$state/portals
 export XDG_CONFIG_HOME=$state/config XDG_STATE_HOME=$state/state XDG_DATA_HOME=$state/data
 unset DISPLAY WAYLAND_DISPLAY
-$mutter/bin/mutter --headless --wayland --virtual-monitor 1920x1200 \
+$mutter/bin/mutter --headless --wayland $monitors \
   --wayland-display $display >"$state/mutter.log" 2>&1 &
 for _ in \$(seq 100); do [ -S "\$XDG_RUNTIME_DIR/$display" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=$display

@@ -88,6 +88,10 @@ needs **Allow Remote Interaction** turned on). The choice is remembered
 at any moment, the portal's dialog included. The session ends when the share
 is stopped from the desktop.
 
+Skydive shares one screen. KDE Plasma does not ask which in a session that
+also gives the input: with more than one monitor it shares them all as one
+picture, and the session ends with "Couldn’t tell which screen is shared".
+
 Before an action that cannot be taken back the model may ask for a review:
 the pointer goes to the place, the status pill counts the seconds down, and
 then the model acts. Touching the mouse or the keyboard in that time takes
@@ -162,3 +166,15 @@ nested niri cannot screencast). Each runs the debug build inside the stand
 with a runtime directory of its own (`helper ARGS`), and the stand tools of
 `cargo build --features stand` (`tool ARGS`): canned surfaces, a check of
 capture and input without the service, and test hands.
+
+The sway, GNOME and KWin stands also come with two monitors
+(`SKYDIVE_SWAY_LAYOUT=two`, `SKYDIVE_GNOME_LAYOUT=two`,
+`SKYDIVE_KWIN_LAYOUT=two`), for a monitor that is turned and one at a
+fractional scale: sway's has both from the start (`SKYDIVE_SWAY_SHARE` names
+the one its portal shares), GNOME's and KWin's are laid out with `gdctl` and
+`kscreen-doctor`. `tool ui-demo working 20 OUTPUT` shows the surfaces the
+way a session that shares that monitor has them, and `tool picture FILE
+move:X,Y` shares a monitor through the portal, moves the pointer to a point
+of the picture and saves the picture the model would get: the pointer is in
+it where the model asked for it, and the drawings of `ui-demo` are where
+they were drawn.

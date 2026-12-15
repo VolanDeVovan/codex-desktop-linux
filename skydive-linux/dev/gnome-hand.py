@@ -4,6 +4,9 @@ and answer the portal dialog the way a user would.
 
     gnome-hand.py click:1211,506 key:Shift_L+Tab key:Return shot:FILE.png wait:1
 
+It sees and clicks on one monitor: the primary one, or the one GNOME_HAND_MONITOR
+names (a connector, e.g. Meta-0).
+
 Run inside the session: dev/headless-gnome.sh run python3 dev/gnome-hand.py ...
 """
 
@@ -50,7 +53,8 @@ def session_with_stream():
               GLib.Variant("(a{sv})", ({"remote-desktop-session-id": GLib.Variant("s", sid)},)),
               "(o)").unpack()[0]
     stream = call(MUTTER_SC, sc, MUTTER_SC + ".Session", "RecordMonitor",
-                  GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 1)})),
+                  GLib.Variant("(sa{sv})", (os.environ.get("GNOME_HAND_MONITOR", ""),
+                                            {"cursor-mode": GLib.Variant("u", 1)})),
                   "(o)").unpack()[0]
     node = {}
     loop = GLib.MainLoop()

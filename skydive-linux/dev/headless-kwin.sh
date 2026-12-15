@@ -9,10 +9,25 @@
 #   dev/headless-kwin.sh tool ARGS     # the debug skydive-stand inside it, e.g. `tool check`
 #   dev/headless-kwin.sh shot FILE     # screenshot (spectacle)
 #   dev/headless-kwin.sh stop
+#
+# SKYDIVE_KWIN_LAYOUT=two is a stand of its own with two 1920x1080 monitors,
+# Virtual-0 and Virtual-1; turn and scale them with kscreen-doctor.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-state="${XDG_RUNTIME_DIR:?}/skydive-kwin"
-display=wayland-skydive-kwin
+case "${SKYDIVE_KWIN_LAYOUT:-one}" in
+one)
+  state="${XDG_RUNTIME_DIR:?}/skydive-kwin" display=wayland-skydive-kwin
+  monitors="--width 1920 --height 1200"
+  ;;
+two)
+  state="${XDG_RUNTIME_DIR:?}/skydive-kwin-two" display=wayland-skydive-kwin-two
+  monitors="--output-count 2 --width 1920 --height 1080"
+  ;;
+*)
+  echo "SKYDIVE_KWIN_LAYOUT is one or two" >&2
+  exit 2
+  ;;
+esac
 
 # shellcheck source=stand-lib.sh
 source "$here/stand-lib.sh"
@@ -47,7 +62,7 @@ unset DISPLAY WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE
 dbus-update-activation-environment WAYLAND_DISPLAY=$display QT_QPA_PLATFORM=wayland DISPLAY= \
   XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_DATA_DIRS \
   XDG_DESKTOP_PORTAL_DIR KWIN_WAYLAND_NO_PERMISSION_CHECKS
-$kwin/bin/kwin_wayland --virtual --width 1920 --height 1200 --no-lockscreen --no-global-shortcuts \
+$kwin/bin/kwin_wayland --virtual $monitors --no-lockscreen --no-global-shortcuts \
   --socket $display >"$state/kwin.log" 2>&1 &
 for _ in \$(seq 100); do [ -S "\$XDG_RUNTIME_DIR/$display" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=$display QT_QPA_PLATFORM=wayland

@@ -8,13 +8,24 @@
 #   dev/headless-sway.sh run CMD       # runs CMD inside the test session
 #   dev/headless-sway.sh helper ARGS   # the debug helper inside it, e.g. `helper toggle`
 #   dev/headless-sway.sh tool ARGS     # the debug skydive-stand inside it, e.g. `tool check`
-#   dev/headless-sway.sh shot FILE     # screenshot (grim)
+#   dev/headless-sway.sh shot FILE [OUTPUT]   # screenshot (grim), of one output if named
 #   dev/headless-sway.sh stop
 #
 # SKYDIVE_SWAY_RENDERER picks the wlroots renderer (default pixman).
+# SKYDIVE_SWAY_LAYOUT=two is a stand of its own with two monitors, one turned
+# a quarter and one at a fractional scale (headless-two.sway);
+# SKYDIVE_SWAY_SHARE names the monitor its portal shares (default HEADLESS-1).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-state="${XDG_RUNTIME_DIR:?}/skydive-sway"
+case "${SKYDIVE_SWAY_LAYOUT:-one}" in
+one) state="${XDG_RUNTIME_DIR:?}/skydive-sway" config="$here/headless.sway" outputs=1 ;;
+two) state="${XDG_RUNTIME_DIR:?}/skydive-sway-two" config="$here/headless-two.sway" outputs=2 ;;
+*)
+  echo "SKYDIVE_SWAY_LAYOUT is one or two" >&2
+  exit 2
+  ;;
+esac
+share="${SKYDIVE_SWAY_SHARE:-HEADLESS-1}"
 
 # shellcheck source=stand-lib.sh
 source "$here/stand-lib.sh"
@@ -34,8 +45,8 @@ start() {
   editor="$(pkg gnome-text-editor)"
   ln -sf "$wlr_portal/share/xdg-desktop-portal/portals/wlr.portal" "$state/portals/wlr.portal"
   printf '[preferred]\ndefault=wlr\n' >"$state/portals/portals.conf"
-  # No chooser to click on a stand: the only output is the answer.
-  printf '[screencast]\nchooser_type=none\noutput_name=HEADLESS-1\n' >"$state/xdpw.conf"
+  # No chooser to click on a stand: the output is named here.
+  printf '[screencast]\nchooser_type=none\noutput_name=%s\n' "$share" >"$state/xdpw.conf"
   install_desktop_file "$state/data"
 
   cat >"$state/session.sh" <<EOS
@@ -46,8 +57,9 @@ export XDG_DESKTOP_PORTAL_DIR="$state/portals"
 unset DISPLAY WAYLAND_DISPLAY NIRI_SOCKET HYPRLAND_INSTANCE_SIGNATURE
 export SWAYSOCK="$state/sway.sock"
 # The headless backend never opens a seat or a DRM master.
-WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=${SKYDIVE_SWAY_RENDERER:-pixman} \\
-  $sway/bin/sway -c "$here/headless.sway" >"$state/sway.log" 2>&1 &
+WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=$outputs WLR_LIBINPUT_NO_DEVICES=1 \\
+  WLR_RENDERER=${SKYDIVE_SWAY_RENDERER:-pixman} \\
+  $sway/bin/sway -c "$config" >"$state/sway.log" 2>&1 &
 for _ in \$(seq 150); do [ -S "$state/sway.sock" ] && break; sleep 0.1; done
 # sway picks its own socket name; its children know it.
 $sway/bin/swaymsg -s "$state/sway.sock" exec "sh -c 'echo \\\$WAYLAND_DISPLAY >$state/display'" >/dev/null
@@ -91,6 +103,6 @@ EOS
   echo "$state/env"
 }
 
-shot() { exec nix run nixpkgs#grim -- "$1"; }
+shot() { exec nix run nixpkgs#grim -- ${2:+-o "$2"} "$1"; }
 
 stand_main "$@"

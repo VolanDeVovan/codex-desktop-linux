@@ -1,7 +1,7 @@
 //! Tools for the headless stands in `dev/`: the surfaces with canned state,
 //! and the helper's own hands playing test steps. Not part of the product.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -17,11 +17,15 @@ use skydive::state::{Phase, Review, State};
 use skydive::ui;
 
 const USAGE: &str = "usage:
-  skydive-stand ui-demo SCENE [SECS]        surfaces with canned state: composer, working, voice, review
+  skydive-stand ui-demo SCENE [SECS] [OUTPUT]  surfaces with canned state: composer, working, voice, review;
+                                            with OUTPUT, as a session that shares that monitor has them
   skydive-stand check [STEP]...             what this desktop offers; share a screen and play the steps on it
+  skydive-stand picture FILE [STEP]...      share a screen, play the steps on it in the picture's pixels,
+                                            and save the picture the model would get of it
   skydive-stand kwin-hand [STEP]...         play the steps on KWin's own libei socket (a stand without permission checks)
   skydive-stand wlr-hand [STEP]...          play the steps through the virtual pointer and keyboard
-steps: click:X,Y key:A+B type:TEXT wait:S (coordinates in the first monitor's logical pixels)";
+steps: on:OUTPUT (first; the hands' monitor, else the first one) move:X,Y click:X,Y key:A+B type:TEXT wait:S
+       (coordinates in the monitor's logical pixels)";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -29,23 +33,31 @@ fn main() -> Result<()> {
         Some("ui-demo") => {
             let scene = args.next().unwrap_or_else(|| "composer".into());
             let seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);
-            ui_demo(&scene, Duration::from_secs(seconds))
+            ui_demo(&scene, Duration::from_secs(seconds), args.next().as_deref())
         }
         Some("check") => check(args.collect()),
+        Some("picture") => {
+            let file = args.next().context("picture FILE")?;
+            picture(&file, args.collect())
+        }
         Some("kwin-hand") => {
             // KWin takes the socket back when the one who asked for it
             // leaves the bus.
             let (_bus, eis) = runtime()?.block_on(kwin_eis())?;
+            let (setup, steps) = on_monitor(args.collect())?;
             play(
                 Setup {
                     route: Route::Portal,
                     eis: Some(eis),
-                    ..on_first_monitor()?
+                    ..setup
                 },
-                args.collect(),
+                steps,
             )
         }
-        Some("wlr-hand") => play(on_first_monitor()?, args.collect()),
+        Some("wlr-hand") => {
+            let (setup, steps) = on_monitor(args.collect())?;
+            play(setup, steps)
+        }
         _ => bail!("{USAGE}"),
     }
 }
@@ -77,34 +89,67 @@ async fn kwin_eis() -> Result<(Bus, OwnedFd)> {
     Ok((bus, fd.into()))
 }
 
-/// Hands for the first monitor, with the picture the size of the monitor:
-/// a step's coordinates are the monitor's logical pixels.
-fn on_first_monitor() -> Result<Setup> {
-    let output = runtime()?
+/// One of the compositor's monitors as a session's shared output: the one
+/// of that name, else the first.
+fn monitor(name: Option<&str>) -> Result<SharedOutput> {
+    let outputs = runtime()?
         .block_on(survey(None))
         .wayland
-        .and_then(|wayland| wayland.outputs.into_iter().next())
-        .context("the compositor names no output")?;
-    Ok(Setup {
+        .map(|wayland| wayland.outputs)
+        .unwrap_or_default();
+    let output = match name {
+        Some(name) => outputs
+            .into_iter()
+            .find(|output| output.name.as_deref() == Some(name))
+            .with_context(|| format!("the compositor has no output {name}"))?,
+        None => outputs
+            .into_iter()
+            .next()
+            .context("the compositor names no output")?,
+    };
+    Ok(SharedOutput {
+        name: output.name,
+        logical: output.logical,
+        transform: output.transform,
+        mapping_id: None,
+    })
+}
+
+/// Hands for the monitor the steps begin with (`on:OUTPUT`), else the first
+/// one, with the picture the size of the monitor: a step's coordinates are
+/// the monitor's logical pixels. Returns the steps that are left.
+fn on_monitor(mut steps: Vec<String>) -> Result<(Setup, Vec<String>)> {
+    let name = steps
+        .first()
+        .and_then(|step| step.strip_prefix("on:"))
+        .map(str::to_string);
+    if name.is_some() {
+        steps.remove(0);
+    }
+    let shared = monitor(name.as_deref())?;
+    let setup = Setup {
         route: Route::Wlr,
-        video: (output.logical.width as u32, output.logical.height as u32),
-        shared: SharedOutput {
-            name: output.name,
-            logical: output.logical,
-            transform: output.transform,
-            mapping_id: None,
-        },
+        video: (shared.logical.width as u32, shared.logical.height as u32),
+        shared,
         eis: None,
         clipboard: None,
         speed: 4000.0,
         sees_pointer: false,
-    })
+    };
+    Ok((setup, steps))
 }
 
 /// The actions of one test step.
 fn actions(step: &str) -> Result<Vec<Action>> {
     let (verb, value) = step.split_once(':').unwrap_or((step, ""));
     Ok(match verb {
+        "move" => {
+            let (x, y) = value.split_once(',').context("move:X,Y")?;
+            vec![Action::Move {
+                x: Coord::Absolute(x.parse()?),
+                y: Coord::Absolute(y.parse()?),
+            }]
+        }
         "click" => {
             let (x, y) = value.split_once(',').context("click:X,Y")?;
             vec![
@@ -140,6 +185,12 @@ fn next(messages: &Receiver<FromHands>, within: Duration) -> Result<FromHands> {
 
 /// Play test steps with the helper's hands, the way a session would.
 fn play(setup: Setup, steps: Vec<String>) -> Result<()> {
+    play_then(setup, steps, || Ok(()))
+}
+
+/// Play test steps, and do one more thing while the hands still have their
+/// devices: a compositor shows a pointer only for as long as there is one.
+fn play_then(setup: Setup, steps: Vec<String>, then: impl FnOnce() -> Result<()>) -> Result<()> {
     let (tell, messages) = channel();
     let hands = Hands::start(setup, move |message| {
         let _ = tell.send(message);
@@ -171,7 +222,7 @@ fn play(setup: Setup, steps: Vec<String>) -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     println!("steps: played");
-    Ok(())
+    then()
 }
 
 /// Say what this desktop offers, share a monitor on the plan's first route
@@ -211,8 +262,81 @@ fn check(steps: Vec<String>) -> Result<()> {
     })
 }
 
+/// Share a monitor the way a session does, play the steps on it in the
+/// picture's pixels, and save the picture the model would get of it: what
+/// the capture and the input make of one monitor, without the service.
+fn picture(file: &str, steps: Vec<String>) -> Result<()> {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+
+    gst::init()?;
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let bus = Bus::session().await?;
+        let survey = survey(Some(&bus)).await;
+        let plan = survey
+            .plan()
+            .map_err(|unsupported| anyhow!("unsupported: {}", unsupported.reason))?;
+        let route = plan.routes[0];
+        // The pointer drawn by the compositor: it is in the picture.
+        let mut share = ScreenShare::open(&bus, route, false, None)
+            .await
+            .map_err(|refused| anyhow!("no screen share: {refused:?}"))?;
+        let outputs = survey.wayland.map(|w| w.outputs).unwrap_or_default();
+        let shared = shared_output(&share.stream, &outputs)
+            .ok_or_else(|| anyhow!("no output matches {:?}", share.stream))?;
+        let video = skydive::session::video_size(share.stream.size);
+        println!(
+            "share: {:?}\nshared output: {shared:?}\npicture: {video:?}",
+            share.stream
+        );
+        let setup = Setup {
+            route,
+            shared,
+            video,
+            eis: share.eis.take(),
+            clipboard: share.clipboard.take(),
+            speed: 4000.0,
+            sees_pointer: false,
+        };
+        let screen = skydive::capture::branch(share.pipewire.as_fd(), &share.stream, video, None);
+        let file = file.to_string();
+        let save = move || {
+            let pipeline = gst::parse::launch(&format!(
+                "{screen} ! videoconvert ! pngenc snapshot=true ! filesink location=\"{file}\""
+            ))?;
+            pipeline.set_state(gst::State::Playing)?;
+            let message = pipeline
+                .bus()
+                .context("the pipeline has no bus")?
+                .timed_pop_filtered(
+                    gst::ClockTime::from_seconds(15),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                );
+            pipeline.set_state(gst::State::Null)?;
+            match message.as_ref().map(|message| message.view()) {
+                Some(gst::MessageView::Eos(_)) => {
+                    println!("picture: saved to {file}");
+                    Ok(())
+                }
+                Some(gst::MessageView::Error(error)) => bail!("the picture: {}", error.error()),
+                _ => bail!("the screen share sent no picture"),
+            }
+        };
+        // The hands block; the portal session's tasks stay on this thread,
+        // and the share stays open until the picture is taken.
+        let (done, played) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(play_then(setup, steps, save));
+        });
+        played.await?
+    })
+}
+
 /// The surfaces with canned state and no session: for looking at them.
-fn ui_demo(scene: &str, lifetime: Duration) -> Result<()> {
+/// With an output, they are what a session that shares it shows: on that
+/// monitor, with the drawings in its picture's pixels.
+fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> {
     let surfaces = runtime()?
         .block_on(survey(None))
         .surfaces()
@@ -224,6 +348,14 @@ fn ui_demo(scene: &str, lifetime: Duration) -> Result<()> {
         focused: scene == "composer",
         ..State::default()
     };
+    if let Some(name) = output {
+        let shared = monitor(Some(name))?;
+        state.video = skydive::session::video_size((
+            shared.logical.width as u32,
+            shared.logical.height as u32,
+        ));
+        state.shared = Some(shared);
+    }
     if scene != "composer" {
         state.phase = Phase::Working;
         state.title = "Marking up the flyer".into();

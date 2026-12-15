@@ -72,10 +72,10 @@ stand_main() {
     env_file="$(start)"
     # shellcheck disable=SC1090
     source "$env_file"
-    shot "${2:?file}"
+    shot "${2:?file}" "${3:-}"
     ;;
   *)
-    echo "usage: $0 start|stop|run CMD...|helper ARGS...|tool ARGS...|shot FILE" >&2
+    echo "usage: $0 start|stop|run CMD...|helper ARGS...|tool ARGS...|shot FILE [OUTPUT]" >&2
     exit 2
     ;;
   esac

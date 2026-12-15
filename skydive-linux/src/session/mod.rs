@@ -191,7 +191,9 @@ pub struct Session {
     events: u64,
 }
 
-fn video_size(monitor: (u32, u32)) -> (u32, u32) {
+/// The size of the picture the model gets of a monitor of this logical
+/// size.
+pub fn video_size(monitor: (u32, u32)) -> (u32, u32) {
     let height =
         (VIDEO_WIDTH as f64 * monitor.1 as f64 / monitor.0.max(1) as f64 / 2.0).round() as u32 * 2;
     (VIDEO_WIDTH, height)

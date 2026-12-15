@@ -1,0 +1,5 @@
+# Two invisible monitors, the way a desk has them: one turned a quarter at
+# the origin, one HiDPI at a fractional scale beside it and lower.
+output HEADLESS-1 resolution 1920x1080 transform 90 position 0 0 bg #7a4b2f solid_color
+output HEADLESS-2 resolution 3840x2160 scale 1.5 position 1080 350 bg #2f7a96 solid_color
+default_border none
