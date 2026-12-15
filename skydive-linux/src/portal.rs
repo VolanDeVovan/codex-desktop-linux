@@ -13,7 +13,8 @@ use ashpd::desktop::clipboard::{Clipboard, RequestClipboardOptions, SetSelection
 use ashpd::desktop::remote_desktop::{
     ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+pub use ashpd::desktop::screencast::CursorMode;
+use ashpd::desktop::screencast::{Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
 use futures_util::StreamExt;
 
@@ -83,11 +84,21 @@ impl DesktopSession {
 /// Open the session; shows the portal dialog unless a stored restore token
 /// is still valid.
 pub fn open() -> Result<DesktopSession> {
-    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
-    runtime.clone().block_on(open_async(runtime))
+    open_with(CursorMode::EMBEDDED)
 }
 
-async fn open_async(runtime: Arc<tokio::runtime::Runtime>) -> Result<DesktopSession> {
+/// `CursorMode::METADATA` keeps the cursor out of the frames and reports
+/// its position with each buffer: the caller draws it and can tell when
+/// the user moves the pointer.
+pub fn open_with(cursor: CursorMode) -> Result<DesktopSession> {
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    runtime.clone().block_on(open_async(runtime, cursor))
+}
+
+async fn open_async(
+    runtime: Arc<tokio::runtime::Runtime>,
+    cursor: CursorMode,
+) -> Result<DesktopSession> {
     let token_file = token_path();
     let token = std::fs::read_to_string(&token_file).ok();
 
@@ -120,7 +131,7 @@ async fn open_async(runtime: Arc<tokio::runtime::Runtime>) -> Result<DesktopSess
         .select_sources(
             &session,
             SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_cursor_mode(cursor)
                 .set_sources(SourceType::MONITOR)
                 .set_multiple(false),
         )

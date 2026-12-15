@@ -278,7 +278,14 @@ pub fn run(options: Options) -> Result<()> {
         let (job_tx, job_rx) = mpsc::channel::<executor::Job>();
         let (report_tx, report_rx) = mpsc::channel::<executor::Report>();
         std::thread::spawn(move || {
-            if let Err(err) = executor::run(eis_fd, paster, video, job_rx, report_tx) {
+            if let Err(err) = executor::run(
+                eis_fd,
+                paster,
+                video,
+                executor::Control::new(1800.0),
+                job_rx,
+                report_tx,
+            ) {
                 eprintln!("probe: executor stopped: {err:#}");
             }
         });
@@ -367,7 +374,7 @@ pub fn run(options: Options) -> Result<()> {
                                 "source": "typed",
                                 "text": say,
                             });
-                            channel.send_string(Some(&message.to_string()));
+                            let _ = channel.send_string_full(Some(&message.to_string()));
                             writeln!(log, "{}", json!({ "dir": "out", "msg": message }))?;
                             eprintln!("probe: typed request sent");
                         }
@@ -429,7 +436,7 @@ pub fn run(options: Options) -> Result<()> {
                     "results": [report.to_result()],
                     "held_modifiers": report.held_modifiers,
                 });
-                channel.send_string(Some(&message.to_string()));
+                let _ = channel.send_string_full(Some(&message.to_string()));
                 writeln!(log, "{}", json!({ "dir": "out", "msg": message }))?;
             }
         }
@@ -439,7 +446,7 @@ pub fn run(options: Options) -> Result<()> {
             dump_stats(&rtc);
             closing = true;
             let message = json!({ "type": "session.close", "event_id": event_id() });
-            channel.send_string(Some(&message.to_string()));
+            let _ = channel.send_string_full(Some(&message.to_string()));
             writeln!(log, "{}", json!({ "dir": "out", "msg": message }))?;
             eprintln!("probe: session.close sent");
         }

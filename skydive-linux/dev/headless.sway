@@ -1,0 +1,3 @@
+# An invisible sway for looking at Skydive's layer-shell surfaces.
+output HEADLESS-1 resolution 1920x1200 bg #2f7a96 solid_color
+default_border none

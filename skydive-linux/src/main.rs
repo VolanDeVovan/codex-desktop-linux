@@ -2,31 +2,65 @@
 
 mod abs_capture_time;
 mod auth;
+mod config;
+mod control;
 mod ei;
 mod executor;
-mod overlay_proto;
+mod model;
 mod portal;
 mod probe;
+mod session;
+mod ui;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
 const USAGE: &str = "usage:
-  codex-skydive-linux overlay-proto
+  codex-skydive-linux run [--background]     the Skydive helper (started by ChatGPT Community)
+  codex-skydive-linux toggle|open|hide       show, focus or hide the composer (starts the helper if needed)
+  codex-skydive-linux voice                  switch between voice and typing
+  codex-skydive-linux stop                   stop the task
+  codex-skydive-linux submit TEXT            send a typed request
+  codex-skydive-linux settings|status|quit
+  codex-skydive-linux instructions           print the description of this desktop
+  codex-skydive-linux ui-demo SCENE [SECS]   surfaces with canned state: composer, working, voice, review
   codex-skydive-linux portal-check
   codex-skydive-linux probe [--platform NAME] [--say TEXT] [--seconds N] [--out DIR] [--screen] [--execute]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("overlay-proto") => {
-            overlay_proto::run();
-            Ok(())
+    let verb = args.next().unwrap_or_default();
+    match verb.as_str() {
+        "run" => run(args.next().as_deref() != Some("--background")),
+        "toggle" | "open" => match control::request(&verb) {
+            Ok(reply) => Ok(println!("{reply}")),
+            // Nobody is running: this process becomes the helper.
+            Err(_) => run(true),
+        },
+        "hide" | "voice" | "stop" | "settings" | "status" | "quit" | "clear" | "approve"
+        | "cancel" | "nack" | "submit" => {
+            let rest: Vec<String> = args.collect();
+            let line = if rest.is_empty() {
+                verb.clone()
+            } else {
+                format!("{verb} {}", rest.join(" "))
+            };
+            match control::request(&line) {
+                Ok(reply) => Ok(println!("{reply}")),
+                Err(_) => bail!("Skydive is not running"),
+            }
         }
-        Some("portal-check") => portal_check(),
-        Some("probe") => {
+        "instructions" => Ok(println!("{}", config::default_instructions())),
+        "ui-demo" => {
+            let scene = args.next().unwrap_or_else(|| "composer".into());
+            let seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);
+            ui_demo(&scene, Duration::from_secs(seconds))
+        }
+        "portal-check" => portal_check(),
+        "probe" => {
             let mut options = probe::Options {
                 platform: "windows".to_string(),
                 say: None,
@@ -60,6 +94,85 @@ fn main() -> Result<()> {
         }
         _ => bail!("{USAGE}"),
     }
+}
+
+/// The resident helper: session thread, control socket, settings socket,
+/// surfaces.
+fn run(show: bool) -> Result<()> {
+    let settings = Arc::new(Mutex::new(config::Settings::load()));
+    // Keep the generated first-run instructions, so the user edits a file
+    // that exists.
+    let _ = settings.lock().unwrap().save();
+    let shared = model::Model::shared();
+    let cmds = session::spawn(shared.clone(), settings.clone());
+    let hub = control::Hub::new(shared, settings, cmds);
+    control::serve(hub.clone())?;
+    control::attach_chatgpt(hub.clone());
+    if show {
+        hub.open();
+    }
+    ui::run(hub);
+    let _ = std::fs::remove_file(config::control_socket());
+    Ok(())
+}
+
+/// The surfaces with canned state and no session: for looking at them.
+fn ui_demo(scene: &str, lifetime: Duration) -> Result<()> {
+    use model::{Confirm, Phase, Shape};
+    use serde_json::json;
+    let shared = model::Model::shared();
+    let (cmds, _sink) = std::sync::mpsc::channel();
+    let settings = Arc::new(Mutex::new(config::Settings::load()));
+    let hub = control::Hub::new(shared.clone(), settings, cmds);
+    {
+        let mut model = shared.lock().unwrap();
+        model.open = true;
+        model.focused = scene == "composer";
+        if scene != "composer" {
+            model.phase = Phase::Working;
+            model.title = "Marking up the flyer".into();
+            model.agent = Some((610.0, 372.0));
+            model.agent_moved = Some(Instant::now());
+            model.clicked = Some(Instant::now());
+            for command in [
+                json!({"type":"computer.box","style":{"stroke":"cyan"},"from":[90,150],"to":[330,230]}),
+                json!({"type":"computer.line","style":{"stroke":"orange","width":4.0},"from":[90,330],"to":[330,290]}),
+                json!({"type":"computer.rect","style":{"fill":"#32c27660","stroke":"green","width":3.0},"from":[700,150],"to":[930,230]}),
+                json!({"type":"computer.fill","style":{"fill":"#a878ff70"},"from":[700,290],"to":[930,370]}),
+                json!({"type":"computer.label","at":[110,170],"style":{"color":"white","text_style":"title2"},"text":"Опечатка: FESTVIAL"}),
+                json!({"type":"computer.label","at":[720,310],"style":{"color":"yellow","text_style":"headline"},"text":"Doors open after the show starts"}),
+                json!({"type":"computer.label","at":[380,470],"style":{"color":"black","text_style":"largetitle"},"text":"Two prices: $10 and $15"}),
+            ] {
+                model.shapes.extend(Shape::parse(&command));
+            }
+        }
+        match scene {
+            "voice" => {
+                model.voice = true;
+                model.phase = Phase::Ready;
+                model.mic_level = 0.6;
+            }
+            "review" => {
+                model.confirm = Some(Confirm {
+                    text: "Review: send the message".into(),
+                    started: Instant::now(),
+                    total: lifetime + Duration::from_secs(5),
+                });
+            }
+            _ => {}
+        }
+    }
+    {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(lifetime);
+            let mut model = shared.lock().unwrap();
+            model.quit = true;
+            model.touch();
+        });
+    }
+    ui::run(hub);
+    Ok(())
 }
 
 /// Open the portal session, move the pointer across the shared monitor and

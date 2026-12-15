@@ -495,6 +495,18 @@ impl EiInput {
         Ok(())
     }
 
+    /// One motion event to the point, with no glide of its own.
+    pub fn warp(&mut self, x: f64, y: f64) -> Result<()> {
+        let x = x.clamp(0.0, self.extent.0 as f64 - 1.0);
+        let y = y.clamp(0.0, self.extent.1 as f64 - 1.0);
+        let (rx, ry) = self.to_region(x, y)?;
+        let (device, pointer) = self.find::<ei::PointerAbsolute>().unwrap();
+        pointer.motion_absolute(rx, ry);
+        self.frame(&device)?;
+        self.position = (x, y);
+        Ok(())
+    }
+
     pub fn position(&self) -> (f64, f64) {
         self.position
     }
