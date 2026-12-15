@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use skydive::desktop::outputs::shared_output;
 use skydive::desktop::{Bus, Route, ScreenShare, SharedOutput, survey};
-use skydive::hands::{Action, Coord, FromHands, Hands, Setup, Status, ToHands};
+use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Setup, Status, ToHands};
 use skydive::input::{Button, keysym_for_key};
 use skydive::session::protocol::Command;
 use skydive::state::{Phase, Review, State};
@@ -24,7 +24,7 @@ const USAGE: &str = "usage:
                                             and save the picture the model would get of it
   skydive-stand kwin-hand [STEP]...         play the steps on KWin's own libei socket (a stand without permission checks)
   skydive-stand wlr-hand [STEP]...          play the steps through the virtual pointer and keyboard
-steps: on:OUTPUT (first; the hands' monitor, else the first one) move:X,Y click:X,Y key:A+B type:TEXT wait:S
+steps: on:OUTPUT (first; the hands' monitor, else the first one) move:X,Y click:X,Y key:A+B hold:KEY release type:TEXT wait:S
        (coordinates in the monitor's logical pixels)";
 
 fn main() -> Result<()> {
@@ -133,7 +133,7 @@ fn on_monitor(mut steps: Vec<String>) -> Result<(Setup, Vec<String>)> {
         shared,
         eis: None,
         clipboard: None,
-        speed: 4000.0,
+        pace: Pace::Fast,
         sees_pointer: false,
     };
     Ok((setup, steps))
@@ -171,6 +171,10 @@ fn actions(step: &str) -> Result<Vec<Action>> {
             actions.extend([Action::Press(last), Action::Release]);
             actions
         }
+        "hold" => vec![Action::Hold(
+            keysym_for_key(value).ok_or_else(|| anyhow!("unknown key {value}"))?,
+        )],
+        "release" => vec![Action::Release],
         "type" => vec![Action::Text(value.to_string())],
         "wait" => vec![Action::Sleep(Duration::from_secs_f64(value.parse()?))],
         _ => bail!("unknown step {step}"),
@@ -205,7 +209,7 @@ fn play_then(setup: Setup, steps: Vec<String>, then: impl FnOnce() -> Result<()>
     for (index, step) in steps.iter().enumerate() {
         for (part, action) in actions(step)?.into_iter().enumerate() {
             let id = format!("{index}.{part}");
-            hands.send(ToHands::Run(id.clone(), action));
+            hands.send(ToHands::Run(id.clone(), action, None));
             loop {
                 match next(&messages, Duration::from_secs(70))? {
                     FromHands::Done(report) if report.id == id => {
@@ -250,7 +254,7 @@ fn check(steps: Vec<String>) -> Result<()> {
             video: share.stream.size,
             eis: share.eis.take(),
             clipboard: share.clipboard.take(),
-            speed: 4000.0,
+            pace: Pace::Fast,
             sees_pointer: false,
         };
         // The hands block; the portal session's tasks stay on this thread.
@@ -296,7 +300,7 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
             video,
             eis: share.eis.take(),
             clipboard: share.clipboard.take(),
-            speed: 4000.0,
+            pace: Pace::Fast,
             sees_pointer: false,
         };
         let screen = skydive::capture::branch(share.pipewire.as_fd(), &share.stream, video, None);

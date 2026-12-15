@@ -11,10 +11,19 @@
 //! Line breaks and tabs are keys either way: in a chat field Return sends.
 //!
 //! The pointer is bound to the shared output, so absolute motion is in that
-//! monitor's own coordinates. The keyboard gets the user's keymap, with
-//! characters no layout has on spare keys; it keeps its own xkb state and
-//! tells the compositor the modifiers and the layout with every key, so
-//! neither the user's layout nor what the compositor remembers matters.
+//! monitor's own coordinates.
+//!
+//! The keyboard must never reach the user's own. It carries the user's
+//! keymap with the keys that keymap leaves empty filled in (characters no
+//! layout has, or nothing), so its keymap is never the seat's: compositors
+//! that keep one xkb state for the seat (smithay, so niri) switch to it for
+//! the keyboard's keys and give the user's keymap and state back with the
+//! user's next key, and those that keep one per device (wlroots, KWin's
+//! virtual keyboards) never mix them. Its modifiers and layout go out only
+//! with its own keys: just before each (a compositor that swapped keymaps
+//! may have forgotten them) and after one that changed them. When the
+//! user's keymap changes, the keyboard follows it before its next key.
+//! Whatever is still down when the keyboard goes is let go first.
 
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -36,9 +45,9 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_man
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 use xkbcommon::xkb;
 
-use super::keymap::{Keymap, Spares};
+use super::keymap::{self, Keymap, Spares};
 use super::typing::{self, Board, Means, Step};
-use super::{Button, Down, Input, Keysym};
+use super::{Button, Down, Input, KeyboardState, Keysym};
 use crate::desktop::describe::{Keyboard, Typing};
 use crate::desktop::outputs::{SharedOutput, to_panel, turns};
 
@@ -63,6 +72,7 @@ struct Method {
 #[derive(Default)]
 struct State {
     has_keyboard: bool,
+    /// The latest keymap the seat handed out, not read yet.
     keymap: Option<(OwnedFd, u32)>,
     outputs: Vec<Seen>,
     method: Method,
@@ -90,9 +100,16 @@ pub struct Wlr {
     base: Keymap,
     /// The compositor did hand out the keymap in `base`.
     read_keymap: bool,
+    /// `base` changed since the keyboard last got it.
+    stale: bool,
     spares: Spares,
     /// The virtual keyboard's own state: `base` with the spare keys.
     xkb: xkb::State,
+    /// The modifiers and layout last sent, as depressed, latched, locked,
+    /// group; None after a new keymap.
+    told: Option<[u32; 4]>,
+    /// The seat's keyboard, for the keymaps it hands out later.
+    _seat_keyboard: Option<wl_keyboard::WlKeyboard>,
     /// The codes of the keys that are down, in the order they went down.
     codes: Vec<u32>,
     down: Down,
@@ -137,9 +154,7 @@ impl Wlr {
         // Seat capabilities and output descriptions, then the keymap of
         // the keyboard the seat turned out to have.
         queue.roundtrip(&mut state)?;
-        if state.has_keyboard {
-            seat.get_keyboard(&handle, ());
-        }
+        let seat_keyboard = state.has_keyboard.then(|| seat.get_keyboard(&handle, ()));
         queue.roundtrip(&mut state)?;
         // The first keymap is the user's; a helper without keyboard focus
         // may get none, and then it brings its own.
@@ -185,8 +200,11 @@ impl Wlr {
             methods,
             base,
             read_keymap,
+            stale: false,
             spares,
             xkb,
+            told: None,
+            _seat_keyboard: seat_keyboard,
             codes: Vec::new(),
             down: Down::default(),
             shared: shared.clone(),
@@ -245,35 +263,42 @@ impl Wlr {
             text.len() as u32 + 1,
         );
         self.xkb = xkb;
-        self.modifiers();
+        self.told = None;
+        self.stale = false;
         self.flush()
     }
 
-    /// Tell the compositor the keyboard's modifiers and layout.
-    fn modifiers(&self) {
-        self.keyboard.modifiers(
+    /// The keyboard's modifiers and layout as the protocol sends them.
+    fn mods(&self) -> [u32; 4] {
+        [
             self.xkb.serialize_mods(xkb::STATE_MODS_DEPRESSED),
             self.xkb.serialize_mods(xkb::STATE_MODS_LATCHED),
             self.xkb.serialize_mods(xkb::STATE_MODS_LOCKED),
             self.layout(),
-        );
+        ]
     }
 
+    /// Tell the compositor the keyboard's modifiers and layout. Only ever
+    /// next to a key of this keyboard's.
+    fn modifiers(&mut self) {
+        let [depressed, latched, locked, group] = self.mods();
+        self.keyboard.modifiers(depressed, latched, locked, group);
+        self.told = Some([depressed, latched, locked, group]);
+    }
+
+    /// Switch the layout the next keys are read in; it goes out with them.
     fn set_layout(&mut self, layout: u32) {
-        self.xkb.update_mask(
-            self.xkb.serialize_mods(xkb::STATE_MODS_DEPRESSED),
-            self.xkb.serialize_mods(xkb::STATE_MODS_LATCHED),
-            self.xkb.serialize_mods(xkb::STATE_MODS_LOCKED),
-            0,
-            0,
-            layout,
-        );
-        self.modifiers();
+        let [depressed, latched, locked, _] = self.mods();
+        self.xkb
+            .update_mask(depressed, latched, locked, 0, 0, layout);
     }
 
-    /// One key. The modifiers go out before it, every time: a compositor
-    /// that swaps keymaps on its seat (niri) may have forgotten what this
-    /// keyboard told it, and the key must be read in this layout.
+    /// One key. The modifiers go out before it every time: a compositor
+    /// that swaps keymaps on its seat (niri) has forgotten them after any
+    /// key of the user's, and the key must be read in this layout. After
+    /// it they go out again only if the key changed them: a smithay
+    /// compositor passes a virtual key straight to the client and does not
+    /// work out modifiers from it.
     fn raw_key(&mut self, code: u32, pressed: bool) {
         self.modifiers();
         self.keyboard.key(self.time(), code, pressed as u32);
@@ -290,12 +315,59 @@ impl Wlr {
         } else if let Some(index) = self.codes.iter().rposition(|held| *held == code) {
             self.codes.remove(index);
         }
-        // And after it, for what the key changed.
-        self.modifiers();
+        if self.told != Some(self.mods()) {
+            self.modifiers();
+        }
+    }
+
+    /// Take up a keymap the seat handed out since the last look: the user
+    /// changed layouts or options. The keyboard's own keymap coming back
+    /// (niri puts it on the seat while it types) is not the user's.
+    fn follow(&mut self) -> Result<()> {
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|err| anyhow!("the compositor ended the virtual input: {err}"))?;
+        let Some((fd, size)) = self.state.keymap.take() else {
+            return Ok(());
+        };
+        let keymap = Keymap::from_fd(fd, size as usize)?;
+        let own = self.spares.slots().iter().any(|(code, _)| {
+            let key = xkb::Keycode::new(code + 8);
+            (0..keymap.xkb().num_levels_for_key(key, 0)).any(|level| {
+                keymap
+                    .xkb()
+                    .key_get_syms_by_level(key, 0, level)
+                    .iter()
+                    .any(|sym| !keymap::is_language_key(*sym))
+            })
+        });
+        let text = |keymap: &Keymap| keymap.xkb().get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        if own || text(&keymap) == text(&self.base) {
+            return Ok(());
+        }
+        eprintln!(
+            "skydive: the keymap changed to {}: the keyboard follows",
+            keymap.layout_names().join(", ")
+        );
+        self.base = keymap;
+        self.read_keymap = true;
+        self.spares = Spares::new(&self.base);
+        self.stale = true;
+        Ok(())
+    }
+
+    /// Before keys: the user's keymap as of now.
+    fn current(&mut self) -> Result<()> {
+        self.follow()?;
+        if self.stale && self.codes.is_empty() {
+            self.upload()?;
+        }
+        Ok(())
     }
 
     /// Text by keys.
-    fn keys(&mut self, text: &str) -> Result<()> {
+    fn keys(&mut self, text: &str, gap: Duration) -> Result<()> {
+        self.current()?;
         let board = Board {
             keymap: &self.base,
             group: self.layout(),
@@ -312,7 +384,7 @@ impl Wlr {
             paste: false,
         };
         let steps = typing::text(&board, &mut means, text)?;
-        self.run(steps)
+        self.run(steps, gap)
     }
 
     /// An input method, once the focused field has taken it; None when no
@@ -349,18 +421,18 @@ impl Wlr {
     /// Text into the field that has `method`: runs of characters as
     /// commits, line breaks and tabs as keys. Should the field let go of
     /// it (Return sent the message), the rest goes by keys.
-    fn commit(&mut self, method: &ZwpInputMethodV2, text: &str) -> Result<()> {
+    fn commit(&mut self, method: &ZwpInputMethodV2, text: &str, gap: Duration) -> Result<()> {
         let mut rest = text;
         while !rest.is_empty() {
             if !self.state.method.active {
-                return self.keys(rest);
+                return self.keys(rest, gap);
             }
             let key = rest
                 .find(['\n', '\r', '\t', '\u{2028}', '\u{2029}'])
                 .unwrap_or(rest.len());
             if key == 0 {
                 let width = rest.chars().next().map_or(1, char::len_utf8);
-                self.keys(&rest[..width])?;
+                self.keys(&rest[..width], gap)?;
                 rest = &rest[width..];
                 self.queue.roundtrip(&mut self.state)?;
                 continue;
@@ -379,10 +451,18 @@ impl Wlr {
         Ok(())
     }
 
-    fn run(&mut self, steps: Vec<Step>) -> Result<()> {
+    fn run(&mut self, steps: Vec<Step>, gap: Duration) -> Result<()> {
+        let mut keys = 0;
         for step in steps {
             match step {
-                Step::Key(code, pressed) => self.raw_key(code, pressed),
+                Step::Key(code, pressed) => {
+                    if keys > 0 && !gap.is_zero() {
+                        self.flush()?;
+                        std::thread::sleep(gap);
+                    }
+                    keys += 1;
+                    self.raw_key(code, pressed)
+                }
                 Step::Group(layout) => self.set_layout(layout),
                 // The plan has changed `self.spares` already.
                 Step::Upload(_) => self.upload()?,
@@ -475,6 +555,7 @@ impl Input for Wlr {
             if self.down.holds(keysym) {
                 return Ok(());
             }
+            self.current()?;
             let board = Board {
                 keymap: &self.base,
                 group: self.layout(),
@@ -499,22 +580,18 @@ impl Input for Wlr {
                 None => return Ok(()),
             }
         };
-        self.run(steps)
+        self.run(steps, Duration::ZERO)
     }
 
-    fn text(&mut self, text: &str) -> Result<()> {
-        // With a key held the text is meant with it: keys.
-        if !self.down.is_empty() {
-            return self.keys(text);
-        }
+    fn text(&mut self, text: &str, gap: Duration) -> Result<()> {
         match self.method()? {
             Some(method) => {
-                let typed = self.commit(&method, text);
+                let typed = self.commit(&method, text, gap);
                 method.destroy();
                 self.flush()?;
                 typed
             }
-            None => self.keys(text),
+            None => self.keys(text, gap),
         }
     }
 
@@ -523,15 +600,69 @@ impl Input for Wlr {
     }
 
     fn dispatch(&mut self) -> Result<()> {
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|err| anyhow!("the compositor ended the virtual input: {err}"))?;
+        self.follow()?;
         self.flush()
+    }
+
+    fn state(&self) -> KeyboardState {
+        let told = match self.told {
+            None => "nothing since the keymap".to_string(),
+            Some([depressed, latched, locked, group]) => {
+                let keymap = self.xkb.get_keymap();
+                let names = |mask: u32| -> String {
+                    let names: Vec<&str> = (0..keymap.num_mods())
+                        .filter(|index| mask & (1 << index) != 0)
+                        .map(|index| keymap.mod_get_name(index))
+                        .collect();
+                    if names.is_empty() {
+                        "none".into()
+                    } else {
+                        names.join("+")
+                    }
+                };
+                let layout = self.base.layout_names().get(group as usize).cloned();
+                let mut words = format!(
+                    "mods {}, layout {}",
+                    names(depressed),
+                    layout.unwrap_or_else(|| group.to_string())
+                );
+                if latched != 0 {
+                    words.push_str(&format!(", latched {}", names(latched)));
+                }
+                if locked != 0 {
+                    words.push_str(&format!(", locked {}", names(locked)));
+                }
+                words
+            }
+        };
+        let used = self
+            .spares
+            .slots()
+            .iter()
+            .filter(|(_, c)| c.is_some())
+            .count();
+        KeyboardState {
+            held: self.down.names(),
+            told: format!(
+                "{told}; keymap: {} + {} spare keys ({used} in use)",
+                if self.read_keymap {
+                    "the user's"
+                } else {
+                    "the system default"
+                },
+                self.spares.slots().len()
+            ),
+        }
     }
 }
 
 impl Drop for Wlr {
+    /// Nothing stays down: a smithay compositor would leave the key pressed
+    /// in the client, repeating.
     fn drop(&mut self) {
+        while let Some(&code) = self.codes.last() {
+            self.raw_key(code, false);
+        }
         self.pointer.destroy();
         self.keyboard.destroy();
         let _ = self.queue.flush();
@@ -605,13 +736,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Later keymaps may be the virtual keyboard's own coming back.
+        // Later keymaps may be the virtual keyboard's own coming back:
+        // `follow` tells.
         if let wl_keyboard::Event::Keymap {
             format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
             fd,
             size,
         } = event
-            && state.keymap.is_none()
         {
             state.keymap = Some((fd, size));
         }

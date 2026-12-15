@@ -52,12 +52,19 @@ fn with_alpha(color: u32, alpha: f32) -> Rgba {
 }
 
 /// A line of ink: a dot when it has one point.
-fn paint_line(window: &mut Window, points: &[Point<Pixels>], width: f32, cap: LineCap, color: Rgba) {
+fn paint_line(
+    window: &mut Window,
+    points: &[Point<Pixels>],
+    width: f32,
+    cap: LineCap,
+    color: Rgba,
+) {
     match points {
         [] => {}
         [dot] => {
             let r = px(width / 2.0);
-            let bounds = Bounds::from_corners(point(dot.x - r, dot.y - r), point(dot.x + r, dot.y + r));
+            let bounds =
+                Bounds::from_corners(point(dot.x - r, dot.y - r), point(dot.x + r, dot.y + r));
             window.paint_quad(fill(bounds, color).corner_radii(r));
         }
         [first, rest @ ..] => {

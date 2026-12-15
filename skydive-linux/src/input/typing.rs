@@ -23,7 +23,8 @@ pub enum Step {
     Upload(Vec<(u32, Option<char>)>),
     /// A character by keysym, pressed and released (`ei_text`).
     Keysym(Keysym),
-    /// Offer this text on the clipboard; the keys of the paste follow.
+    /// This text through the clipboard: the runner offers it, pastes it
+    /// and waits until it was taken before the next step.
     Paste(String),
 }
 
@@ -144,8 +145,8 @@ fn way(
     }
 }
 
-/// Ctrl+V, by the places of those keys.
-fn paste_keys(keymap: &Keymap) -> Result<Vec<Step>, anyhow::Error> {
+/// Ctrl+V by the places of those keys, or Ctrl+Shift+V (terminals).
+pub fn paste_keys(keymap: &Keymap, shift: bool) -> Result<Vec<Step>, anyhow::Error> {
     let key = |keysym| {
         keymap
             .locate(keysym)
@@ -153,12 +154,13 @@ fn paste_keys(keymap: &Keymap) -> Result<Vec<Step>, anyhow::Error> {
             .ok_or_else(|| refused("untypeable_text", "the keymap has no Ctrl+V"))
     };
     let (control, v) = (key(Keysym::Control_L)?, key(Keysym::v)?);
-    Ok(vec![
-        Step::Key(control, true),
-        Step::Key(v, true),
-        Step::Key(v, false),
-        Step::Key(control, false),
-    ])
+    let shift = shift.then(|| key(Keysym::Shift_L)).transpose()?;
+    let mut steps = vec![Step::Key(control, true)];
+    steps.extend(shift.map(|code| Step::Key(code, true)));
+    steps.extend([Step::Key(v, true), Step::Key(v, false)]);
+    steps.extend(shift.map(|code| Step::Key(code, false)));
+    steps.push(Step::Key(control, false));
+    Ok(steps)
 }
 
 /// One key going down, and what lets go of it later. Shift is borrowed for
@@ -184,10 +186,7 @@ pub fn press(
             up.insert(0, Step::Key(pos.code, false));
         }
         Way::Keysym => down.push(Step::Keysym(keysym)),
-        Way::Paste(character) => {
-            down.push(Step::Paste(character.to_string()));
-            down.extend(paste_keys(board.keymap)?);
-        }
+        Way::Paste(character) => down.push(Step::Paste(character.to_string())),
     }
     Ok((down, up))
 }
@@ -201,9 +200,10 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
             .locate_in(keysym_for_char(*character), board.group)
             .is_some()
     };
-    // A paste is answered later than keys typed after it, so the two cannot
-    // be mixed in order: where the clipboard is the only way for some of the
-    // text, all of it goes that way.
+    // Where the clipboard is the only way for some of the text, the
+    // layout types what it has and the clipboard takes the runs it lacks,
+    // one paste each: the runner waits for each paste to be taken before
+    // the keys after it.
     if !means.groups
         && means.spares.is_none()
         && !means.keysyms
@@ -216,15 +216,27 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
                  neither ei_text nor a clipboard",
             ));
         }
-        let pasted: String = characters
-            .iter()
-            .map(|character| match character {
+        let mut steps = Vec::new();
+        let mut run = String::new();
+        for character in characters {
+            let character = match character {
                 '\u{2028}' | '\u{2029}' => '\n',
-                character => *character,
-            })
-            .collect();
-        let mut steps = vec![Step::Paste(pasted)];
-        steps.extend(paste_keys(board.keymap)?);
+                character => character,
+            };
+            if in_layout(&character) {
+                if !run.is_empty() {
+                    steps.push(Step::Paste(std::mem::take(&mut run)));
+                }
+                let (down, up) = press(board, means, keysym_for_char(character))?;
+                steps.extend(down);
+                steps.extend(up);
+            } else {
+                run.push(character);
+            }
+        }
+        if !run.is_empty() {
+            steps.push(Step::Paste(run));
+        }
         return Ok(steps);
     }
 
@@ -285,7 +297,7 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
                 steps.extend(shift.map(|code| Step::Key(code, false)));
             }
             Way::Keysym => steps.push(Step::Keysym(keysym)),
-            Way::Paste(_) => unreachable!("a text that needs the clipboard is pasted whole"),
+            Way::Paste(_) => unreachable!("a text that needs the clipboard is planned above"),
         }
     }
     Ok(steps)
@@ -441,20 +453,31 @@ mod tests {
     }
 
     #[test]
-    fn without_ei_text_a_text_outside_the_layout_is_pasted_whole() {
+    fn without_ei_text_only_what_the_layout_lacks_is_pasted() {
         let keymap = Keymap::named("us");
         let mut means = Means {
             paste: true,
             ..keys_only()
         };
+        let enter = keymap.locate(Keysym::Return).unwrap().code;
         assert_eq!(
-            text(&board(&keymap, 0), &mut means, "да\u{2029}a").unwrap(),
+            text(&board(&keymap, 0), &mut means, "да\u{2029}a✓").unwrap(),
             vec![
-                Paste("да\na".into()),
+                Paste("да".into()),
+                Key(enter, true),
+                Key(enter, false),
+                Key(A, true),
+                Key(A, false),
+                Paste("✓".into()),
+            ]
+        );
+        assert_eq!(
+            paste_keys(&keymap, false).unwrap(),
+            vec![
                 Key(CTRL, true),
                 Key(V, true),
                 Key(V, false),
-                Key(CTRL, false),
+                Key(CTRL, false)
             ]
         );
         // What the layout has is typed, clipboard or not.

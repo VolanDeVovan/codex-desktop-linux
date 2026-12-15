@@ -14,12 +14,14 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
 /// No input for this long and the seat counts as idle.
-pub const IDLE_AFTER_MS: u32 = 200;
+pub const IDLE_AFTER_MS: u32 = 150;
 
 #[derive(Default)]
 struct Seat {
     /// The seat has had input since it last idled.
     active: bool,
+    /// The notifier said the seat idled, and nothing since.
+    idle: bool,
     /// A `resumed` not looked at yet.
     resumed: bool,
 }
@@ -68,6 +70,12 @@ impl Idle {
     pub fn active(&self) -> Option<bool> {
         self.level.then_some(self.seat.active)
     }
+
+    /// The notifier said the seat idled and no input came since: the next
+    /// input anybody gives will wake it.
+    pub fn idle(&self) -> bool {
+        self.level && self.seat.idle
+    }
 }
 
 impl Drop for Idle {
@@ -87,9 +95,13 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Seat {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            ext_idle_notification_v1::Event::Idled => seat.active = false,
+            ext_idle_notification_v1::Event::Idled => {
+                seat.active = false;
+                seat.idle = true;
+            }
             ext_idle_notification_v1::Event::Resumed => {
                 seat.active = true;
+                seat.idle = false;
                 seat.resumed = true;
             }
             _ => {}

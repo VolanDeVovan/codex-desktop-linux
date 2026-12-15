@@ -219,6 +219,11 @@ const LANGUAGE_KEYSYMS: [u32; 8] = [
     0xff34, // Hangul_Hanja
 ];
 
+/// A Japanese or Korean language key (Hangul, Henkan, …).
+pub fn is_language_key(sym: xkb::Keysym) -> bool {
+    LANGUAGE_KEYSYMS.contains(&sym.raw())
+}
+
 impl Keymap {
     /// The spare keys this keymap can lend to the virtual keyboard. While
     /// the virtual keyboard's keymap is the seat's (niri), every keyboard
@@ -242,7 +247,7 @@ impl Keymap {
                         self.xkb
                             .key_get_syms_by_level(key, layout, level)
                             .iter()
-                            .all(|sym| languages && LANGUAGE_KEYSYMS.contains(&sym.raw()))
+                            .all(|sym| languages && is_language_key(*sym))
                     })
                 })
             })

@@ -31,7 +31,10 @@ use crate::config;
 use crate::desktop::describe::{self, Facts, Keyboard};
 use crate::desktop::outputs::shared_output;
 use crate::desktop::{Bus, Plan, Rect, Refused, Route, ScreenShare, SharedOutput, survey};
-use crate::hands::{Action, FromHands, Hands, Id, Report, Setup, Status, ToHands, now_ms};
+use crate::hands::{
+    Action, FromHands, Hands, Id, Interruption, Pace, REST_SKIPPED, Report, Scope, Setup, Status,
+    TAKEN_EFFECT, ToHands, now_ms,
+};
 use crate::state::{DebugKind, DebugMark, Phase, Review, State, Step};
 use link::{Link, Speech};
 use media::{Media, MediaEvent, NoMedia, Part};
@@ -40,8 +43,6 @@ use record::Record;
 
 /// Width of the video the model sees; the height follows the monitor.
 const VIDEO_WIDTH: u32 = 1024;
-/// How long commands are refused after the user touched the machine.
-const QUIET: Duration = Duration::from_millis(700);
 
 const ACCOUNT_DEADLINE: Duration = Duration::from_secs(5);
 /// From the granted share to its first picture; `pipewiresrc` itself waits
@@ -138,8 +139,8 @@ pub struct Start {
     pub request: Option<String>,
     pub voice: bool,
     pub instructions: String,
-    /// Pointer speed, video pixels per second.
-    pub speed: f64,
+    /// The "Mouse speed" setting.
+    pub pace: Pace,
     pub record: bool,
     /// The debug panel is on: the model is told about it.
     pub debug: bool,
@@ -163,7 +164,7 @@ pub struct Session {
     stage: Stage,
     deadline: Option<Instant>,
     instructions: String,
-    speed: f64,
+    pace: Pace,
     record: Record,
     debug: bool,
     /// How the connection does, for the debug panel.
@@ -187,15 +188,16 @@ pub struct Session {
     /// Skydive's pills on the shared output, in its logical pixels.
     pills: Option<Vec<Rect>>,
     /// Commands waiting for a safety check to finish.
-    held: VecDeque<(Id, Action)>,
+    held: VecDeque<(Id, Action, Option<u64>)>,
     /// Reviews under way, with the model's names for them.
     reviews: Vec<(Id, String)>,
     /// The `computer.stop` whose result ends the model's turn.
     turn_end: Option<Id>,
     /// What the hands last said the model holds.
     held_modifiers: Vec<&'static str>,
-    quiet_until: Option<Instant>,
     composer_focused: bool,
+    /// The screen is locked or the system sleeps.
+    locked: bool,
     events: u64,
 }
 
@@ -313,7 +315,7 @@ impl Session {
             stage: Stage::Account,
             deadline: Some(Instant::now() + ACCOUNT_DEADLINE),
             instructions: start.instructions,
-            speed: start.speed,
+            pace: start.pace,
             record: Record::start(start.record),
             debug: start.debug,
             link: Link::new((VIDEO_WIDTH, 640)),
@@ -335,7 +337,7 @@ impl Session {
             reviews: Vec::new(),
             turn_end: None,
             held_modifiers: Vec::new(),
-            quiet_until: None,
+            locked: false,
             composer_focused: false,
             events: 0,
         }
@@ -452,10 +454,43 @@ impl Session {
         state.notify("Voice unavailable");
     }
 
-    pub fn set_speed(&mut self, speed: f64) {
-        self.speed = speed;
+    pub fn set_pace(&mut self, pace: Pace) {
+        self.pace = pace;
         if let Some(hands) = &self.hands {
-            hands.send(ToHands::Speed(speed));
+            hands.send(ToHands::Pace(pace));
+        }
+    }
+
+    /// The screen locked or unlocked, or the system goes to sleep: no
+    /// input may reach a lock screen.
+    pub fn set_locked(&mut self, locked: bool, state: &mut State) {
+        if locked == self.locked {
+            return;
+        }
+        self.locked = locked;
+        if let Some(hands) = &self.hands {
+            hands.send(ToHands::Locked(locked));
+        }
+        if locked {
+            for (id, _, _) in std::mem::take(&mut self.held) {
+                self.answer(id, Status::Interrupted, state);
+            }
+            self.interrupted(Interruption::Locked, true, state);
+        }
+        state.log.add(
+            DebugKind::Session,
+            if locked {
+                "the screen locked: input stopped"
+            } else {
+                "the screen unlocked"
+            },
+        );
+    }
+
+    /// The review under way goes on now (Tab).
+    pub fn continue_review(&mut self) {
+        if let Some(hands) = &self.hands {
+            hands.send(ToHands::ContinueReview);
         }
     }
 
@@ -476,12 +511,18 @@ impl Session {
 
     /// The composer took the keyboard or gave it back. While it has it, the
     /// model's keys would land in the composer.
-    pub fn composer_focus(&mut self, focused: bool) {
+    pub fn composer_focus(&mut self, focused: bool, state: &mut State) {
         if focused && !self.composer_focused {
             if let Some(hands) = &self.hands {
-                hands.send(ToHands::Interrupt);
+                hands.send(ToHands::Interrupt(Interruption::Steering));
             }
-            self.user_activity();
+            for (id, _, _) in std::mem::take(&mut self.held) {
+                self.answer(id, Status::Interrupted, state);
+            }
+            self.held_modifiers.clear();
+            if state.phase == Phase::Working {
+                self.interrupted(Interruption::Steering, true, state);
+            }
         }
         self.composer_focused = focused;
     }
@@ -539,23 +580,38 @@ impl Session {
         let report = Report {
             id,
             status,
-            reviewed: false,
+            review: None,
+            why: None,
             at_ms: now_ms(),
             held: self.held_modifiers.clone(),
         };
         self.result(report, state);
     }
 
-    fn quiet(&self) -> bool {
-        self.composer_focused || self.quiet_until.is_some_and(|until| Instant::now() < until)
+    /// The composer has the keyboard: the model's input would land in it.
+    /// (The user's own input elsewhere is the hands' to judge.)
+    fn steered(&self) -> bool {
+        self.composer_focused
     }
 
-    /// The user's hand is on the machine. The hands have let go of
-    /// everything already; the model learns it from `interrupted` results
-    /// (the server rejects `computer.input.nack` on this profile).
-    fn user_activity(&mut self) {
-        self.quiet_until = Some(Instant::now() + QUIET);
-        self.held_modifiers.clear();
+    /// Commands were cut short or skipped: the model is told why, in
+    /// macOS's words. `cut` when the rest of the reply was skipped and
+    /// everything held let go.
+    ///
+    /// The words go out through the sender that carries them to the model
+    /// (the protocol's; macOS sends them with the next picture). Until it
+    /// is there they reach the debug panel only, and the `interrupted`
+    /// results with code `user_input` are what the model gets.
+    fn interrupted(&mut self, why: Interruption, cut: bool, state: &mut State) {
+        let mut words = vec![why.words()];
+        if cut {
+            words.push(REST_SKIPPED);
+            words.push(TAKEN_EFFECT);
+        }
+        state.log.add(
+            DebugKind::Session,
+            format!("to the model: {}", words.join(" ")),
+        );
     }
 
     fn send_guard(&self) {
@@ -695,7 +751,7 @@ impl Session {
                 video: self.video,
                 eis,
                 clipboard,
-                speed: self.speed,
+                pace: self.pace,
                 sees_pointer: self.sees_pointer,
             },
             move |event| post(SessionEvent::Hands(event)),
@@ -873,8 +929,13 @@ impl Session {
             FromHands::Ready(_) => {}
             FromHands::Done(report) => {
                 self.held_modifiers = report.held.clone();
+                if report.why == Some(Interruption::StaleContext) {
+                    self.interrupted(Interruption::StaleContext, false, state);
+                }
                 self.result(report, state);
             }
+            FromHands::Learned(what) => state.log.add(DebugKind::Session, what),
+            FromHands::Keys(keys) => state.keys = Some(keys),
             FromHands::Pointer(x, y) => {
                 state.pointer = Some(((x as f32, y as f32), Instant::now()));
             }
@@ -887,13 +948,34 @@ impl Session {
                     });
                 }
             }
-            FromHands::UserActivity => {
-                state
-                    .log
-                    .add(DebugKind::User, "your hand on the mouse or keyboard");
-                self.user_activity();
-                for (id, _) in std::mem::take(&mut self.held) {
-                    self.answer(id, Status::Interrupted, state);
+            FromHands::User(seen) => {
+                let what = match (seen.scope, seen.at) {
+                    (Scope::Pointer, Some((x, y))) => {
+                        format!("you moved the pointer (seen at {x:.0}, {y:.0})")
+                    }
+                    (Scope::Pointer, None) => "you moved the pointer".to_string(),
+                    (Scope::Input, _) => {
+                        "your input on the seat (keys, buttons or the pointer)".to_string()
+                    }
+                };
+                state.log.add(
+                    DebugKind::User,
+                    if seen.cut {
+                        format!("{what}: the reply stopped, everything held let go")
+                    } else {
+                        format!(
+                            "{what}: {} commands wait for a fresh picture",
+                            seen.scope.name()
+                        )
+                    },
+                );
+                state.paused = Some((seen.scope, Instant::now()));
+                if seen.cut {
+                    self.held_modifiers.clear();
+                    for (id, _, _) in std::mem::take(&mut self.held) {
+                        self.answer(id, Status::Interrupted, state);
+                    }
+                    self.interrupted(Interruption::UserInput(seen.scope), true, state);
                 }
             }
             FromHands::Lost(why) if self.stage == Stage::Hands => {
@@ -934,12 +1016,12 @@ impl Session {
                 state.safety_check = false;
                 let held = std::mem::take(&mut self.held);
                 if allowed {
-                    for (id, action) in held {
-                        self.act(id, action, state);
+                    for (id, action, basis) in held {
+                        self.act(id, action, basis, state);
                     }
                 } else {
                     state.notify("Action blocked by auto-review");
-                    for (id, _) in held {
+                    for (id, _, _) in held {
                         self.answer(id, Status::Interrupted, state);
                     }
                 }
@@ -956,8 +1038,8 @@ impl Session {
                 }
             }
             Incoming::Commands(commands) => {
-                for (id, command) in commands {
-                    if self.command(id, command, state)? {
+                for (id, command, basis) in commands {
+                    if self.command(id, command, basis, state)? {
                         return Ok(true);
                     }
                 }
@@ -967,7 +1049,7 @@ impl Session {
         Ok(false)
     }
 
-    fn command(&mut self, id: Id, command: Command, state: &mut State) -> Flow {
+    fn command(&mut self, id: Id, command: Command, basis: Option<u64>, state: &mut State) -> Flow {
         match command {
             Command::Ink(op) => {
                 if op != crate::ink::Op::Clear {
@@ -991,16 +1073,16 @@ impl Session {
             // after what the turn still has them doing.
             Command::Stop => {
                 self.turn_end = Some(id.clone());
-                self.act(id, Action::Stop, state);
+                self.act(id, Action::Stop, basis, state);
             }
             Command::Review { at, wait, action } => {
                 self.reviews.push((id.clone(), action));
                 state.phase = Phase::Working;
-                self.act(id, Action::Review { at, wait }, state);
+                self.act(id, Action::Review { at, wait }, basis, state);
             }
             Command::Act(action) => {
                 state.phase = Phase::Working;
-                self.act(id, action, state);
+                self.act(id, action, basis, state);
             }
         }
         Ok(false)
@@ -1008,14 +1090,14 @@ impl Session {
 
     /// Give a command to the hands, unless the user has the machine or a
     /// safety check has to pass first.
-    fn act(&mut self, id: Id, action: Action, state: &mut State) {
-        if self.quiet() {
+    fn act(&mut self, id: Id, action: Action, basis: Option<u64>, state: &mut State) {
+        if self.steered() && action != Action::Stop {
             self.answer(id, Status::Interrupted, state);
         } else if state.safety_check {
             state.log.mark(&id, DebugMark::Held);
-            self.held.push_back((id, action));
+            self.held.push_back((id, action, basis));
         } else if let Some(hands) = &self.hands {
-            hands.send(ToHands::Run(id, action));
+            hands.send(ToHands::Run(id, action, basis));
         }
     }
 
@@ -1038,7 +1120,7 @@ impl Session {
             return Ok(true);
         }
         if let Some(hands) = &self.hands {
-            hands.send(ToHands::Interrupt);
+            hands.send(ToHands::Interrupt(Interruption::Ending));
         }
         let id = self.event_id();
         self.send(protocol::close(&id));

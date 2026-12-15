@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::hands::{Action, Coord, Report, Status};
+use crate::hands::{Action, Coord, Report, ReviewEnd, Status};
 use crate::ink;
 use crate::input::{Button, keysym_for_key, typing::keysym_for_char};
 
@@ -146,8 +146,9 @@ pub enum Incoming {
     /// A request was taken up.
     Accepted,
     Error(String),
-    /// Commands that are complete, in order.
-    Commands(Vec<(String, Command)>),
+    /// Commands that are complete, in order, each with the capture time
+    /// (Unix ms) of the picture the model planned it on.
+    Commands(Vec<(String, Command, Option<u64>)>),
     /// Nothing this client acts on.
     Other,
 }
@@ -182,6 +183,7 @@ impl Incoming {
                         Some((
                             update["command_id"].as_str()?.to_string(),
                             Command::parse(&update["command"]),
+                            update["input_video_capture_ntp_ms"].as_u64().map(unix_ms),
                         ))
                     })
                     .collect(),
@@ -189,6 +191,13 @@ impl Incoming {
             _ => Incoming::Other,
         }
     }
+}
+
+/// Milliseconds since the NTP epoch (1900), as `abs-capture-time` sends
+/// capture times and the server gives them back, to Unix milliseconds.
+fn unix_ms(ntp_ms: u64) -> u64 {
+    const NTP_UNIX_OFFSET_MS: u64 = 2_208_988_800_000;
+    ntp_ms.saturating_sub(NTP_UNIX_OFFSET_MS)
 }
 
 /// A typed request from the user.
@@ -224,8 +233,14 @@ pub fn result(event_id: &str, report: &Report) -> Value {
     match report.status {
         Status::Failed(code) => result["code"] = json!(code),
         Status::Interrupted => result["code"] = json!("user_input"),
-        Status::Succeeded if report.reviewed => result["output"] = json!({ "review": "elapsed" }),
-        Status::Succeeded => {}
+        Status::Succeeded => {
+            if let Some(end) = report.review {
+                result["output"] = json!({ "review": match end {
+                    ReviewEnd::Elapsed => "elapsed",
+                    ReviewEnd::Continued => "continued",
+                }});
+            }
+        }
     }
     json!({
         "type": "computer.command.results",
@@ -352,13 +367,18 @@ mod tests {
             {"op":"delta","command_id":"a","field":"text","append":"hel"},
             {"op":"ready","command_id":"a","command":{"type":"computer.text","text":"hello"}},
             {"op":"cancelled","command_id":"b"},
-            {"op":"ready","command_id":"c","command":{"type":"computer.stop"}},
+            {"op":"ready","command_id":"c","input_video_capture_ntp_ms":3974000000000_u64,
+             "command":{"type":"computer.stop"}},
         ]});
         assert_eq!(
             Incoming::parse(&batch),
             Incoming::Commands(vec![
-                ("a".into(), Command::Act(Action::Text("hello".into()))),
-                ("c".into(), Command::Stop),
+                ("a".into(), Command::Act(Action::Text("hello".into())), None),
+                (
+                    "c".into(),
+                    Command::Stop,
+                    Some(3974000000000 - 2208988800000)
+                ),
             ])
         );
         assert_eq!(
@@ -371,29 +391,37 @@ mod tests {
 
     #[test]
     fn results_are_what_the_server_takes() {
-        let report = |status, reviewed| Report {
+        let report = |status, review| Report {
             id: "cmd".into(),
             status,
-            reviewed,
+            review,
+            why: None,
             at_ms: 7,
             held: vec!["ctrl"],
         };
-        let sent = result("evt", &report(Status::Failed("unknown_key"), false));
+        let sent = result("evt", &report(Status::Failed("unknown_key"), None));
         assert_eq!(
             sent["results"][0],
             json!({"command_id":"cmd","timestamp":7,"status":"failed","code":"unknown_key"})
         );
         assert_eq!(sent["held_modifiers"], json!(["ctrl"]));
         assert_eq!(
-            result("evt", &report(Status::Interrupted, false))["results"][0]["code"],
+            result("evt", &report(Status::Interrupted, None))["results"][0]["code"],
             "user_input"
         );
         assert_eq!(
-            result("evt", &report(Status::Succeeded, true))["results"][0]["output"],
+            result("evt", &report(Status::Succeeded, Some(ReviewEnd::Elapsed)))["results"][0]["output"],
             json!({"review":"elapsed"})
         );
+        assert_eq!(
+            result(
+                "evt",
+                &report(Status::Succeeded, Some(ReviewEnd::Continued))
+            )["results"][0]["output"],
+            json!({"review":"continued"})
+        );
         assert!(
-            result("evt", &report(Status::Succeeded, false))["results"][0]
+            result("evt", &report(Status::Succeeded, None))["results"][0]
                 .get("output")
                 .is_none()
         );

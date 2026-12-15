@@ -168,13 +168,9 @@ impl Settings {
         Ok(())
     }
 
-    /// Pointer speed in video pixels per second.
-    pub fn pointer_speed(&self) -> f64 {
-        match self.mouse_speed.as_str() {
-            "deliberate" => 700.0,
-            "fast" => 4000.0,
-            _ => 1800.0,
-        }
+    /// How the hands move, click and type.
+    pub fn pace(&self) -> crate::hands::Pace {
+        crate::hands::Pace::named(&self.mouse_speed)
     }
 
     /// The settings as the page in ChatGPT renders them: the macOS settings
@@ -315,7 +311,7 @@ mod tests {
             settings.apply("mouseSpeed", "fast").unwrap(),
             Change::Setting
         );
-        assert_eq!(settings.pointer_speed(), 4000.0);
+        assert_eq!(settings.pace(), crate::hands::Pace::Fast);
         assert_eq!(
             settings.apply("forgetScreenShare", "").unwrap(),
             Change::ForgetScreenShare

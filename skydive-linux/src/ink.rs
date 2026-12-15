@@ -95,7 +95,12 @@ impl Text {
     /// Roughly where the text is, for the eraser; the overlay lays it out
     /// for real.
     fn bounds(&self) -> (Point, Point) {
-        let longest = self.text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        let longest = self
+            .text
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
         let lines = self.text.lines().count().max(1);
         let (x, y) = self.at;
         (
@@ -206,7 +211,9 @@ impl Ink {
                     let touched = [(x0, y0), (x1, y0), (x0, y1), (x1, y1), center]
                         .into_iter()
                         .any(|corner| hit(corner, 0.0))
-                        || path.iter().any(|&(x, y)| x >= x0 && x <= x1 && y >= y0 && y <= y1);
+                        || path
+                            .iter()
+                            .any(|&(x, y)| x >= x0 && x <= x1 && y >= y0 && y <= y1);
                     if !touched {
                         kept.push(Placed {
                             mark: Mark::Text(text),
@@ -279,7 +286,10 @@ pub fn prefix(points: &[Point], fraction: f32) -> Vec<Point> {
         let step = dist(w[0], w[1]);
         if step >= left {
             let t = if step > 0.0 { left / step } else { 0.0 };
-            out.push((w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t));
+            out.push((
+                w[0].0 + (w[1].0 - w[0].0) * t,
+                w[0].1 + (w[1].1 - w[0].1) * t,
+            ));
             break;
         }
         left -= step;
@@ -298,7 +308,10 @@ fn densify(points: &[Point], step: f32) -> Vec<Point> {
         let n = (dist(w[0], w[1]) / step).ceil().max(1.0) as usize;
         for i in 1..=n {
             let t = i as f32 / n as f32;
-            out.push((w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t));
+            out.push((
+                w[0].0 + (w[1].0 - w[0].0) * t,
+                w[0].1 + (w[1].1 - w[0].1) * t,
+            ));
         }
     }
     out
@@ -465,28 +478,42 @@ mod tests {
         let pen = Op::from_command(&json!({"type": "computer.ink", "style": "pen",
             "color": "blue", "width": 4, "speed": 800, "points": [[10, 20], [30, 40]]}));
         let Some(Op::Stroke(pen)) = pen else { panic!() };
-        assert_eq!((pen.tool, pen.color, pen.width, pen.speed), (Tool::Pen, 0x3b8effff, 4.0, 800.0));
+        assert_eq!(
+            (pen.tool, pen.color, pen.width, pen.speed),
+            (Tool::Pen, 0x3b8effff, 4.0, 800.0)
+        );
         assert_eq!(pen.points, vec![(10.0, 20.0), (30.0, 40.0)]);
 
         let marker = Op::from_command(
             &json!({"type": "computer.ink", "style": "marker", "points": "1,2 3,4 5,6"}),
         );
-        let Some(Op::Stroke(marker)) = marker else { panic!() };
+        let Some(Op::Stroke(marker)) = marker else {
+            panic!()
+        };
         assert_eq!((marker.tool, marker.width), (Tool::Marker, MARKER_WIDTH));
         assert_eq!(marker.points.len(), 3);
 
         let text = Op::from_command(&json!({"type": "computer.text1", "at": [5, 6],
             "color": "#00ff00", "text": "Hi"}));
         let Some(Op::Text(text)) = text else { panic!() };
-        assert_eq!((text.at, text.color, text.size), ((5.0, 6.0), 0x00ff00ff, TEXT_SIZE));
+        assert_eq!(
+            (text.at, text.color, text.size),
+            ((5.0, 6.0), 0x00ff00ff, TEXT_SIZE)
+        );
 
         assert_eq!(
             Op::from_command(&json!({"type": "computer.annotations.clear"})),
             Some(Op::Clear)
         );
-        assert_eq!(Op::from_command(&json!({"type": "computer.ink", "style": "chalk",
-            "points": [[1, 2]]})), None);
-        assert_eq!(Op::from_command(&json!({"type": "computer.ink", "points": "1,x"})), None);
+        assert_eq!(
+            Op::from_command(&json!({"type": "computer.ink", "style": "chalk",
+            "points": [[1, 2]]})),
+            None
+        );
+        assert_eq!(
+            Op::from_command(&json!({"type": "computer.ink", "points": "1,x"})),
+            None
+        );
     }
 
     #[test]
@@ -519,8 +546,14 @@ mod tests {
         assert_eq!(strokes.len(), 3, "two halves and the untouched line");
         let left = strokes[0].points.last().unwrap().0;
         let right = strokes[1].points.first().unwrap().0;
-        assert!(left < 100.0 - ERASER_WIDTH / 2.0 + 1.0 && left > 80.0, "{left}");
-        assert!(right > 100.0 + ERASER_WIDTH / 2.0 - 1.0 && right < 120.0, "{right}");
+        assert!(
+            left < 100.0 - ERASER_WIDTH / 2.0 + 1.0 && left > 80.0,
+            "{left}"
+        );
+        assert!(
+            right > 100.0 + ERASER_WIDTH / 2.0 - 1.0 && right < 120.0,
+            "{right}"
+        );
         assert!(!ink.marks().iter().any(|p| matches!(p.mark, Mark::Text(_))));
         ink.apply(Op::Clear, now);
         assert!(ink.is_empty());
@@ -539,6 +572,9 @@ mod tests {
         assert!((placed.drawn(now + Duration::from_millis(500)) - 0.5).abs() < 0.01);
         assert!(ink.drawing(now + Duration::from_millis(500)));
         assert!(!ink.drawing(now + Duration::from_secs(2)));
-        assert_eq!(prefix(&[(0.0, 0.0), (100.0, 0.0)], 0.25), vec![(0.0, 0.0), (25.0, 0.0)]);
+        assert_eq!(
+            prefix(&[(0.0, 0.0), (100.0, 0.0)], 0.25),
+            vec![(0.0, 0.0), (25.0, 0.0)]
+        );
     }
 }

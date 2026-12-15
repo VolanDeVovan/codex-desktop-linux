@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::desktop::{SharedOutput, Surfaces};
-use crate::session::link::LinkLine;
+use crate::hands::Scope;
 use crate::ink::Ink;
+use crate::input::KeyboardState;
+use crate::session::link::LinkLine;
 
 /// How long a notice stays on the status pill.
 const NOTICE: Duration = Duration::from_secs(6);
@@ -204,6 +206,10 @@ pub struct State {
     pub log: DebugLog,
     /// How the connection does, while a session has one.
     pub link: Vec<LinkLine>,
+    /// What the model's keyboard holds and last told the compositor.
+    pub keys: Option<KeyboardState>,
+    /// The user's hand stopped the model, and when.
+    pub paused: Option<(Scope, Instant)>,
 }
 
 impl Default for State {
@@ -229,6 +235,8 @@ impl Default for State {
             debug: false,
             log: DebugLog::default(),
             link: Vec::new(),
+            keys: None,
+            paused: None,
         }
     }
 }

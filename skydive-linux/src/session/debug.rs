@@ -87,7 +87,10 @@ fn ink_words(command: &Value) -> Option<String> {
             let first = pair(*stroke.points.first()?);
             match stroke.points.len() {
                 1 => format!("{tool} at {first}"),
-                n => format!("{tool} {first} → {} ({n} points)", pair(*stroke.points.last()?)),
+                n => format!(
+                    "{tool} {first} → {} ({n} points)",
+                    pair(*stroke.points.last()?)
+                ),
             }
         }
     })
@@ -212,7 +215,10 @@ mod tests {
                 json!({"type":"computer.text1","at":[10,20],"text":"total"}),
                 "write “total” at 10, 20",
             ),
-            (json!({"type":"computer.annotations.clear"}), "clear the ink"),
+            (
+                json!({"type":"computer.annotations.clear"}),
+                "clear the ink",
+            ),
             (json!({"type":"computer.stop"}), "end of turn"),
         ];
         for (command, words) in cases {

@@ -437,16 +437,34 @@ async fn screen_and_input(
     })
 }
 
-struct Offer {
-    text: String,
-    done: std::sync::mpsc::Sender<Result<(), String>>,
+enum Ask {
+    /// Make this text the selection; the previous one is kept first.
+    Offer {
+        text: String,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    /// Give back the selection kept by the first offer.
+    Restore {
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    },
 }
+
+/// The most of a previous selection that is kept to give back.
+const KEPT_SELECTION: usize = 8 << 20;
+/// Mime types that ask clipboard managers not to keep the text in their
+/// history (Klipper, and those that follow it).
+const SECRET_HINT: &str = "x-kde-passwordManagerHint";
 
 /// The portal session's clipboard: how text the layout cannot type gets in
 /// where the compositor has no `ei_text`. One task owns the offered text
 /// and answers the paste requests; this is the handle to it.
+///
+/// What was on the clipboard before is read on the first offer and given
+/// back by `restore`, under every type it had.
 pub struct Clipboard {
-    offers: mpsc::UnboundedSender<Offer>,
+    asks: mpsc::UnboundedSender<Ask>,
+    /// How many times the offered text was read: a paste happened.
+    reads: Arc<std::sync::atomic::AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -456,16 +474,44 @@ impl Drop for Clipboard {
     }
 }
 
+/// Everything a pipe from the portal has, within a second and a size.
+async fn read_pipe(fd: OwnedFd) -> Option<Vec<u8>> {
+    let read = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::from(fd)
+            .take(KEPT_SELECTION as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()
+            .filter(|_| bytes.len() <= KEPT_SELECTION)
+            .map(|_| bytes)
+    });
+    tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .ok()?
+        .ok()?
+}
+
 impl Clipboard {
     /// Subscribed before returning, so no paste request is missed.
     async fn serve(portal: ClipboardPortal, session: Arc<Session<RemoteDesktop>>) -> Result<Self> {
-        let (offers, mut offered) = mpsc::unbounded_channel::<Offer>();
+        let (asks, mut asked) = mpsc::unbounded_channel::<Ask>();
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = reads.clone();
         let (subscribed, ready) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let transfers = match portal.receive_selection_transfer::<RemoteDesktop>().await {
-                Ok(transfers) => {
+            let streams = async {
+                Ok::<_, ashpd::Error>((
+                    portal.receive_selection_transfer::<RemoteDesktop>().await?,
+                    portal
+                        .receive_selection_owner_changed::<RemoteDesktop>()
+                        .await?,
+                ))
+            };
+            let (transfers, owners) = match streams.await {
+                Ok(streams) => {
                     let _ = subscribed.send(Ok(()));
-                    transfers
+                    streams
                 }
                 Err(err) => {
                     let _ = subscribed.send(Err(err));
@@ -473,31 +519,90 @@ impl Clipboard {
                 }
             };
             let mut transfers = std::pin::pin!(transfers);
-            let mut text = String::new();
+            let mut owners = std::pin::pin!(owners);
+            // What is on offer: the text, or the selection given back.
+            let mut offered: Vec<(String, Vec<u8>)> = Vec::new();
+            // The selection's types as the desktop last said, and whether
+            // they are this session's own.
+            let mut types: Vec<String> = Vec::new();
+            let mut own = false;
+            let mut kept: Option<Vec<(String, Vec<u8>)>> = None;
             loop {
                 tokio::select! {
-                    offer = offered.recv() => {
-                        let Some(offer) = offer else { return };
-                        text = offer.text;
-                        let set = portal
-                            .set_selection(
-                                &session,
-                                SetSelectionOptions::default().set_mime_types(TEXT_MIME_TYPES),
-                            )
-                            .await
-                            .map_err(|err| format!("Clipboard.SetSelection: {err}"));
-                        let _ = offer.done.send(set);
+                    ask = asked.recv() => match ask {
+                        None => return,
+                        Some(Ask::Offer { text, done }) => {
+                            if kept.is_none() {
+                                let mut saved = Vec::new();
+                                if !own {
+                                    let wanted: Vec<String> = if types.is_empty() {
+                                        TEXT_MIME_TYPES.iter().map(|t| t.to_string()).collect()
+                                    } else {
+                                        types.clone()
+                                    };
+                                    for mime in wanted {
+                                        if let Ok(fd) = portal.selection_read(&session, &mime).await
+                                            && let Some(bytes) = read_pipe(fd.into()).await
+                                        {
+                                            saved.push((mime, bytes));
+                                        }
+                                    }
+                                }
+                                kept = Some(saved);
+                            }
+                            offered = TEXT_MIME_TYPES
+                                .iter()
+                                .map(|mime| (mime.to_string(), text.as_bytes().to_vec()))
+                                .chain([(SECRET_HINT.to_string(), b"secret".to_vec())])
+                                .collect();
+                            let mimes: Vec<&str> = offered.iter().map(|(m, _)| m.as_str()).collect();
+                            let set = portal
+                                .set_selection(
+                                    &session,
+                                    SetSelectionOptions::default().set_mime_types(&mimes),
+                                )
+                                .await
+                                .map_err(|err| format!("Clipboard.SetSelection: {err}"));
+                            let _ = done.send(set);
+                        }
+                        Some(Ask::Restore { done }) => {
+                            let result = match kept.take() {
+                                Some(saved) if !saved.is_empty() => {
+                                    offered = saved;
+                                    let mimes: Vec<&str> =
+                                        offered.iter().map(|(m, _)| m.as_str()).collect();
+                                    portal
+                                        .set_selection(
+                                            &session,
+                                            SetSelectionOptions::default().set_mime_types(&mimes),
+                                        )
+                                        .await
+                                        .map_err(|err| format!("Clipboard.SetSelection: {err}"))
+                                }
+                                _ => Ok(()),
+                            };
+                            let _ = done.send(result);
+                        }
+                    },
+                    owner = owners.next() => {
+                        let Some((_, owner)) = owner else { return };
+                        types = owner.mime_types().to_vec();
+                        own = owner.session_is_owner().unwrap_or(false);
                     }
                     transfer = transfers.next() => {
-                        let Some((_, _mime, serial)) = transfer else { return };
-                        let written = match portal.selection_write(&session, serial).await {
-                            Ok(fd) => {
+                        let Some((_, mime, serial)) = transfer else { return };
+                        let bytes = offered.iter().find(|(m, _)| *m == mime).map(|(_, b)| b.clone());
+                        let written = match (bytes, portal.selection_write(&session, serial).await) {
+                            (Some(bytes), Ok(fd)) => {
                                 let fd: OwnedFd = fd.into();
-                                std::fs::File::from(fd).write_all(text.as_bytes()).is_ok()
+                                std::fs::File::from(fd).write_all(&bytes).is_ok()
                             }
-                            Err(_) => false,
+                            _ => false,
                         };
                         let _ = portal.selection_write_done(&session, serial, written).await;
+                        if written && mime != SECRET_HINT {
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -506,23 +611,39 @@ impl Clipboard {
             .await
             .map_err(|_| anyhow!("the clipboard task ended"))?
             .context("Clipboard.SelectionTransfer")?;
-        Ok(Self { offers, task })
+        Ok(Self { asks, reads, task })
+    }
+
+    fn ask(
+        &self,
+        make: impl FnOnce(std::sync::mpsc::Sender<Result<(), String>>) -> Ask,
+    ) -> Result<()> {
+        let (done, answer) = std::sync::mpsc::channel();
+        self.asks
+            .send(make(done))
+            .map_err(|_| anyhow!("the portal session is gone"))?;
+        answer
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| anyhow!("the desktop did not answer about the clipboard"))?
+            .map_err(|err| anyhow!(err))
     }
 
     /// Offer `text` as the selection and wait until the desktop has taken
-    /// the offer; it fetches the text when something pastes. Called from the
-    /// hands' thread.
+    /// the offer; it fetches the text when something pastes. The first
+    /// offer keeps what was there for `restore`. Called from the hands'
+    /// thread.
     pub fn offer(&self, text: &str) -> Result<()> {
-        let (done, answer) = std::sync::mpsc::channel();
-        self.offers
-            .send(Offer {
-                text: text.to_owned(),
-                done,
-            })
-            .map_err(|_| anyhow!("the portal session is gone"))?;
-        answer
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| anyhow!("the desktop did not take the clipboard offer"))?
-            .map_err(|err| anyhow!(err))
+        let text = text.to_owned();
+        self.ask(|done| Ask::Offer { text, done })
+    }
+
+    /// How many times an offer was read so far.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Put back what the clipboard had before the first offer.
+    pub fn restore(&self) -> Result<()> {
+        self.ask(|done| Ask::Restore { done })
     }
 }

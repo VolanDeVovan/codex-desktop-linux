@@ -4,13 +4,16 @@
 //! The compositor owns the keymap, the layout it is in and the locks:
 //! characters are typed by key where the current layout has them. The rest
 //! goes through `ei_text` where the compositor offers it (KDE Plasma,
-//! COSMIC), and through the portal session's clipboard and Ctrl+V where it
-//! does not (GNOME). Seats, devices, regions and keymaps are kept by
-//! `reis::event`; this file only chooses among them.
+//! COSMIC), and through the portal session's clipboard where it does not
+//! (GNOME): only the runs the layout lacks, each pasted with Ctrl+V, or
+//! Ctrl+Shift+V when nothing read it (a terminal), and waited for before
+//! the keys after it; what the clipboard had is given back afterwards.
+//! Seats, devices, regions and keymaps are kept by `reis::event`; this file
+//! only chooses among them.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
@@ -20,7 +23,7 @@ use xkbcommon::xkb;
 
 use super::keymap::Keymap;
 use super::typing::{self, Board, Means, Step};
-use super::{Button, Down, Input, Keysym};
+use super::{Button, Down, Input, KeyboardState, Keysym, refused};
 use crate::desktop::describe::{Keyboard, Typing};
 use crate::desktop::outputs::SharedOutput;
 use crate::desktop::portal::Clipboard;
@@ -37,6 +40,11 @@ enum Link {
     Handshake(EiHandshaker<'static>),
     Up(Box<EiEventConverter>),
 }
+
+/// How long a paste may take to be read, and how long the window then
+/// gets to put the text in before the next key.
+const PASTE_WAIT: Duration = Duration::from_millis(400);
+const PASTE_SETTLE: Duration = Duration::from_millis(30);
 
 pub struct Ei {
     context: ei::Context,
@@ -233,22 +241,75 @@ impl Ei {
         make(&board, &mut means)
     }
 
-    fn run(&self, steps: Vec<Step>) -> Result<()> {
+    fn run(&self, steps: Vec<Step>, gap: Duration) -> Result<()> {
+        let mut pasted = false;
+        let mut result = Ok(());
+        let mut keys = 0;
         for step in steps {
-            match step {
-                Step::Key(code, pressed) => self.send_key(code, pressed)?,
-                Step::Keysym(keysym) => self.send_keysym(keysym)?,
-                Step::Paste(text) => self
-                    .clipboard
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("no clipboard in this session"))?
-                    .offer(&text)?,
-                Step::Group(_) | Step::Upload(_) => {
-                    bail!("libei was planned a step it cannot do")
+            if matches!(step, Step::Key(..) | Step::Keysym(_)) {
+                if keys > 0 && !gap.is_zero() {
+                    std::thread::sleep(gap);
                 }
+                keys += 1;
+            }
+            result = match step {
+                Step::Key(code, pressed) => self.send_key(code, pressed),
+                Step::Keysym(keysym) => self.send_keysym(keysym),
+                Step::Paste(text) => {
+                    pasted = true;
+                    self.paste(&text)
+                }
+                Step::Group(_) | Step::Upload(_) => {
+                    Err(anyhow!("libei was planned a step it cannot do"))
+                }
+            };
+            if result.is_err() {
+                break;
             }
         }
-        Ok(())
+        if pasted
+            && let Some(clipboard) = &self.clipboard
+            && let Err(err) = clipboard.restore()
+        {
+            eprintln!("skydive: the clipboard was not given back: {err:#}");
+        }
+        result
+    }
+
+    /// A run of text through the clipboard: offered, pasted, and taken
+    /// before anything else is typed, since a paste lands later than keys
+    /// sent after it.
+    fn paste(&self, text: &str) -> Result<()> {
+        let clipboard = self
+            .clipboard
+            .as_ref()
+            .ok_or_else(|| anyhow!("no clipboard in this session"))?;
+        let keymap = self
+            .keymap
+            .as_ref()
+            .ok_or_else(|| anyhow!("the compositor sent no keymap"))?;
+        clipboard.offer(text)?;
+        // Ctrl+V; where nothing read the text, a terminal: Ctrl+Shift+V.
+        for shift in [false, true] {
+            let before = clipboard.reads();
+            for step in typing::paste_keys(keymap, shift)? {
+                if let Step::Key(code, pressed) = step {
+                    self.send_key(code, pressed)?;
+                }
+            }
+            let deadline = Instant::now() + PASTE_WAIT;
+            while Instant::now() < deadline {
+                if clipboard.reads() > before {
+                    std::thread::sleep(PASTE_SETTLE);
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Err(refused(
+            "untypeable_text",
+            "the focused window took the pasted text neither with Ctrl+V nor with Ctrl+Shift+V",
+        ))
     }
 
     /// The region of the absolute pointer that is the shared output: the
@@ -359,16 +420,31 @@ impl Input for Ei {
                 None => return Ok(()),
             }
         };
-        self.run(steps)
+        self.run(steps, Duration::ZERO)
     }
 
-    fn text(&mut self, text: &str) -> Result<()> {
+    fn text(&mut self, text: &str, gap: Duration) -> Result<()> {
         let steps = self.plan(false, |board, means| typing::text(board, means, text))?;
-        self.run(steps)
+        self.run(steps, gap)
     }
 
     fn source(&self) -> Option<BorrowedFd<'_>> {
         Some(self.socket.as_fd())
+    }
+
+    fn state(&self) -> KeyboardState {
+        let layout = self
+            .keymap
+            .as_ref()
+            .and_then(|keymap| keymap.layout_names().get(self.group as usize).cloned())
+            .unwrap_or_else(|| self.group.to_string());
+        KeyboardState {
+            held: self.down.names(),
+            told: format!(
+                "keys only (the desktop keeps the modifiers); it says layout {layout}, locked 0x{:x}",
+                self.locked
+            ),
+        }
     }
 
     fn dispatch(&mut self) -> Result<()> {

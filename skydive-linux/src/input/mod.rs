@@ -61,13 +61,26 @@ pub trait Input {
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()>;
     /// One key by what it produces.
     fn key(&mut self, keysym: Keysym, pressed: bool) -> Result<()>;
-    /// Any text, by the typing plan.
-    fn text(&mut self, text: &str) -> Result<()>;
+    /// Any text, by the typing plan; keys typed by key are `key_gap`
+    /// apart.
+    fn text(&mut self, text: &str, key_gap: std::time::Duration) -> Result<()>;
     /// The descriptor of the backend's own connection, for the hands' loop.
     /// None when it lives on the hands' Wayland connection.
     fn source(&self) -> Option<BorrowedFd<'_>>;
     /// Take in what arrived. An error means the devices are gone.
     fn dispatch(&mut self) -> Result<()>;
+    /// What the keyboard holds and what it last told the compositor.
+    fn state(&self) -> KeyboardState;
+}
+
+/// The keyboard as the debug panel shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardState {
+    /// The keys down, by keysym name, oldest first.
+    pub held: Vec<String>,
+    /// The last word to the compositor about modifiers and layout, or what
+    /// the compositor said they are, in words.
+    pub told: String,
 }
 
 /// Why a command cannot be done, as the server takes it: a `failed` result
@@ -168,10 +181,6 @@ impl Down {
     }
 
     /// Ctrl, Alt or Super is down.
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     fn chord(&self) -> bool {
         self.0
             .iter()
@@ -180,6 +189,14 @@ impl Down {
 
     fn press(&mut self, keysym: Keysym, release: Vec<Step>) {
         self.0.push((keysym, release));
+    }
+
+    /// The names of the keys down, oldest first.
+    fn names(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(keysym, _)| xkb::keysym_get_name(*keysym))
+            .collect()
     }
 
     fn release(&mut self, keysym: Keysym) -> Option<Vec<Step>> {

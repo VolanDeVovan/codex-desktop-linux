@@ -253,7 +253,7 @@ impl Core {
     /// surfaces and ChatGPT about it.
     fn settle(&mut self) {
         if let Some(session) = &mut self.session {
-            session.composer_focus(self.state.focused);
+            session.composer_focus(self.state.focused, &mut self.state);
             // Nothing to do and nobody watching.
             if !self.state.open
                 && self.state.phase == Phase::Ready
@@ -349,7 +349,7 @@ impl Core {
                         return Some(failed(err));
                     }
                     if let Some(session) = &mut self.session {
-                        session.set_speed(self.settings.pointer_speed());
+                        session.set_pace(self.settings.pace());
                     }
                     self.state.debug = self.settings.debug_overlay;
                 }
@@ -573,7 +573,7 @@ impl Core {
                 request,
                 voice: self.state.voice,
                 instructions: self.settings.instructions.clone(),
-                speed: self.settings.pointer_speed(),
+                pace: self.settings.pace(),
                 record: self.settings.save_task_recordings,
                 debug: self.settings.debug_overlay,
                 post,
