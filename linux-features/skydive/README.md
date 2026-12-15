@@ -67,13 +67,22 @@ Its tooltip says what a click does: **Open Skydive** shows the composer,
 context menu has **Skydive settings**. The button shows when the helper is
 installed.
 
-Skydive has no global shortcut of its own: bind these two commands to keys
-in your desktop's settings.
+Where the desktop has the GlobalShortcuts portal (KDE Plasma, GNOME 48 and
+later, Hyprland), Skydive asks it once for its shortcuts with the macOS keys
+as the defaults, and the desktop keeps them; change them in its keyboard
+shortcut settings. The settings page shows the keys the desktop chose.
+Elsewhere (sway and other wlroots desktops, niri) bind these commands to
+keys in the desktop's settings:
 
-| Command | What it does | macOS key |
+| Command | What it does | Default key |
 |---|---|---|
 | `codex-skydive-linux toggle` | Show the composer and give it the keyboard; again to hide | Control+Space |
-| `codex-skydive-linux stop` | Stop the task | Command+Shift+Period |
+| `codex-skydive-linux stop` | Stop the task | Control+Shift+Period |
+| `codex-skydive-linux continue` | Let a review go on before its countdown ends | none |
+
+macOS continues a review with Tab while one counts down. A desktop's
+shortcuts are there all the time, and Tab for good would be no Tab
+anywhere, so this one has no default key.
 
 The Nix package puts `codex-skydive-linux` on `PATH`. Elsewhere the binary
 is at `resources/native/codex-skydive-linux` inside the app: link it into
@@ -81,11 +90,39 @@ is at `resources/native/codex-skydive-linux` inside the app: link it into
 itself. The helper belongs to the desktop session it was started in and
 leaves when that session ends; the next `toggle` starts a new one.
 
-In the composer: type and press Return; Esc clears the text, then leaves the
-keyboard to the applications, and twice within a second stops the task;
-Control+D switches to voice. While the composer has the keyboard, or when you
-move the pointer or press a key yourself, the model's actions are held back
-and answered as interrupted.
+In the composer: type and press Return; Up and Down bring back earlier
+requests; Esc clears the text, then leaves the keyboard to the applications,
+twice within a second stops the task, and cancels a reconnect; Control+D
+switches to voice, where the status pill has **Mute**. On niri the composer
+takes the keyboard the way a launcher does: the desktop's own focus keys and
+a click elsewhere take it back. The first time, a card says how to open and
+stop Skydive.
+
+Your hand comes first, as on macOS. Moving the pointer stops what the model
+does with the pointer (moves, clicks, drags, scrolls, reviews); a key or a
+button of yours stops everything but letting go. The rest of the model's
+reply is skipped, everything it holds is let go, the status pill says
+"Paused while you use the mouse" for a moment, and commands the model
+planned on a picture taken before your input are skipped as stale. While
+the composer has the keyboard the model's actions are answered as
+interrupted.
+
+The model's keyboard is a keyboard of its own: it carries your keymap and
+follows it when you change it, and its modifiers and layout go out only with
+its own keys. Keys of yours, your desktop's shortcuts and your layout switch
+keep working while it types or holds a key, and whatever a command pressed
+is let go when the command ends, when it is interrupted and when the session
+ends. Text and a review wait until the model lets go of what it holds.
+
+The status pill says "Working" while the model acts and stops saying it a few
+seconds after the model has gone quiet. It also carries the safety check's
+verdict with its explanation, a reconnect countdown, a slow connection and
+usage notices.
+
+When the screen locks (logind's `LockedHint`, KDE's and GNOME's screen
+savers) the model's input stops until it unlocks; a locker that tells
+nobody, such as swaylock started by a key binding, goes unseen. Before the
+system sleeps the session ends.
 
 Starting Skydive is the consent to let the model work the pointer and
 keyboard. The first session asks through the portal which screen to share;
@@ -101,8 +138,13 @@ picture, and the session ends with "Couldn’t tell which screen is shared".
 
 Before an action that cannot be taken back the model may ask for a review:
 the pointer goes to the place, the status pill counts the seconds down, and
-then the model acts. Touching the mouse or the keyboard in that time takes
-the task back.
+then the model acts. The continue shortcut lets it act at once; touching the
+mouse or the keyboard in that time takes the task back.
+
+While the model rests, every drawing has a × at its corner that erases it,
+and **Clear** on the status pill erases them all, also while the model works
+(not on GNOME, where the overlay takes no clicks: **Clear** only). The
+model is told either way.
 
 The native packages and the Nix package install a desktop file,
 `io.github.volandevovan.CodexSkydiveLinux.desktop`, so that the portal knows
@@ -139,6 +181,10 @@ sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
   would explain a slow or silent model is orange. The log also has when
   you and the model start and stop speaking, and how long the model took
   to answer a request.
+  Above the log: what the model's keyboard holds and what it last told the
+  compositor (modifiers, layout, whose keymap). The log also has every time
+  your hand stopped the model, what the model was told about it, and why a
+  session stopped ("Escape pressed twice", "Stop shortcut pressed", …).
   Takes effect at once; the model is told about the panel in sessions
   started while it is on, since the panel is in its picture too.
 
@@ -149,12 +195,23 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
 - There is one pointer on Wayland: the model moves yours. A halo marks where
   the model put it. For the same reason a review has no button to approve it
   early: a hand on the mouse is the user taking over.
-- Skydive's own surfaces are in the picture the model gets. It is told so,
-  and a click of the model on Skydive's controls is refused.
+- Skydive's own surfaces are in the picture the model gets, except on KDE
+  Plasma 6.6 and later, where a KWin script keeps them out of every capture.
+  The model is told which, and a click of the model on Skydive's controls is
+  refused. niri from its next release can hide them with a layer rule:
+
+  ```kdl
+  layer-rule {
+      match namespace="^skydive-"
+      block-out-from "screencast" kind="hide"
+  }
+  ```
 - The service knows two keyboard profiles, macOS and Windows; Linux gets the
   Windows one (`win` is Super), and the model is told what is different.
 - The service rejects the "user is active" notice on that profile, so the
   model learns of your hand from interrupted actions only.
+- Wayland has no global key tap, so Tab cannot continue a review the way it
+  does on macOS: the continue shortcut does instead.
 - On wlroots compositors, niri and Hyprland, text goes into the focused
   field through an input method (`zwp_input_method_v2`), whatever the
   layouts: GTK, Qt, Firefox, Chromium and Electron with Wayland IME (as
@@ -168,16 +225,16 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   through the portal session's clipboard and Ctrl+V where it does not.
   Through an input method text is text, not keystrokes: an application
   that acts on a key (`=` in a calculator) sees it typed.
-- A compositor may keep its own shortcuts for physical keyboards: the
-  model's keys then reach applications only.
 - The model scrolls by pixels of the picture; toolkits turn a pixel scroll
   into their own distance, so the same number moves a GTK or Qt view further
   than a browser page.
-- The model does not always say when it is done: the status pill then stays
-  on "Working" until the next request or `stop`.
+- The model does not say when it is done short of a task system this
+  helper does not have: the status pill stops saying "Working" once the
+  model has been quiet for a few seconds after its last action.
 - No blur behind the pills unless the compositor offers
   `ext-background-effect`.
-- No memory, notes and canvas windows, or onboarding.
+- No memory, notes and canvas windows, or onboarding beyond the first-run
+  card; the composer cannot be dragged to a corner.
 
 ## Looking inside
 
