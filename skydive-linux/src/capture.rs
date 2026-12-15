@@ -13,7 +13,7 @@
 
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -30,8 +30,8 @@ const CURSOR_TIP: i32 = 2;
 
 /// What the stream tells.
 pub enum Seen {
-    /// The first picture arrived.
-    FirstFrame,
+    /// The first picture arrived, this size as the stream has it.
+    FirstFrame(Option<(u32, u32)>),
     /// Where a frame shows the pointer, in video pixels.
     Cursor(f64, f64),
 }
@@ -133,6 +133,7 @@ fn upright(
 pub fn watch(
     pipeline: &gst::Pipeline,
     video_width: u32,
+    frames: Arc<AtomicU64>,
     seen: impl Fn(Seen) + Send + Sync + 'static,
 ) -> Result<()> {
     let capture = pipeline.by_name(SOURCE).context("the capture branch")?;
@@ -159,8 +160,16 @@ pub fn watch(
     let first = AtomicBool::new(false);
     let overlay = pipeline.by_name("cursor");
     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        frames.fetch_add(1, Ordering::Relaxed);
         if !first.swap(true, Ordering::Relaxed) {
-            seen(Seen::FirstFrame);
+            let size = pad.current_caps().and_then(|caps| {
+                let caps = caps.structure(0)?;
+                Some((
+                    caps.get::<i32>("width").ok()? as u32,
+                    caps.get::<i32>("height").ok()? as u32,
+                ))
+            });
+            seen(Seen::FirstFrame(size));
         }
         let Some(overlay) = &overlay else {
             return gst::PadProbeReturn::Ok;

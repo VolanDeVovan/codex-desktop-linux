@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::desktop::{SharedOutput, Surfaces};
+use crate::session::link::LinkLine;
 use crate::session::protocol::Shape;
 
 /// How long a notice stays on the status pill.
@@ -201,6 +202,8 @@ pub struct State {
     /// The "Debug overlay" setting is on.
     pub debug: bool,
     pub log: DebugLog,
+    /// How the connection does, while a session has one.
+    pub link: Vec<LinkLine>,
 }
 
 impl Default for State {
@@ -225,6 +228,7 @@ impl Default for State {
             activation: None,
             debug: false,
             log: DebugLog::default(),
+            link: Vec::new(),
         }
     }
 }
@@ -266,8 +270,14 @@ pub struct Overlay {
     pub clicked: Option<Instant>,
     /// The halo stays while the model works and fades when it rests.
     pub working: bool,
-    /// The debug panel's lines, when it is on.
-    pub debug: Option<Vec<DebugLine>>,
+    /// The debug panel, when it is on.
+    pub debug: Option<DebugPanel>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugPanel {
+    pub link: Vec<LinkLine>,
+    pub lines: Vec<DebugLine>,
 }
 
 /// Everything the surfaces show.
@@ -374,7 +384,10 @@ impl State {
             }),
         };
         // The panel shows while Skydive is open or a session runs.
-        let debug = (self.debug && (self.open || self.live())).then(|| self.log.shown());
+        let debug = (self.debug && (self.open || self.live())).then(|| DebugPanel {
+            link: self.link.clone(),
+            lines: self.log.shown(),
+        });
         let overlay =
             (self.live() || !self.shapes.is_empty() || self.pointer.is_some() || debug.is_some())
                 .then(|| Overlay {
@@ -521,7 +534,7 @@ mod tests {
         assert_eq!(state.snapshot(now).overlay, None);
         state.debug = true;
         let overlay = state.snapshot(now).overlay.unwrap();
-        assert_eq!(overlay.debug.unwrap()[0].text, "Starting");
+        assert_eq!(overlay.debug.unwrap().lines[0].text, "Starting");
         state.open = false;
         assert_eq!(state.snapshot(now).overlay, None);
     }

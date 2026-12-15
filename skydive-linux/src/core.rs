@@ -612,6 +612,7 @@ impl Core {
         };
         state.voice = false;
         state.mic_level = 0.0;
+        state.link.clear();
         state.title.clear();
         state.review = None;
         state.safety_check = false;

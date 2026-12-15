@@ -11,7 +11,7 @@ use gpui::{
 
 use super::{Act, Shown, UiAction};
 use crate::session::protocol::{Shape, ShapeKind};
-use crate::state::{ComposerKind, DebugKind, DebugLine, DebugMark};
+use crate::state::{ComposerKind, DebugKind, DebugLine, DebugMark, DebugPanel};
 
 pub const TOP_OFFSET: f32 = 12.0;
 pub const COMPOSER_HEIGHT: f32 = 52.0;
@@ -223,8 +223,8 @@ impl Render for Overlay {
                 );
             }
         }
-        if let Some(lines) = &overlay.debug {
-            root = root.child(debug_panel(lines));
+        if let Some(panel) = &overlay.debug {
+            root = root.child(debug_panel(panel));
         }
         if moving {
             window.request_animation_frame();
@@ -235,7 +235,8 @@ impl Render for Overlay {
 
 /// The debug panel: what the model sent and what came of it, the newest
 /// at the bottom, in the bottom-right corner.
-fn debug_panel(lines: &[DebugLine]) -> impl IntoElement {
+fn debug_panel(panel: &DebugPanel) -> impl IntoElement {
+    let lines = &panel.lines;
     let row = |line: &DebugLine| {
         let (who, color) = match line.kind {
             DebugKind::User => ("you", 0x9fd3ffff),
@@ -314,6 +315,26 @@ fn debug_panel(lines: &[DebugLine]) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Skydive debug"),
         )
+        // The connection, figure by figure; a figure that explains a slow
+        // or silent model is orange.
+        .when(!panel.link.is_empty(), |block| {
+            block.child(
+                div()
+                    .pb(px(6.))
+                    .mb(px(4.))
+                    .border_b_1()
+                    .border_color(rgba(0xffffff20))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .children(panel.link.iter().map(|line| {
+                        div()
+                            .truncate()
+                            .text_color(rgba(if line.warn { 0xff9230ff } else { 0x9fe3c0ff }))
+                            .child(SharedString::from(line.text.clone()))
+                    })),
+            )
+        })
         .when(lines.is_empty(), |panel| {
             panel.child(
                 div()

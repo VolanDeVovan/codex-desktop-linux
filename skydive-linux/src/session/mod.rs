@@ -12,6 +12,7 @@
 //! connection. A stop at any of them ends the session there and then.
 
 pub mod debug;
+pub mod link;
 pub mod media;
 pub mod protocol;
 pub mod record;
@@ -32,6 +33,7 @@ use crate::desktop::outputs::shared_output;
 use crate::desktop::{Bus, Plan, Rect, Refused, Route, ScreenShare, SharedOutput, survey};
 use crate::hands::{Action, FromHands, Hands, Id, Report, Setup, Status, ToHands, now_ms};
 use crate::state::{DebugKind, DebugMark, Phase, Review, State, Step};
+use link::{Link, Speech};
 use media::{Media, MediaEvent, NoMedia, Part};
 use protocol::{Command, Incoming};
 use record::Record;
@@ -164,6 +166,8 @@ pub struct Session {
     speed: f64,
     record: Record,
     debug: bool,
+    /// How the connection does, for the debug panel.
+    link: Link,
     /// A request typed before the server was there to take it.
     request: Option<String>,
     voice: bool,
@@ -296,6 +300,7 @@ impl Session {
         state.notice = None;
         state.log.restart();
         state.log.add(DebugKind::Session, "session starting");
+        state.link.clear();
         Self {
             hands: None,
             media: None,
@@ -311,6 +316,7 @@ impl Session {
             speed: start.speed,
             record: Record::start(start.record),
             debug: start.debug,
+            link: Link::new((VIDEO_WIDTH, 640)),
             request: start.request,
             voice: start.voice,
             credentials: None,
@@ -417,6 +423,7 @@ impl Session {
         }
         let id = self.event_id();
         self.send(protocol::request(&id, &text));
+        self.link.asked(Instant::now());
         state.phase = Phase::Working;
     }
 
@@ -498,6 +505,7 @@ impl Session {
         if let Some(media) = &self.media {
             media.send(&message.to_string());
         }
+        self.link.sent();
         self.record.write("out", &message);
     }
 
@@ -609,6 +617,7 @@ impl Session {
         } = opened;
         self.video = video_size(share.stream.size);
         self.sees_pointer = share.stream.cursor_metadata;
+        self.link.video(self.video);
         state.log.add(
             DebugKind::Session,
             format!(
@@ -751,8 +760,15 @@ impl Session {
 
     fn media_event(&mut self, event: MediaEvent, state: &mut State) -> Flow {
         match event {
-            MediaEvent::FirstFrame => {
+            MediaEvent::FirstFrame(size) => {
                 self.first_frame = true;
+                self.link.capture(size);
+                if let Some((width, height)) = size {
+                    state.log.add(
+                        DebugKind::Session,
+                        format!("first picture, {width}×{height}"),
+                    );
+                }
                 if self.stage == Stage::Picture {
                     let route = self.plan.as_ref().map(|plan| plan.routes[0]);
                     let route = route.ok_or_else(|| failed(NO_HANDS)(anyhow!("no plan")))?;
@@ -783,7 +799,29 @@ impl Session {
             MediaEvent::Level(level) => {
                 if self.voice {
                     state.mic_level = state.mic_level * 0.5 + level * 0.5;
+                    match self.link.you(level, Instant::now()) {
+                        Some(Speech::Began) => state.log.add(DebugKind::User, "speaking…"),
+                        Some(Speech::Ended(lasted)) => state.log.add(
+                            DebugKind::User,
+                            format!("stopped speaking ({:.1} s)", lasted.as_secs_f32()),
+                        ),
+                        None => {}
+                    }
                 }
+            }
+            MediaEvent::ModelLevel(level) => match self.link.model(level, Instant::now()) {
+                Some(Speech::Began) => {
+                    self.answered(state);
+                    state.log.add(DebugKind::Model, "speaking…");
+                }
+                Some(Speech::Ended(lasted)) => state.log.add(
+                    DebugKind::Model,
+                    format!("stopped speaking ({:.1} s)", lasted.as_secs_f32()),
+                ),
+                None => {}
+            },
+            MediaEvent::Stats(counters) => {
+                state.link = self.link.counters(counters, Instant::now());
             }
             // The server tears SCTP down right after its goodbye.
             MediaEvent::Error { .. } if self.ending() => return Ok(true),
@@ -875,7 +913,11 @@ impl Session {
     fn message(&mut self, text: &str, state: &mut State) -> Flow {
         let parsed: Value = serde_json::from_str(text).unwrap_or_default();
         self.record.write("in", &parsed);
+        self.link.received(Instant::now());
         let incoming = Incoming::parse(&parsed);
+        if matches!(&incoming, Incoming::Commands(commands) if !commands.is_empty()) {
+            self.answered(state);
+        }
         log_incoming(&parsed, &incoming, state);
         match incoming {
             Incoming::Created => {
@@ -976,6 +1018,16 @@ impl Session {
             self.held.push_back((id, action));
         } else if let Some(hands) = &self.hands {
             hands.send(ToHands::Run(id, action));
+        }
+    }
+
+    /// The model answered a request: say how long it took.
+    fn answered(&mut self, state: &mut State) {
+        if let Some(after) = self.link.answered(Instant::now()) {
+            state.log.add(
+                DebugKind::Server,
+                format!("answer {:.1} s after your request", after.as_secs_f32()),
+            );
         }
     }
 

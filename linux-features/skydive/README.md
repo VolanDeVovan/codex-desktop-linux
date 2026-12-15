@@ -132,6 +132,13 @@ sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
   model got, `✋ interrupted`, `safety…` while a check holds it), your
   requests and hands on the machine, and the session's steps and the
   server's messages. Coordinates are in the model's picture (1024 wide).
+  Above the log, once a second while a session runs: the connection state,
+  the captured size and frames per second, the video, audio and microphone
+  going up, the model's voice coming down, and the data channel's message
+  counts with the time since the server last said anything; a figure that
+  would explain a slow or silent model is orange. The log also has when
+  you and the model start and stop speaking, and how long the model took
+  to answer a request.
   Takes effect at once; the model is told about the panel in sessions
   started while it is on, since the panel is in its picture too.
 

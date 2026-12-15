@@ -6,7 +6,7 @@
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,8 +19,9 @@ use crate::capture::{self, CursorImage, Seen};
 use crate::desktop::Stream;
 
 pub enum MediaEvent {
-    /// The screen share delivered its first picture.
-    FirstFrame,
+    /// The screen share delivered its first picture, this size as the
+    /// stream has it.
+    FirstFrame(Option<(u32, u32)>),
     /// Where a frame shows the pointer, in video pixels.
     Cursor(f64, f64),
     /// The offer, with every ICE candidate in it.
@@ -30,6 +31,10 @@ pub enum MediaEvent {
     ChannelClosed,
     /// How loud the microphone is, 0 to 1.
     Level(f32),
+    /// How loud the model's voice is as it is played, 0 to 1.
+    ModelLevel(f32),
+    /// The connection's counters, once a second.
+    Stats(Counters),
     /// A part of the pipeline failed.
     Error {
         part: Part,
@@ -50,6 +55,82 @@ pub enum Part {
 }
 
 const MICROPHONE: &str = "microphone";
+/// The `level` elements on the microphone and on the model's voice.
+const MIC_LEVEL: &str = "miclevel";
+const MODEL_LEVEL: &str = "modellevel";
+/// How often the connection's counters are read.
+const STATS_EVERY: Duration = Duration::from_secs(1);
+
+/// What has gone over the connection so far, by webrtcbin's statistics.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Counters {
+    /// Pictures the screen share has delivered.
+    pub frames: u64,
+    pub audio_sent: u64,
+    pub video_sent: u64,
+    pub audio_received: u64,
+    /// The peer connection's state: new, connecting, connected, failed…
+    pub connection: String,
+}
+
+impl Counters {
+    /// Read webrtcbin's `get-stats` reply. An RTP stream says what it
+    /// carries by `kind`; where it does not, by its codec.
+    fn read(reply: &gst::StructureRef, connection: String, frames: u64) -> Self {
+        use gst_webrtc::WebRTCStatsType as Type;
+        let mut counters = Counters {
+            frames,
+            connection,
+            ..Default::default()
+        };
+        let stats: Vec<gst::Structure> = reply
+            .iter()
+            .filter_map(|(_, value)| value.get::<gst::Structure>().ok())
+            .collect();
+        let codec = |id: &str| {
+            stats
+                .iter()
+                .find(|s| s.get::<Type>("type") == Ok(Type::Codec) && s.get::<&str>("id") == Ok(id))
+        };
+        for stat in &stats {
+            let (field, audio, video) = match stat.get::<Type>("type") {
+                Ok(Type::OutboundRtp) => (
+                    "bytes-sent",
+                    &mut counters.audio_sent,
+                    Some(&mut counters.video_sent),
+                ),
+                Ok(Type::InboundRtp) => ("bytes-received", &mut counters.audio_received, None),
+                _ => continue,
+            };
+            let kind = stat
+                .get::<&str>("kind")
+                .ok()
+                .map(str::to_string)
+                .or_else(|| {
+                    let codec = codec(stat.get::<&str>("codec-id").ok()?)?;
+                    let mime = codec.get::<&str>("mime-type").ok()?;
+                    Some(mime.split('/').next()?.to_ascii_lowercase())
+                });
+            let bytes = number(stat, field);
+            match (kind.as_deref(), video) {
+                (Some("video"), Some(video)) => *video += bytes,
+                (Some("audio"), _) => *audio += bytes,
+                _ => {}
+            }
+        }
+        counters
+    }
+}
+
+/// A counter, whatever integer type the element gave it.
+fn number(stat: &gst::StructureRef, field: &str) -> u64 {
+    stat.get::<u64>(field)
+        .ok()
+        .or_else(|| stat.get::<i64>(field).ok().map(|n| n.max(0) as u64))
+        .or_else(|| stat.get::<u32>(field).ok().map(u64::from))
+        .or_else(|| stat.get::<i32>(field).ok().map(|n| n.max(0) as u64))
+        .unwrap_or(0)
+}
 
 /// Why there is no pipeline.
 pub enum NoMedia {
@@ -79,6 +160,8 @@ pub struct Media {
     microphone: Option<(gst::Element, gst::Pad)>,
     /// There is a sound server to play through.
     speaker: bool,
+    /// Ends the reading of the counters.
+    stats: Arc<AtomicBool>,
     _cursor: Option<CursorImage>,
     /// The portal's PipeWire remote; the pipeline reads it by number.
     _pipewire: OwnedFd,
@@ -143,9 +226,10 @@ impl Media {
             .context("the pipeline's webrtcbin")?;
 
         let seen = post.clone();
-        capture::watch(&pipeline, video.0, move |what| {
+        let frames = Arc::new(AtomicU64::new(0));
+        capture::watch(&pipeline, video.0, frames.clone(), move |what| {
             seen(match what {
-                Seen::FirstFrame => MediaEvent::FirstFrame,
+                Seen::FirstFrame(size) => MediaEvent::FirstFrame(size),
                 Seen::Cursor(x, y) => MediaEvent::Cursor(x, y),
             })
         })?;
@@ -186,12 +270,14 @@ impl Media {
         // The screen goes one way. Said before the pipeline plays, so that
         // it is in the one offer and does not ask for a second.
         send_only_video(&rtc);
+        let stats = poll_stats(&rtc, frames, post.clone());
         let media = Self {
             pipeline,
             rtc,
             channel,
             microphone: None,
             speaker,
+            stats,
             _cursor: cursor,
             _pipewire: pipewire,
         };
@@ -255,6 +341,7 @@ impl Media {
 
 impl Drop for Media {
     fn drop(&mut self) {
+        self.stats.store(true, Ordering::Relaxed);
         if let Some(bus) = self.pipeline.bus() {
             bus.unset_sync_handler();
         }
@@ -287,7 +374,11 @@ fn watch_bus(pipeline: &gst::Pipeline, post: Post) -> Result<()> {
             gst::MessageView::Eos(_) => post(MediaEvent::Eos),
             gst::MessageView::Element(element) => {
                 if let Some(level) = level(element) {
-                    post(MediaEvent::Level(level));
+                    let from = element.src().map(|src| src.name());
+                    post(match from.as_deref() {
+                        Some(MODEL_LEVEL) => MediaEvent::ModelLevel(level),
+                        _ => MediaEvent::Level(level),
+                    });
                 }
             }
             _ => {}
@@ -324,7 +415,11 @@ fn play_remote_audio(pipeline: &gst::Pipeline, rtc: &gst::Element, speaker: bool
             .current_caps()
             .is_some_and(|caps| caps.to_string().contains("OPUS"));
         let description = if opus {
-            format!("rtpopusdepay ! opusdec ! audioconvert ! audioresample ! {sink}")
+            format!(
+                "rtpopusdepay ! opusdec ! audioconvert \
+                 ! level name={MODEL_LEVEL} interval=60000000 post-messages=true \
+                 ! audioresample ! {sink}"
+            )
         } else {
             "fakesink".to_string()
         };
@@ -385,6 +480,43 @@ fn negotiate(rtc: &gst::Element, post: Post) {
     });
 }
 
+/// Read the connection's counters once a second, from a thread of its own,
+/// until the flag is raised or the element is gone.
+fn poll_stats(rtc: &gst::Element, frames: Arc<AtomicU64>, post: Post) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let rtc = rtc.downgrade();
+    let spawned = std::thread::Builder::new()
+        .name("skydive-stats".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(STATS_EVERY);
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(rtc) = rtc.upgrade() else {
+                    return;
+                };
+                let connection = format!(
+                    "{:?}",
+                    rtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state")
+                )
+                .to_lowercase();
+                let (post, frames) = (post.clone(), frames.load(Ordering::Relaxed));
+                let promise = gst::Promise::with_change_func(move |reply| {
+                    if let Ok(Some(reply)) = reply {
+                        post(MediaEvent::Stats(Counters::read(reply, connection, frames)));
+                    }
+                });
+                rtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("skydive: no connection counters: {err}");
+    }
+    stop
+}
+
 fn send_only_video(rtc: &gst::Element) {
     for index in 0.. {
         let Some(transceiver) = rtc
@@ -408,8 +540,10 @@ fn add_microphone(
     mixer: &gst::Element,
 ) -> Result<(gst::Element, gst::Pad)> {
     let bin = gst::parse::bin_from_description_with_name(
-        "pulsesrc ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
-         ! level name=miclevel interval=60000000 post-messages=true ! queue",
+        &format!(
+            "pulsesrc ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+             ! level name={MIC_LEVEL} interval=60000000 post-messages=true ! queue"
+        ),
         true,
         MICROPHONE,
     )
