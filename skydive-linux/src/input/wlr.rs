@@ -1,6 +1,14 @@
 //! Input through the compositor's virtual pointer and virtual keyboard
 //! (`zwlr_virtual_pointer_v1`, `zwp_virtual_keyboard_v1`), on the hands'
-//! Wayland connection.
+//! Wayland connection; text through an input method
+//! (`zwp_input_method_v2`) where the focused field takes one.
+//!
+//! An input method hands the field finished text, whatever the layouts:
+//! GTK, Qt, Firefox, Chromium and Electron (with Wayland IME, as ChatGPT
+//! runs) and the usual terminals take it. It is the seat's one input
+//! method only for the moment of typing, so the user's own (fcitx, IBus)
+//! keeps it otherwise and, where one is running, the keyboard types.
+//! Line breaks and tabs are keys either way: in a chat field Return sends.
 //!
 //! The pointer is bound to the shared output, so absolute motion is in that
 //! monitor's own coordinates. The keyboard gets the user's keymap, with
@@ -10,7 +18,7 @@
 
 use std::io::Write;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -18,6 +26,10 @@ use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_registry, 
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
+use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::{
+    self, ZwpInputMethodV2,
+};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
@@ -36,18 +48,43 @@ struct Seen {
     position: Option<(i32, i32)>,
 }
 
+/// What the input method of the moment was told, as of its last `done`.
+#[derive(Default)]
+struct Method {
+    /// A text field has it.
+    active: bool,
+    pending: bool,
+    /// The `done` events so far: the serial of a commit.
+    done: u32,
+    /// The seat has an input method already.
+    unavailable: bool,
+}
+
 #[derive(Default)]
 struct State {
     has_keyboard: bool,
     keymap: Option<(OwnedFd, u32)>,
     outputs: Vec<Seen>,
+    method: Method,
 }
+
+/// How long a text command waits for the focused field to take the input
+/// method before the keyboard types: a field clicked a moment ago may not
+/// have said yet that it takes text.
+const FIELD_WAIT: Duration = Duration::from_millis(150);
+
+/// Under the 4000 bytes a Wayland message carries.
+const COMMIT_BYTES: usize = 2000;
 
 pub struct Wlr {
     queue: EventQueue<State>,
     state: State,
     pointer: ZwlrVirtualPointerV1,
     keyboard: ZwpVirtualKeyboardV1,
+    seat: wl_seat::WlSeat,
+    /// None when the compositor has no input methods, or the seat turned
+    /// out to have one of its own.
+    methods: Option<ZwpInputMethodManagerV2>,
     /// The user's keymap, or the system's default where the compositor gave
     /// none to read.
     base: Keymap,
@@ -81,6 +118,7 @@ impl Wlr {
             .bind(&handle, 1..=1, ())
             .context("no zwp_virtual_keyboard_manager_v1")?;
         let xdg_outputs: Option<ZxdgOutputManagerV1> = globals.bind(&handle, 1..=3, ()).ok();
+        let methods: Option<ZwpInputMethodManagerV2> = globals.bind(&handle, 1..=1, ()).ok();
         let mut outputs = Vec::new();
         for global in globals.contents().clone_list() {
             if global.interface == "wl_output" {
@@ -136,13 +174,15 @@ impl Wlr {
         };
         let keyboard = keyboards.create_virtual_keyboard(&seat, &handle, ());
 
-        let spares = Spares::new();
+        let spares = Spares::new(&base);
         let xkb = xkb::State::new(base.xkb());
         let mut input = Self {
             queue,
             state,
             pointer,
             keyboard,
+            seat,
+            methods,
             base,
             read_keymap,
             spares,
@@ -252,6 +292,91 @@ impl Wlr {
         }
         // And after it, for what the key changed.
         self.modifiers();
+    }
+
+    /// Text by keys.
+    fn keys(&mut self, text: &str) -> Result<()> {
+        let board = Board {
+            keymap: &self.base,
+            group: self.layout(),
+            shift: self.down.shift(),
+            caps: self
+                .xkb
+                .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED),
+            chord: false,
+        };
+        let mut means = Means {
+            groups: true,
+            spares: Some(&mut self.spares),
+            keysyms: false,
+            paste: false,
+        };
+        let steps = typing::text(&board, &mut means, text)?;
+        self.run(steps)
+    }
+
+    /// An input method, once the focused field has taken it; None when no
+    /// field does within `FIELD_WAIT`, or the seat has its own.
+    fn method(&mut self) -> Result<Option<ZwpInputMethodV2>> {
+        let Some(methods) = &self.methods else {
+            return Ok(None);
+        };
+        self.state.method = Method::default();
+        let method = methods.get_input_method(&self.seat, &self.queue.handle(), ());
+        let start = Instant::now();
+        loop {
+            self.queue
+                .roundtrip(&mut self.state)
+                .context("the compositor refused the input method")?;
+            if self.state.method.unavailable {
+                eprintln!("skydive: the seat has an input method of its own: text goes by keys");
+                self.methods = None;
+                break;
+            }
+            if self.state.method.active {
+                return Ok(Some(method));
+            }
+            if start.elapsed() >= FIELD_WAIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        method.destroy();
+        self.flush()?;
+        Ok(None)
+    }
+
+    /// Text into the field that has `method`: runs of characters as
+    /// commits, line breaks and tabs as keys. Should the field let go of
+    /// it (Return sent the message), the rest goes by keys.
+    fn commit(&mut self, method: &ZwpInputMethodV2, text: &str) -> Result<()> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            if !self.state.method.active {
+                return self.keys(rest);
+            }
+            let key = rest
+                .find(['\n', '\r', '\t', '\u{2028}', '\u{2029}'])
+                .unwrap_or(rest.len());
+            if key == 0 {
+                let width = rest.chars().next().map_or(1, char::len_utf8);
+                self.keys(&rest[..width])?;
+                rest = &rest[width..];
+                self.queue.roundtrip(&mut self.state)?;
+                continue;
+            }
+            let mut end = key.min(COMMIT_BYTES);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            method.commit_string(rest[..end].to_string());
+            method.commit(self.state.method.done);
+            rest = &rest[end..];
+        }
+        self.queue
+            .roundtrip(&mut self.state)
+            .context("the compositor refused the text")?;
+        Ok(())
     }
 
     fn run(&mut self, steps: Vec<Step>) -> Result<()> {
@@ -378,23 +503,19 @@ impl Input for Wlr {
     }
 
     fn text(&mut self, text: &str) -> Result<()> {
-        let board = Board {
-            keymap: &self.base,
-            group: self.layout(),
-            shift: self.down.shift(),
-            caps: self
-                .xkb
-                .mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_LOCKED),
-            chord: false,
-        };
-        let mut means = Means {
-            groups: true,
-            spares: Some(&mut self.spares),
-            keysyms: false,
-            paste: false,
-        };
-        let steps = typing::text(&board, &mut means, text)?;
-        self.run(steps)
+        // With a key held the text is meant with it: keys.
+        if !self.down.is_empty() {
+            return self.keys(text);
+        }
+        match self.method()? {
+            Some(method) => {
+                let typed = self.commit(&method, text);
+                method.destroy();
+                self.flush()?;
+                typed
+            }
+            None => self.keys(text),
+        }
     }
 
     fn source(&self) -> Option<BorrowedFd<'_>> {
@@ -426,6 +547,34 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+delegate_noop!(State: ZwpInputMethodManagerV2);
+
+impl Dispatch<ZwpInputMethodV2, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let method = &mut state.method;
+        match event {
+            zwp_input_method_v2::Event::Activate => method.pending = true,
+            zwp_input_method_v2::Event::Deactivate => method.pending = false,
+            zwp_input_method_v2::Event::Done => {
+                method.active = method.pending;
+                method.done += 1;
+            }
+            zwp_input_method_v2::Event::Unavailable => {
+                method.unavailable = true;
+                method.active = false;
+            }
+            _ => {}
+        }
     }
 }
 

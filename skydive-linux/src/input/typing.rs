@@ -9,7 +9,7 @@
 
 use xkbcommon::xkb::Keysym;
 
-use super::keymap::{KeyPos, Keymap, SPARE_KEYS, Spares};
+use super::keymap::{KeyPos, Keymap, Spares};
 use super::{Refusal, refused};
 
 /// One thing for a backend to do.
@@ -244,7 +244,7 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
                     && board.keymap.locate(keysym_for_char(*character)).is_none()
                 {
                     wanted.push(*character);
-                    if wanted.len() == SPARE_KEYS.len() {
+                    if wanted.len() == spares.slots().len() {
                         break;
                     }
                 }
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn a_keyboard_with_its_own_keymap_changes_layout_and_uses_spare_keys() {
         let keymap = Keymap::named("us,ru");
-        let mut spares = Spares::new();
+        let mut spares = Spares::new(&keymap);
         let mut means = Means {
             groups: true,
             spares: Some(&mut spares),
@@ -397,7 +397,7 @@ mod tests {
             paste: false,
         };
         let steps = text(&board(&keymap, 0), &mut means, "aж✓a").unwrap();
-        let spare = SPARE_KEYS[0];
+        let spare = spares.slots()[0].0;
         assert_eq!(steps[..2], [Key(A, true), Key(A, false)]);
         assert_eq!(
             steps[2..5],

@@ -155,9 +155,19 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   Windows one (`win` is Super), and the model is told what is different.
 - The service rejects the "user is active" notice on that profile, so the
   model learns of your hand from interrupted actions only.
-- Text the keyboard layout cannot type goes in by spare keys of Skydive's own
-  virtual keyboard, by `ei_text` where the compositor has it, and through
-  the portal session's clipboard and Ctrl+V where it does not.
+- On wlroots compositors, niri and Hyprland, text goes into the focused
+  field through an input method (`zwp_input_method_v2`), whatever the
+  layouts: GTK, Qt, Firefox, Chromium and Electron with Wayland IME (as
+  ChatGPT runs) and the usual terminals take it. Line breaks and tabs are
+  keys. Skydive holds the input method only while it types and leaves it
+  to fcitx or IBus where one runs. A window that takes no input method
+  (XWayland, Chromium without Wayland IME) gets keys: characters the
+  layouts lack go on spare keys that the user's keymap leaves empty, so
+  keys a mouse or keyboard sends (`XF86AudioMicMute` on F20) keep working.
+  On GNOME and KDE they go by `ei_text` where the compositor has it, and
+  through the portal session's clipboard and Ctrl+V where it does not.
+  Through an input method text is text, not keystrokes: an application
+  that acts on a key (`=` in a calculator) sees it typed.
 - A compositor may keep its own shortcuts for physical keyboards: the
   model's keys then reach applications only.
 - The model scrolls by pixels of the picture; toolkits turn a pixel scroll

@@ -199,26 +199,71 @@ impl Keymap {
 /// Keys no keyboard in front of the user is likely to have and Chromium
 /// still has a DOM code for (it drops events from keycodes it does not
 /// know): the Japanese and Korean language keys, then F13–F24. evdev codes.
+/// Only those the user's keymap can spare are used: see
+/// `Keymap::spare_keys`.
 pub const SPARE_KEYS: [u32; 22] = [
     89, 124, 122, 123, 90, 91, 85, 92, 94, 93, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192,
     193, 194,
 ];
+
+/// The keysyms of the Japanese and Korean language keys: of no use with
+/// other layouts.
+const LANGUAGE_KEYSYMS: [u32; 8] = [
+    0xff22, // Muhenkan
+    0xff23, // Henkan_Mode
+    0xff25, // Hiragana
+    0xff26, // Katakana
+    0xff27, // Hiragana_Katakana
+    0xff2a, // Zenkaku_Hankaku
+    0xff31, // Hangul
+    0xff34, // Hangul_Hanja
+];
+
+impl Keymap {
+    /// The spare keys this keymap can lend to the virtual keyboard. While
+    /// the virtual keyboard's keymap is the seat's (niri), every keyboard
+    /// on the seat is read through it: a key redefined there no longer
+    /// gives what the user's keymap has on it. F20 is `XF86AudioMicMute`
+    /// and F13–F23 carry other desktop keys, which a mouse button may be
+    /// set to send; so a key is lent only if the keymap leaves it empty,
+    /// or has a language key on it and no Japanese or Korean layout.
+    pub fn spare_keys(&self) -> Vec<u32> {
+        let names = self.layout_names();
+        let languages = !names
+            .iter()
+            .any(|name| name.contains("Japanese") || name.contains("Korean"));
+        SPARE_KEYS
+            .iter()
+            .copied()
+            .filter(|code| {
+                let key = xkb::Keycode::new(code + 8);
+                (0..self.xkb.num_layouts_for_key(key)).all(|layout| {
+                    (0..self.xkb.num_levels_for_key(key, layout)).all(|level| {
+                        self.xkb
+                            .key_get_syms_by_level(key, layout, level)
+                            .iter()
+                            .all(|sym| languages && LANGUAGE_KEYSYMS.contains(&sym.raw()))
+                    })
+                })
+            })
+            .collect()
+    }
+}
 
 /// Which character each spare key types at the moment.
 pub struct Spares {
     slots: Vec<(u32, Option<char>)>,
 }
 
-impl Default for Spares {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Spares {
-    pub fn new() -> Self {
+    /// The spare keys `keymap` can lend.
+    pub fn new(keymap: &Keymap) -> Self {
         Self {
-            slots: SPARE_KEYS.iter().map(|code| (*code, None)).collect(),
+            slots: keymap
+                .spare_keys()
+                .into_iter()
+                .map(|code| (code, None))
+                .collect(),
         }
     }
 
@@ -309,7 +354,7 @@ mod tests {
     #[test]
     fn spare_keys_type_what_no_layout_has() {
         let keymap = layouts("us");
-        let mut spares = Spares::new();
+        let mut spares = Spares::new(&keymap);
         assert!(spares.assign(&['✓', '日']));
         assert!(!spares.assign(&['日']));
         let extended = Keymap::from_text(keymap.with_spares(spares.slots()).unwrap()).unwrap();
@@ -331,8 +376,10 @@ mod tests {
     #[test]
     fn a_whole_phrase_fits_on_the_spare_keys() {
         let keymap = Keymap::system_default().unwrap();
-        let mut spares = Spares::new();
-        let wanted: Vec<char> = "Привет✓日本ü".chars().collect();
+        let mut spares = Spares::new(&keymap);
+        // Nine keys are spare in a keymap without Japanese or Korean.
+        let wanted: Vec<char> = "Прив✓日本ü".chars().collect();
+        assert!(wanted.len() <= spares.slots().len());
         assert!(spares.assign(&wanted));
         let text = keymap.with_spares(spares.slots()).unwrap();
         let extended = Keymap::from_text(text.clone()).unwrap();
@@ -351,10 +398,26 @@ mod tests {
     }
 
     #[test]
+    fn spare_keys_leave_the_users_desktop_keys_alone() {
+        let keymap = layouts("us,ru");
+        let spares = keymap.spare_keys();
+        // F20 is XF86AudioMicMute, F13 XF86Tools, F21 XF86TouchpadToggle.
+        for taken in [190, 183, 191] {
+            assert!(!spares.contains(&taken), "{taken} in {spares:?}");
+        }
+        // RO and Yen are empty; the language keys are of no use here.
+        assert!(spares.contains(&89) && spares.contains(&124));
+        assert!(spares.contains(&122), "Hangul in {spares:?}");
+        // A Japanese layout keeps its language keys.
+        let japanese = layouts("jp").spare_keys();
+        assert!(!japanese.contains(&92), "Henkan in {japanese:?}");
+    }
+
+    #[test]
     fn spare_assignment_keeps_what_the_text_still_needs() {
-        let mut spares = Spares::new();
-        let first: Vec<char> = ('а'..='х').collect();
-        assert_eq!(first.len(), SPARE_KEYS.len());
+        let mut spares = Spares::new(&layouts("us"));
+        let first: Vec<char> = ('а'..='я').take(spares.slots().len()).collect();
+        assert_eq!(first.len(), spares.slots().len());
         assert!(spares.assign(&first));
         let key = spares.key_for('б').unwrap();
         assert!(spares.assign(&['б', 'ю']));

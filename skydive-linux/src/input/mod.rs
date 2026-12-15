@@ -168,6 +168,10 @@ impl Down {
     }
 
     /// Ctrl, Alt or Super is down.
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn chord(&self) -> bool {
         self.0
             .iter()
