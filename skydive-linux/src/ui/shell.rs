@@ -16,6 +16,7 @@ use gpui::{
     Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
     WindowTextSystem, layer_shell::*, point, px, size,
 };
+use uuid::Uuid;
 
 use super::views::{
     BLOSSOM_SIZE, BUTTON_TEXT, CLEAR, COMPACT_HEIGHT, COMPOSER_HEIGHT, Composer, Overlay,
@@ -178,6 +179,28 @@ fn status_width(line: &StatusLine, cx: &App) -> f32 {
     (width + STATUS_PADDING * 2.0 + 2.0).clamp(96.0, 760.0)
 }
 
+/// GPUI's display for an output of the compositor. The two are the same
+/// `wl_output` seen on two connections, and its name is what both have of
+/// it: GPUI keeps the name as the display's UUID (version 5, of the name in
+/// the DNS namespace). The display's bounds are no way to tell: GPUI makes
+/// them of the mode in device pixels, which is not the logical rectangle
+/// of a monitor that is turned or has a fractional scale. An output without
+/// a name (a compositor older than `wl_output` 4) is the display when there
+/// is no other.
+fn display_of(shared: &SharedOutput, displays: &[(DisplayId, Option<Uuid>)]) -> Option<DisplayId> {
+    match (&shared.name, displays) {
+        (Some(name), _) => {
+            let wanted = Uuid::new_v5(&Uuid::NAMESPACE_DNS, name.as_bytes());
+            displays
+                .iter()
+                .find(|(_, uuid)| *uuid == Some(wanted))
+                .map(|(id, _)| *id)
+        }
+        (None, [(only, _)]) => Some(*only),
+        (None, _) => None,
+    }
+}
+
 impl Shell {
     /// Where the surfaces go for this snapshot, and whether that is the
     /// shared output.
@@ -185,22 +208,23 @@ impl Shell {
         match (self, shared) {
             (Shell::Layer, None) => (Target::Output(None), false),
             (Shell::Layer, Some(shared)) => {
-                let wanted = Bounds {
-                    origin: point(px(shared.logical.x as f32), px(shared.logical.y as f32)),
-                    size: size(
-                        px(shared.logical.width as f32),
-                        px(shared.logical.height as f32),
-                    ),
-                };
-                let output = cx
+                let displays: Vec<_> = cx
                     .displays()
                     .iter()
-                    .find(|display| display.bounds() == wanted)
-                    .map(|display| display.id());
+                    .map(|display| (display.id(), display.uuid().ok()))
+                    .collect();
+                let output = display_of(shared, &displays);
+                if output.is_none() {
+                    eprintln!(
+                        "skydive: the shared output {:?} is none of the {} displays the surfaces have",
+                        shared.name,
+                        displays.len()
+                    );
+                }
                 (Target::Output(output), output.is_some())
             }
             (Shell::X11(x11), shared) => {
-                let found = shared.and_then(|shared| x11.monitor_at(&shared.logical));
+                let found = shared.and_then(|shared| x11.monitor_of(shared));
                 match (found, x11.pointer_monitor()) {
                     (Some((area, factor)), _) => (Target::Area(area, Some(factor)), true),
                     (None, Some(area)) => (Target::Area(area, None), false),
@@ -567,6 +591,53 @@ impl Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::Transform;
+
+    fn shared(name: Option<&str>) -> SharedOutput {
+        SharedOutput {
+            name: name.map(str::to_string),
+            // 3840x2160 at scale 1.5, beside a turned monitor: nothing of
+            // this is in what GPUI says of the display.
+            logical: Rect {
+                x: 1080.0,
+                y: 350.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            transform: Transform::Normal,
+            mapping_id: None,
+        }
+    }
+
+    /// What GPUI makes of an output's name (`WaylandDisplay::uuid`).
+    fn named(name: &str) -> Option<Uuid> {
+        Some(Uuid::new_v5(&Uuid::NAMESPACE_DNS, name.as_bytes()))
+    }
+
+    #[test]
+    fn the_shared_output_is_the_display_of_its_name() {
+        let (left, right) = (DisplayId::new(41), DisplayId::new(57));
+        let displays = [(left, named("DP-2")), (right, named("DP-3"))];
+        assert_eq!(display_of(&shared(Some("DP-3")), &displays), Some(right));
+        assert_eq!(display_of(&shared(Some("DP-2")), &displays), Some(left));
+        // Unplugged since the session began.
+        assert_eq!(display_of(&shared(Some("HDMI-A-1")), &displays), None);
+        // The name is the whole of it: "DP-3" is not "DP-30".
+        assert_eq!(display_of(&shared(Some("DP-30")), &displays), None);
+    }
+
+    #[test]
+    fn an_output_without_a_name_is_the_only_display_or_none() {
+        let display = DisplayId::new(3);
+        assert_eq!(display_of(&shared(None), &[(display, None)]), Some(display));
+        assert_eq!(
+            display_of(&shared(None), &[(display, None), (DisplayId::new(4), None)]),
+            None
+        );
+        assert_eq!(display_of(&shared(None), &[]), None);
+        // A named output is not found among displays GPUI has no name for.
+        assert_eq!(display_of(&shared(Some("DP-3")), &[(display, None)]), None);
+    }
 
     #[test]
     fn pills_are_centred_at_the_top_of_the_monitor() {

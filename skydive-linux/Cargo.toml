@@ -46,6 +46,8 @@ xkbcommon = "0.8"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
 raw-window-handle = "0.6"
+# GPUI's own identity of a display.
+uuid = { version = "1", features = ["v5"] }
 x11rb = { version = "0.13", features = ["shape", "randr"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
