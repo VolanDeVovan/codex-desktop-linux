@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use skydive::desktop::exclude::hide_from_capture;
-use skydive::desktop::outputs::shared_output;
+use skydive::desktop::outputs::{Picture, shared_output};
 use skydive::desktop::{Bus, Route, ScreenShare, SharedOutput, survey};
 use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Scope, Setup, Status, ToHands};
 use skydive::input::{Button, KeyboardState, keysym_for_key};
@@ -31,6 +31,8 @@ steps: on:OUTPUT (first; the hands' monitor, else the first one) move:X,Y click:
        (coordinates in the monitor's logical pixels)";
 
 fn main() -> Result<()> {
+    // SAFETY: the first thing the process does, before any thread.
+    unsafe { skydive::capture::gl_without_display() };
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("ui-demo") => {
@@ -292,7 +294,8 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
         let outputs = survey.wayland.map(|w| w.outputs).unwrap_or_default();
         let shared = shared_output(&share.stream, &outputs)
             .ok_or_else(|| anyhow!("no output matches {:?}", share.stream))?;
-        let video = skydive::session::video_size(share.stream.size);
+        let picture = Picture::of(share.stream.size);
+        let video = picture.content;
         println!(
             "share: {:?}\nshared output: {shared:?}\npicture: {video:?}",
             share.stream
@@ -306,7 +309,13 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
             pace: Pace::Fast,
             sees_pointer: false,
         };
-        let screen = skydive::capture::branch(share.pipewire.as_fd(), &share.stream, video, None);
+        let screen = skydive::capture::branch(
+            share.pipewire.as_fd(),
+            &share.stream,
+            &picture,
+            None,
+            skydive::capture::scaler(),
+        );
         let file = file.to_string();
         let save = move || {
             let pipeline = gst::parse::launch(&format!(
@@ -357,10 +366,8 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
     };
     if let Some(name) = output {
         let shared = monitor(Some(name))?;
-        state.video = skydive::session::video_size((
-            shared.logical.width as u32,
-            shared.logical.height as u32,
-        ));
+        state.video = Picture::of((shared.logical.width as u32, shared.logical.height as u32))
+            .content;
         state.shared = Some(shared);
     }
     if !matches!(scene, "composer" | "welcome") {
@@ -368,33 +375,32 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
         state.title = "Marking up the flyer".into();
         state.pointer = Some(((610.0, 372.0), now));
         state.clicked = Some(now);
-        // A circle round the typo, a marker over the dates, a correction,
-        // and an erased stroke.
-        let circle: Vec<[f64; 2]> = (0..=48)
+        // Ink as the server sends it: a circle round the typo, a marker
+        // over the dates, a correction, an erased stroke, and text.
+        let circle: Vec<String> = (0..=48)
             .map(|i| {
                 let a = i as f64 / 48.0 * std::f64::consts::TAU;
-                [210.0 + 130.0 * a.cos(), 190.0 + 46.0 * a.sin()]
+                format!("{:.0},{:.0}", 210.0 + 130.0 * a.cos(), 190.0 + 46.0 * a.sin())
             })
             .collect();
         for command in [
-            json!({"type":"computer.ink","style":"marker","color":"yellow","width":18,
-                "points":[[700,300],[930,300]]}),
-            json!({"type":"computer.ink","style":"pen","color":"red","width":4,"speed":900,
-                "points":circle}),
-            json!({"type":"computer.ink","style":"pen","color":"orange","width":4,
-                "points":[[90,330],[180,300],[330,290]]}),
-            json!({"type":"computer.ink","style":"eraser","width":30,
-                "points":[[180,270],[180,330]]}),
-            json!({"type":"computer.text1","at":[110,250],"color":"red","size":22,
-                "text":"Опечатка: FESTVIAL"}),
-            json!({"type":"computer.text1","at":[700,320],"color":"white","background":"#101114",
+            json!({"type":"computer.ink","tool":"marker","color":"yellow","size":18.0,
+                "points":["700,300","930,300"]}),
+            json!({"type":"computer.ink","tool":"pen","color":"red","size":4.0,"points":circle}),
+            json!({"type":"computer.ink","tool":"pen5","color":"orange",
+                "points":["90,330","180,300","330,290"]}),
+            json!({"type":"computer.ink","tool":"eraser","size":30.0,
+                "points":["180,270","180,330"]}),
+            json!({"type":"computer.ink","tool":"text1","points":["110,250"],"color":"red",
+                "size":22.0,"text":"Опечатка: FESTVIAL"}),
+            json!({"type":"computer.ink","tool":"text1","points":["700,320"],"color":"white",
                 "text":"Doors open after the show starts"}),
-            json!({"type":"computer.ink","style":"pen","color":"cyan","width":3,
-                "points":[[380,500],[640,500]]}),
-            json!({"type":"computer.text1","at":[380,460],"color":"cyan","size":26,
-                "text":"Two prices: $10 and $15"}),
+            json!({"type":"computer.ink","tool":"pen3","color":"cyan",
+                "points":["380,500","640,500"]}),
+            json!({"type":"computer.ink","tool":"text1","points":["380,460"],"color":"cyan",
+                "size":26.0,"text":"Two prices: $10 and $15"}),
         ] {
-            if let Command::Ink(op) = Command::parse(&command) {
+            if let Command::Ink(op) = Command::parse(&command, 0) {
                 state.ink.apply(op, now);
             }
         }

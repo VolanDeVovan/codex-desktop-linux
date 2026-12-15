@@ -32,6 +32,77 @@ impl Rect {
     }
 }
 
+/// The size of every picture the model gets, as on macOS: a monitor of
+/// another shape is letterboxed into it.
+pub const PICTURE: (u32, u32) = (1024, 640);
+/// The size macOS gives for a look closer (`inspect`), a tenth larger.
+pub const INSPECT: (u32, u32) = (1126, 704);
+/// The text size of macOS ink labels, in desktop points.
+const TEXT_POINTS: f64 = 20.0;
+
+/// Where the monitor is in the picture the model gets.
+///
+/// The model works in picture pixels; the hands, the overlay and the cursor
+/// readings in content pixels, the monitor's own image scaled into the
+/// picture. Between the two is a shift by the bars, nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picture {
+    /// Left and top bar.
+    pub offset: (u32, u32),
+    /// The monitor's image in the picture.
+    pub content: (u32, u32),
+}
+
+impl Picture {
+    /// The picture of a monitor of this upright size, in any unit. The
+    /// image keeps the monitor's shape and fills the picture's width or its
+    /// height; sizes and bars are even, as the encoder's chroma needs.
+    pub fn of(monitor: (u32, u32)) -> Self {
+        let (pw, ph) = (PICTURE.0 as f64, PICTURE.1 as f64);
+        let (mw, mh) = (monitor.0.max(1) as f64, monitor.1.max(1) as f64);
+        let scale = (pw / mw).min(ph / mh);
+        let even = |value: f64, most: u32| (((value / 2.0).round() as u32) * 2).clamp(2, most);
+        let content = (even(mw * scale, PICTURE.0), even(mh * scale, PICTURE.1));
+        let bar = |room: u32| (room / 4) * 2;
+        Self {
+            offset: (bar(PICTURE.0 - content.0), bar(PICTURE.1 - content.1)),
+            content,
+        }
+    }
+
+    /// A point of the picture as a point of the monitor's image. Points on
+    /// the bars come out beyond the image; the hands keep the pointer on
+    /// it.
+    pub fn to_content(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        (x - self.offset.0 as f64, y - self.offset.1 as f64)
+    }
+
+    /// Pixels of `space` per pixel of the monitor's image in the picture.
+    /// `space` is the monitor's image as an earlier picture had it (the
+    /// hands keep the one they started with): a picture after a change of
+    /// mode, scale or rotation maps into it by the share of the monitor.
+    pub fn scale_to(&self, space: (u32, u32)) -> (f64, f64) {
+        (
+            space.0 as f64 / self.content.0.max(1) as f64,
+            space.1 as f64 / self.content.1.max(1) as f64,
+        )
+    }
+
+    /// A point of the picture in `space` (see `scale_to`).
+    pub fn to_space(&self, at: (f64, f64), space: (u32, u32)) -> (f64, f64) {
+        let (x, y) = self.to_content(at);
+        let (sx, sy) = self.scale_to(space);
+        (x * sx, y * sy)
+    }
+
+    /// The size, in picture pixels, of text that would be 20 points on the
+    /// desktop: what macOS tells the model as `Default text1 SIZE`.
+    pub fn text_size(&self, logical_width: f64) -> f64 {
+        let size = TEXT_POINTS * self.content.0 as f64 / logical_width.max(1.0);
+        ((size * 10.0).round() / 10.0).clamp(1.0, 256.0)
+    }
+}
+
 /// One output of the compositor, as `wl_output` and `xdg_output` describe
 /// it.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +211,52 @@ mod tests {
             mapping_id: mapping_id.map(str::to_string),
             cursor_metadata: false,
         }
+    }
+
+    #[test]
+    fn a_monitor_is_letterboxed_into_the_picture() {
+        // 16:10 fills it, as a MacBook's display does.
+        let picture = Picture::of((1920, 1200));
+        assert_eq!((picture.offset, picture.content), ((0, 0), (1024, 640)));
+        assert_eq!(picture.to_content((512.0, 320.0)), (512.0, 320.0));
+        // 16:9 gets bars above and below.
+        let picture = Picture::of((3840, 2160));
+        assert_eq!((picture.offset, picture.content), ((0, 32), (1024, 576)));
+        assert_eq!(picture.to_content((512.0, 32.0)), (512.0, 0.0));
+        assert_eq!(picture.to_content((10.0, 10.0)), (10.0, -22.0));
+        // Ultrawide, and a monitor turned on its side: bars at the sides
+        // for the latter.
+        let picture = Picture::of((3440, 1440));
+        assert_eq!((picture.offset, picture.content), ((0, 106), (1024, 428)));
+        let picture = Picture::of((1080, 1920));
+        assert_eq!((picture.offset, picture.content), ((332, 0), (360, 640)));
+        assert_eq!(picture.to_content((332.0, 100.0)), (0.0, 100.0));
+        // Fractional scales: the logical size carries the shape.
+        let picture = Picture::of((1097, 686));
+        assert_eq!((picture.offset, picture.content), ((0, 0), (1024, 640)));
+    }
+
+    #[test]
+    fn a_later_picture_maps_into_the_first_one_by_the_share_of_the_monitor() {
+        // 4K: the image is 1024x576 between bars of 32.
+        let first = Picture::of((3840, 2160));
+        let space = first.content;
+        assert_eq!(first.to_space((512.0, 32.0 + 288.0), space), (512.0, 288.0));
+        // The middle of the monitor after it was turned upright is the
+        // middle still.
+        let turned = Picture::of((2160, 3840));
+        assert_eq!(turned.offset, (332, 0));
+        let middle = turned.to_space((332.0 + 180.0, 320.0), space);
+        assert!((middle.0 - 512.0).abs() < 0.01 && (middle.1 - 288.0).abs() < 0.01);
+        assert_eq!(turned.scale_to(space).1, 576.0 / 640.0);
+    }
+
+    #[test]
+    fn text_is_twenty_desktop_points_in_picture_pixels() {
+        // A 1440-point MacBook display: what macOS says.
+        assert_eq!(Picture::of((1440, 900)).text_size(1440.0), 14.2);
+        assert_eq!(Picture::of((3840, 2160)).text_size(2560.0), 8.0);
+        assert_eq!(Picture::of((1920, 1200)).text_size(1920.0), 10.7);
     }
 
     #[test]

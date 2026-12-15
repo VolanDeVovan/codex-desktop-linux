@@ -1,11 +1,19 @@
-//! The shared monitor as video frames: the PipeWire stream of the portal
-//! session, upright and scaled to the size the model sees, with a pointer
-//! in the picture.
+//! The shared monitor as the picture the model gets: the PipeWire stream of
+//! the portal session, upright, scaled and letterboxed into the picture,
+//! with a pointer in it.
 //!
 //! A stream is the monitor either as the desktop shows it or as the panel
 //! has it, turned, with a note of how (xdg-desktop-portal-wlr on a rotated
 //! output); `pipewiresrc` passes the note on as the image orientation, and
 //! the picture and the pointer's place in it are put upright by it.
+//!
+//! Frames go as the screen changes, as macOS's do: the compositor sends a
+//! frame on damage, at most thirty a second get through, and a still screen
+//! is sent again once a second. The heavy work, a monitor's worth of pixels
+//! a frame, is done by the GPU where GStreamer's GL can be had without a
+//! display (EGL surfaceless): the compositor's DMA-BUFs are imported, never
+//! copied to the CPU, and only the small picture comes back. Without GL the
+//! CPU does it.
 //!
 //! This is a part of the session's pipeline, as text, and the probes that
 //! read the stream. What the readings mean is not decided here: they are
@@ -14,7 +22,8 @@
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gstreamer as gst;
@@ -23,17 +32,27 @@ use gstreamer_video as gst_video;
 use gstreamer_video::VideoOrientationMethod as Orientation;
 
 use crate::desktop::Stream;
+use crate::desktop::outputs::{PICTURE, Picture};
 
 const CURSOR_PNG: &[u8] = include_bytes!("cursor.png");
 /// The arrow's tip in the picture of it.
 const CURSOR_TIP: i32 = 2;
+/// The most frames a second that go to the encoder.
+pub const MOST_FPS: u32 = 30;
+/// How long a still screen goes without a frame: its last one is sent again
+/// (libwebrtc repeats an idle screen share about as often).
+const KEEPALIVE_MS: u32 = 1000;
 
 /// What the stream tells.
 pub enum Seen {
     /// The first picture arrived, this size as the stream has it.
     FirstFrame(Option<(u32, u32)>),
-    /// Where a frame shows the pointer, in video pixels.
+    /// Where a frame shows the pointer, in the monitor's image in the
+    /// picture (content pixels).
     Cursor(f64, f64),
+    /// The stream's frames changed size: the monitor's mode, scale or
+    /// turn changed.
+    Resized((u32, u32)),
 }
 
 /// `pipewiresrc` passes the cursor position on from PipeWire 1.6 (seen
@@ -49,6 +68,75 @@ pub fn reads_cursor_position() -> bool {
         .map(|part| part.parse::<u32>().unwrap_or(0));
     let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
     (major, minor) >= (1, 6)
+}
+
+/// Who turns and scales the monitor's frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scaler {
+    /// GStreamer's GL on a surfaceless EGL display.
+    Gpu,
+    Cpu,
+}
+
+impl Scaler {
+    pub fn name(self) -> &'static str {
+        match self {
+            Scaler::Gpu => "GPU",
+            Scaler::Cpu => "CPU",
+        }
+    }
+}
+
+/// Have GStreamer's GL work without a display: EGL's surfaceless platform,
+/// so frames are scaled on the GPU whatever the session's display is.
+/// An environment the user set is kept.
+///
+/// # Safety
+///
+/// Changes the environment: call it before any other thread runs.
+pub unsafe fn gl_without_display() {
+    for (name, value) in [("GST_GL_WINDOW", "surfaceless"), ("GST_GL_PLATFORM", "egl")] {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: the caller's promise that no other thread runs.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
+}
+
+/// Have GStreamer's GL make a context with no display, once per process:
+/// a frame drawn and read back is the proof. `gl_without_display` has
+/// been called.
+pub fn scaler() -> Scaler {
+    static FOUND: OnceLock<Scaler> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let works = (|| -> Result<bool> {
+            let probe = gst::parse::launch(
+                "gltestsrc num-buffers=1 ! video/x-raw(memory:GLMemory),width=64,height=64 \
+                 ! glcolorscale ! video/x-raw(memory:GLMemory),width=32,height=32 \
+                 ! gldownload ! fakesink",
+            )?;
+            probe.set_state(gst::State::Playing)?;
+            let ended = probe.bus().and_then(|bus| {
+                bus.timed_pop_filtered(
+                    gst::ClockTime::from_seconds(5),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                )
+            });
+            let _ = probe.set_state(gst::State::Null);
+            Ok(matches!(
+                ended.as_ref().map(|message| message.view()),
+                Some(gst::MessageView::Eos(_))
+            ))
+        })();
+        match works {
+            Ok(true) => Scaler::Gpu,
+            Ok(false) => Scaler::Cpu,
+            Err(err) => {
+                eprintln!("skydive: no GL for the screen: {err:#}");
+                Scaler::Cpu
+            }
+        }
+    })
 }
 
 /// The picture of the pointer that the pipeline draws, in a file of this
@@ -72,26 +160,86 @@ impl Drop for CursorImage {
 
 /// The name of the element the screen share comes in through.
 pub const SOURCE: &str = "capture";
+/// The queue that hands frames on at most `MOST_FPS` a second.
+const PACER: &str = "pacer";
+/// The element that sizes the picture's image, and the one that letterboxes
+/// it; both are set again when the monitor changes.
+const SCALED: &str = "scaled";
+const HALVED: &str = "halved";
+const BARS: &str = "bars";
 
-/// The pipeline text from the shared monitor to raw frames of the video's
-/// size, at most thirty a second. `cursor` is given where the stream
-/// reports the pointer instead of showing it.
+/// The bars around the monitor's image, as `videobox` takes them (negative
+/// crops are borders).
+fn bars(picture: &Picture) -> [(&'static str, i32); 4] {
+    let (x, y) = (picture.offset.0 as i32, picture.offset.1 as i32);
+    let right = PICTURE.0 as i32 - picture.content.0 as i32 - x;
+    let bottom = PICTURE.1 as i32 - picture.content.1 as i32 - y;
+    [("left", -x), ("right", -right), ("top", -y), ("bottom", -bottom)]
+}
+
+fn scaled_caps(memory: &str, (width, height): (u32, u32)) -> String {
+    format!("video/x-raw{memory},width={width},height={height},pixel-aspect-ratio=1/1")
+}
+
+const GL: &str = "(memory:GLMemory)";
+
+/// The pipeline text from the shared monitor to raw frames of the picture,
+/// changes only, at most `MOST_FPS` a second. `cursor` is given where the
+/// stream reports the pointer instead of showing it.
 pub fn branch(
     pipewire: BorrowedFd,
     stream: &Stream,
-    (vw, vh): (u32, u32),
+    picture: &Picture,
     cursor: Option<&CursorImage>,
+    scaler: Scaler,
 ) -> String {
     let (fd, node) = (pipewire.as_raw_fd(), stream.node);
     // The monitor's own size is stated as the preference and any other is
     // accepted. Without it the scaler below proposes the video's size, and
     // a compositor that lets a stream choose (KWin up to 6.8.4 on a virtual
     // output) resizes the output to it. The portal's size is logical; a
-    // HiDPI stream differs from it and falls through to the second entry.
-    // The rate is capped at the source, so a 144 Hz monitor is not copied
-    // 144 times a second to be thinned out afterwards. The picture is put
-    // upright before it is scaled: the video's size is the upright one.
+    // HiDPI stream differs from it and falls through to the next entry. The
+    // rate is capped at the source, so a 144 Hz monitor is not copied 144
+    // times a second to be thinned out afterwards. With GL the compositor's
+    // DMA-BUFs come first.
     let (mw, mh) = stream.size;
+    let fps = MOST_FPS;
+    let raw = |memory: &str| {
+        format!(
+            "video/x-raw{memory},width={mw},height={mh},max-framerate={fps}/1; \
+             video/x-raw{memory},max-framerate={fps}/1; video/x-raw{memory}"
+        )
+    };
+    let caps = match scaler {
+        Scaler::Gpu => format!("{}; {}", raw("(memory:DMABuf)"), raw("")),
+        Scaler::Cpu => raw(""),
+    };
+    // The picture is put upright before it is scaled: the picture's size
+    // is the upright one. On the GPU the image is halved to twice its size
+    // first: one linear step from a 4K monitor would skip pixels of text,
+    // and a halving is an exact average.
+    let (cw, ch) = picture.content;
+    let scale = match scaler {
+        Scaler::Gpu => format!(
+            "glupload ! glcolorconvert ! glvideoflip video-direction=auto \
+             ! glcolorscale ! capsfilter name={HALVED} caps=\"{}\" \
+             ! glcolorscale ! capsfilter name={SCALED} caps=\"{}\" ! gldownload",
+            scaled_caps(GL, (cw * 2, ch * 2)),
+            scaled_caps(GL, picture.content),
+        ),
+        // The monitor fills its part of the picture exactly: a stream
+        // whose caps leave the pixel shape open must not get borders of
+        // its own.
+        Scaler::Cpu => format!(
+            "videoconvert ! videoflip video-direction=auto ! videoscale add-borders=false \
+             ! capsfilter name={SCALED} caps=\"{}\"",
+            scaled_caps("", picture.content),
+        ),
+    };
+    let bars: String = bars(picture)
+        .iter()
+        .map(|(side, value)| format!(" {side}={value}"))
+        .collect();
     let cursor = cursor.map_or_else(String::new, |image| {
         format!(
             "! videoconvert ! gdkpixbufoverlay name=cursor location=\"{}\" offset-x=-100 offset-y=-100 ",
@@ -99,13 +247,31 @@ pub fn branch(
         )
     });
     format!(
-        "pipewiresrc name={SOURCE} fd={fd} path={node} do-timestamp=true keepalive-time=100 \
-           ! capsfilter caps=\"video/x-raw,width={mw},height={mh},max-framerate=30/1; \
-                               video/x-raw,max-framerate=30/1; video/x-raw\" \
-           ! queue max-size-buffers=2 leaky=downstream ! videoconvert \
-           ! videoflip video-direction=auto ! videoscale \
-           ! video/x-raw,width={vw},height={vh} ! videorate ! video/x-raw,framerate=30/1 {cursor}"
+        "pipewiresrc name={SOURCE} fd={fd} path={node} do-timestamp=true keepalive-time={KEEPALIVE_MS} \
+           ! capsfilter caps=\"{caps}\" \
+           ! queue name={PACER} max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream \
+           ! {scale} ! videobox name={BARS} fill=black{bars} {cursor}"
     )
+}
+
+/// Size the picture's image anew in a running pipeline: the monitor
+/// changed shape. The encoder takes the new frames as they come.
+pub fn refit(pipeline: &gst::Pipeline, picture: &Picture) {
+    let (cw, ch) = picture.content;
+    let gpu = pipeline.by_name(HALVED).is_some();
+    let memory = if gpu { GL } else { "" };
+    for (name, size) in [(HALVED, (cw * 2, ch * 2)), (SCALED, picture.content)] {
+        if let Some(filter) = pipeline.by_name(name)
+            && let Ok(caps) = scaled_caps(memory, size).parse::<gst::Caps>()
+        {
+            filter.set_property("caps", caps);
+        }
+    }
+    if let Some(bars_element) = pipeline.by_name(BARS) {
+        for (side, value) in bars(picture) {
+            bars_element.set_property(side, value);
+        }
+    }
 }
 
 /// Where a point of a frame is once the frame is upright, and the upright
@@ -127,47 +293,83 @@ fn upright(
     }
 }
 
-/// Read the stream of a built pipeline: stamp capture times, report the
-/// first picture, and where the stream carries the pointer position, draw
-/// the pointer there and report it.
+fn frame_size(caps: &gst::CapsRef) -> Option<(f64, f64)> {
+    let caps = caps.structure(0)?;
+    Some((
+        caps.get::<i32>("width").ok()? as f64,
+        caps.get::<i32>("height").ok()? as f64,
+    ))
+}
+
+/// The stream as it is read: how its frames are turned and their size.
+#[derive(Clone, Copy)]
+struct Shape {
+    orientation: Orientation,
+    frame: Option<(f64, f64)>,
+}
+
+impl Shape {
+    fn upright(&self) -> Option<(u32, u32)> {
+        let (_, (width, height)) = upright(self.orientation, (0.0, 0.0), self.frame?);
+        Some((width as u32, height as u32))
+    }
+}
+
+/// Read the stream of a built pipeline: stamp capture times, hand frames on
+/// at most `MOST_FPS` a second, report the first picture and a change of
+/// size, and where the stream carries the pointer position, draw the pointer
+/// there and report it. `picture` is the one the pipeline makes now.
 pub fn watch(
     pipeline: &gst::Pipeline,
-    video_width: u32,
+    picture: Arc<Mutex<Picture>>,
     frames: Arc<AtomicU64>,
     seen: impl Fn(Seen) + Send + Sync + 'static,
 ) -> Result<()> {
+    let seen = Arc::new(seen);
     let capture = pipeline.by_name(SOURCE).context("the capture branch")?;
     let pad = capture
         .static_pad("src")
         .context("pipewiresrc has no source pad")?;
     crate::abs_capture_time::stamp_captures(&pad);
+    pace(pipeline)?;
 
-    // How the stream's frames are turned: said before the first of them,
-    // and again whenever the monitor is turned.
-    let orientation = Arc::new(Mutex::new(Orientation::Identity));
-    let turned = orientation.clone();
+    // How the stream's frames are turned and how large they are: said
+    // before the first of them, and again whenever the monitor changes.
+    let shape = Arc::new(Mutex::new(Shape {
+        orientation: Orientation::Identity,
+        frame: None,
+    }));
+    let first = Arc::new(AtomicBool::new(false));
+    let (reshaped, said, started) = (shape.clone(), seen.clone(), first.clone());
     pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-        if let Some(gst::EventView::Tag(tag)) = info.event().map(|event| event.view())
-            && let Some(said) = Orientation::from_tag(tag.tag())
+        let mut shape = lock(&reshaped);
+        let before = shape.upright();
+        match info.event().map(|event| event.view()) {
+            Some(gst::EventView::Tag(tag)) => {
+                if let Some(orientation) = Orientation::from_tag(tag.tag()) {
+                    shape.orientation = orientation;
+                }
+            }
+            Some(gst::EventView::Caps(caps)) => shape.frame = frame_size(caps.caps()),
+            _ => return gst::PadProbeReturn::Ok,
+        }
+        let after = shape.upright();
+        if started.load(Ordering::Relaxed)
+            && after != before
+            && let Some(size) = after
         {
-            *turned
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = said;
+            said(Seen::Resized(size));
         }
         gst::PadProbeReturn::Ok
     });
 
-    let first = AtomicBool::new(false);
     let overlay = pipeline.by_name("cursor");
     pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
         frames.fetch_add(1, Ordering::Relaxed);
         if !first.swap(true, Ordering::Relaxed) {
             let size = pad.current_caps().and_then(|caps| {
-                let caps = caps.structure(0)?;
-                Some((
-                    caps.get::<i32>("width").ok()? as u32,
-                    caps.get::<i32>("height").ok()? as u32,
-                ))
+                let (width, height) = frame_size(&caps)?;
+                Some((width as u32, height as u32))
             });
             seen(Seen::FirstFrame(size));
         }
@@ -183,24 +385,46 @@ pub fn watch(
             return gst::PadProbeReturn::Ok;
         };
         // The pointer's place is in the frame as the stream has it.
-        let Some(frame) = pad.current_caps().and_then(|caps| {
-            let caps = caps.structure(0)?;
-            Some((
-                caps.get::<i32>("width").ok()? as f64,
-                caps.get::<i32>("height").ok()? as f64,
-            ))
-        }) else {
+        let Some(frame) = pad.current_caps().and_then(|caps| frame_size(&caps)) else {
             return gst::PadProbeReturn::Ok;
         };
-        let orientation = *orientation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let orientation = lock(&shape).orientation;
+        let picture = *lock(&picture);
         let ((x, y), (width, _)) = upright(orientation, (rect.0 as f64, rect.1 as f64), frame);
-        let scale = video_width as f64 / width.max(1.0);
+        let scale = picture.content.0 as f64 / width.max(1.0);
         let (x, y) = (x * scale, y * scale);
-        overlay.set_property("offset-x", x.round() as i32 - CURSOR_TIP);
-        overlay.set_property("offset-y", y.round() as i32 - CURSOR_TIP);
+        let (left, top) = (picture.offset.0 as f64, picture.offset.1 as f64);
+        overlay.set_property("offset-x", (x + left).round() as i32 - CURSOR_TIP);
+        overlay.set_property("offset-y", (y + top).round() as i32 - CURSOR_TIP);
         seen(Seen::Cursor(x, y));
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hand frames on from the pacer at most `MOST_FPS` a second. The pacer
+/// keeps the newest frame while its thread waits, so the last frame of a
+/// burst is never the one left out.
+fn pace(pipeline: &gst::Pipeline) -> Result<()> {
+    let pad = pipeline
+        .by_name(PACER)
+        .and_then(|queue| queue.static_pad("src"))
+        .context("the capture branch's pacer")?;
+    let spacing = Duration::from_secs(1) / MOST_FPS;
+    let last = Mutex::new(None::<Instant>);
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        let mut last = lock(&last);
+        if let Some(due) = last.map(|at| at + spacing) {
+            let now = Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        *last = Some(Instant::now());
         gst::PadProbeReturn::Ok
     });
     Ok(())
@@ -250,13 +474,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_picture_is_put_upright_before_it_is_scaled() {
+    /// Run the capture branch, from its first filter on, behind a frame of
+    /// our own for the screen share: four pixels by two, the top left
+    /// one white, said to be turned a quarter. The picture of the
+    /// upright two-by-four monitor comes back.
+    fn through_the_branch(scaler: Scaler) -> (gst::Sample, gst::Pipeline) {
         gst::init().unwrap();
-        // The capture branch behind a frame of our own for the screen
-        // share: four pixels by two, the top left one white, said to be
-        // turned a quarter. It comes out two by four with the white pixel
-        // at the top right.
         let stream = Stream {
             node: 0,
             size: (2, 4),
@@ -264,8 +487,9 @@ mod tests {
             mapping_id: None,
             cursor_metadata: false,
         };
+        let picture = Picture::of((2, 4));
         let fd = std::fs::File::open("/dev/null").unwrap();
-        let text = branch(std::os::fd::AsFd::as_fd(&fd), &stream, (2, 4), None);
+        let text = branch(std::os::fd::AsFd::as_fd(&fd), &stream, &picture, None, scaler);
         let (_, tail) = text.split_once("! capsfilter").unwrap();
         let pipeline = gst::parse::launch(&format!(
             "appsrc name=in format=time \
@@ -283,7 +507,11 @@ mod tests {
         let mut pixels = vec![0u8; 4 * 2 * 4];
         pixels[..4].fill(255);
         let mut frame = gst::Buffer::from_slice(pixels);
-        frame.get_mut().unwrap().set_pts(gst::ClockTime::ZERO);
+        {
+            let frame = frame.get_mut().unwrap();
+            frame.set_pts(gst::ClockTime::ZERO);
+            crate::abs_capture_time::stamp(frame, 1_234_000_000);
+        }
         pipeline.set_state(gst::State::Playing).unwrap();
         for (signal, with) in [("push-buffer", Some(&frame)), ("end-of-stream", None)] {
             let flow = match with {
@@ -295,19 +523,49 @@ mod tests {
         let sample = out
             .emit_by_name::<Option<gst::Sample>>("pull-sample", &[])
             .unwrap();
+        (sample, pipeline)
+    }
+
+    fn check_the_picture(scaler: Scaler) {
+        let (sample, pipeline) = through_the_branch(scaler);
         let size = sample.caps().unwrap().structure(0).unwrap();
         assert_eq!(
             (size.get::<i32>("width"), size.get::<i32>("height")),
-            (Ok(2), Ok(4))
+            (Ok(1024), Ok(640))
         );
-        let picture = sample.buffer().unwrap().map_readable().unwrap();
-        let white: Vec<usize> = picture
-            .chunks(4)
-            .enumerate()
-            .filter_map(|(index, pixel)| (pixel[0] > 127).then_some(index))
-            .collect();
-        // Row 0, column 1 of two columns.
-        assert_eq!(white, [1]);
+        let buffer = sample.buffer().unwrap();
+        // The capture time goes all the way through, to the encoder.
+        assert_eq!(
+            crate::abs_capture_time::captured_at(buffer),
+            Some(1_234_000_000)
+        );
+        let picture = buffer.map_readable().unwrap();
+        let white = |x: usize, y: usize| picture[(y * 1024 + x) * 4] > 127;
+        // The monitor's image is 320x640 between bars of 352, a source
+        // pixel 160 square; the white one is now the top right one.
+        assert_eq!(Picture::of((2, 4)).offset, (352, 0));
+        assert!(white(352 + 240, 80), "the white pixel, upright");
+        assert!(!white(352 + 80, 80), "the top left");
+        assert!(!white(352 + 240, 400), "below it");
+        assert!(!white(100, 300) && !white(900, 300), "the bars are black");
         pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn the_picture_is_upright_and_letterboxed() {
+        check_the_picture(Scaler::Cpu);
+    }
+
+    /// GL needs `GST_GL_WINDOW=surfaceless` in the environment, as the
+    /// helper sets it; without it, or without a GPU, there is nothing to
+    /// check.
+    #[test]
+    fn the_gpu_makes_the_same_picture() {
+        gst::init().unwrap();
+        if std::env::var_os("GST_GL_WINDOW").is_none() || scaler() != Scaler::Gpu {
+            eprintln!("no surfaceless GL here: not checked");
+            return;
+        }
+        check_the_picture(Scaler::Gpu);
     }
 }

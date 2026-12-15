@@ -37,28 +37,45 @@ pub fn stamp_captures(pad: &gst::Pad) {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos() as u64;
-            let buffer = buffer.make_mut();
-            while let Some(meta) = buffer.meta_mut::<gst::ReferenceTimestampMeta>() {
-                if meta.remove().is_err() {
-                    break;
-                }
-            }
-            gst::ReferenceTimestampMeta::add(
-                buffer,
-                unix_caps(),
-                gst::ClockTime::from_nseconds(now),
-                gst::ClockTime::NONE,
-            );
+            stamp(buffer.make_mut(), now);
         }
         gst::PadProbeReturn::Ok
     });
 }
 
-fn capture_unix_ns(buffer: &gst::BufferRef) -> Option<u64> {
+/// Say that a frame was captured at this wall time (Unix, ns).
+pub fn stamp(buffer: &mut gst::BufferRef, unix_ns: u64) {
+    while let Some(meta) = buffer.meta_mut::<gst::ReferenceTimestampMeta>() {
+        if meta.remove().is_err() {
+            break;
+        }
+    }
+    gst::ReferenceTimestampMeta::add(
+        buffer,
+        unix_caps(),
+        gst::ClockTime::from_nseconds(unix_ns),
+        gst::ClockTime::NONE,
+    );
+}
+
+/// When a frame was captured (Unix, ns), as `stamp` said.
+pub fn captured_at(buffer: &gst::BufferRef) -> Option<u64> {
     buffer
         .iter_meta::<gst::ReferenceTimestampMeta>()
         .find(|meta| meta.reference().is_subset(unix_caps()))
         .map(|meta| meta.timestamp().nseconds())
+}
+
+/// The Unix time (ms) of an NTP time in ms, as the server gives the
+/// capture time of the frame a command was based on
+/// (`input_video_capture_ntp_ms`).
+pub fn unix_ms_of_ntp_ms(ntp_ms: u64) -> u64 {
+    ntp_ms.saturating_sub(NTP_UNIX_OFFSET * 1000)
+}
+
+/// The NTP time (ms) of a Unix time in ms, as telemetry gives it.
+pub fn ntp_ms_of_unix_ms(unix_ms: u64) -> u64 {
+    unix_ms + NTP_UNIX_OFFSET * 1000
 }
 
 fn ntp64(unix_ns: u64) -> u64 {
@@ -116,7 +133,7 @@ mod imp {
             _output: &gst::BufferRef,
             data: &mut [u8],
         ) -> Result<usize, gst::LoggableError> {
-            let Some(unix_ns) = capture_unix_ns(input) else {
+            let Some(unix_ns) = captured_at(input) else {
                 return Ok(0);
             };
             data[..8].copy_from_slice(&ntp64(unix_ns).to_be_bytes());

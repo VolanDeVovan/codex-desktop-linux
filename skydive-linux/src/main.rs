@@ -16,6 +16,8 @@ const USAGE: &str = "usage:
   codex-skydive-linux settings|status|quit";
 
 fn main() -> Result<()> {
+    // SAFETY: the first thing the process does, before any thread.
+    unsafe { skydive::capture::gl_without_display() };
     let mut args = std::env::args().skip(1);
     let verb = args.next().unwrap_or_default();
     match verb.as_str() {
