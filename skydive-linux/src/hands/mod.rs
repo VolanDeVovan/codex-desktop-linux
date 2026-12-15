@@ -1181,7 +1181,7 @@ mod tests {
         fn keyboard(&self) -> Keyboard {
             Keyboard {
                 layouts: None,
-                typing: Typing::Any,
+                typing: Typing::Fields,
             }
         }
         fn pointer_to(&mut self, x: f64, y: f64) -> Result<()> {

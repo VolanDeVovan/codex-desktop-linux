@@ -2,14 +2,14 @@
 //! plan, shared by both backends and tested without a compositor.
 //!
 //! A plan is a list of steps. Which steps it may use depends on what the
-//! backend can do (`Means`): the virtual keyboard carries its own keymap, so
-//! it can change layout and put any character on a spare key; libei presses
+//! backend can do (`Means`): the virtual keyboard carries a copy of the
+//! user's keymap and can change layout; libei presses
 //! keys of the compositor's keymap, and reaches the rest by keysym where the
 //! compositor has `ei_text`, else through the clipboard.
 
 use xkbcommon::xkb::Keysym;
 
-use super::keymap::{KeyPos, Keymap, Spares};
+use super::keymap::{KeyPos, Keymap};
 use super::{Refusal, refused};
 
 /// One thing for a backend to do.
@@ -19,8 +19,6 @@ pub enum Step {
     Key(u32, bool),
     /// Put the keyboard into this layout.
     Group(u32),
-    /// Give the spare keys these characters.
-    Upload(Vec<(u32, Option<char>)>),
     /// A character by keysym, pressed and released (`ei_text`).
     Keysym(Keysym),
     /// This text through the clipboard: the runner offers it, pastes it
@@ -43,11 +41,9 @@ pub struct Board<'a> {
 }
 
 /// What the backend can do beyond pressing keys of the current layout.
-pub struct Means<'a> {
+pub struct Means {
     /// Switch between the layouts of its keymap.
     pub groups: bool,
-    /// Redefine spare keys.
-    pub spares: Option<&'a mut Spares>,
     /// Send a character by keysym.
     pub keysyms: bool,
     /// Offer text on a clipboard.
@@ -98,43 +94,24 @@ enum Way {
     Paste(char),
 }
 
-fn way(
-    board: &Board,
-    group: u32,
-    means: &mut Means,
-    keysym: Keysym,
-) -> Result<(Way, Option<Step>), anyhow::Error> {
+fn way(board: &Board, group: u32, means: &mut Means, keysym: Keysym) -> Result<Way, anyhow::Error> {
     if let Some(pos) = board.keymap.locate_in(keysym, group) {
-        return Ok((Way::Key(pos, None), None));
+        return Ok(Way::Key(pos, None));
     }
     let character = character_of(keysym);
     if let Some(pos) = board.keymap.locate(keysym) {
         if means.groups {
-            return Ok((Way::Key(pos, Some(pos.group)), None));
+            return Ok(Way::Key(pos, Some(pos.group)));
         }
         // Desktops match shortcuts by key, so the key of another layout is
         // the right one for a chord, and the wrong one for a character.
         if board.chord || character.is_none() {
-            return Ok((Way::Key(pos, None), None));
+            return Ok(Way::Key(pos, None));
         }
     }
-    if let (Some(character), Some(spares)) = (character, means.spares.as_deref_mut()) {
-        let upload = spares
-            .assign(&[character])
-            .then(|| Step::Upload(spares.slots().to_vec()));
-        let code = spares
-            .key_for(character)
-            .ok_or_else(|| refused("unknown_key", "no spare key left"))?;
-        let pos = KeyPos {
-            code,
-            shift: false,
-            group,
-        };
-        return Ok((Way::Key(pos, None), upload));
-    }
     match character {
-        Some(_) if means.keysyms => Ok((Way::Keysym, None)),
-        Some(character) if means.paste => Ok((Way::Paste(character), None)),
+        Some(_) if means.keysyms => Ok(Way::Keysym),
+        Some(character) if means.paste => Ok(Way::Paste(character)),
         _ => Err(refused(
             "unknown_key",
             format!(
@@ -171,8 +148,8 @@ pub fn press(
     means: &mut Means,
     keysym: Keysym,
 ) -> Result<(Vec<Step>, Vec<Step>), anyhow::Error> {
-    let (way, upload) = way(board, board.group, means, keysym)?;
-    let mut down: Vec<Step> = upload.into_iter().collect();
+    let way = way(board, board.group, means, keysym)?;
+    let mut down = Vec::new();
     let mut up = Vec::new();
     match way {
         Way::Key(pos, group) => {
@@ -204,11 +181,7 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
     // layout types what it has and the clipboard takes the runs it lacks,
     // one paste each: the runner waits for each paste to be taken before
     // the keys after it.
-    if !means.groups
-        && means.spares.is_none()
-        && !means.keysyms
-        && !characters.iter().all(in_layout)
-    {
+    if !means.groups && !means.keysyms && !characters.iter().all(in_layout) {
         if !means.paste {
             return Err(refused(
                 "untypeable_text",
@@ -242,29 +215,8 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
 
     let mut steps = Vec::new();
     let mut group = board.group;
-    for (index, character) in characters.iter().enumerate() {
+    for character in &characters {
         let keysym = keysym_for_char(*character);
-        // Everything the rest of the text needs and no layout has, as far
-        // as the spare keys go: one keymap for all of it.
-        if board.keymap.locate(keysym).is_none()
-            && let Some(spares) = means.spares.as_deref_mut()
-            && spares.key_for(*character).is_none()
-        {
-            let mut wanted = Vec::new();
-            for character in &characters[index..] {
-                if !wanted.contains(character)
-                    && board.keymap.locate(keysym_for_char(*character)).is_none()
-                {
-                    wanted.push(*character);
-                    if wanted.len() == spares.slots().len() {
-                        break;
-                    }
-                }
-            }
-            if spares.assign(&wanted) {
-                steps.push(Step::Upload(spares.slots().to_vec()));
-            }
-        }
         // Text is never a chord: a character of another layout is not typed
         // by that layout's key unless the keyboard can be put into it.
         let typed = Board {
@@ -274,14 +226,13 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
             caps: board.caps,
             chord: false,
         };
-        let (way, upload) = way(&typed, group, means, keysym).map_err(|err| {
+        let way = way(&typed, group, means, keysym).map_err(|err| {
             if err.downcast_ref::<Refusal>().is_some() {
                 refused("untypeable_text", format!("{err:#}"))
             } else {
                 err
             }
         })?;
-        steps.extend(upload);
         match way {
             Way::Key(pos, switch) => {
                 if let Some(to) = switch {
@@ -305,7 +256,7 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
 
 #[cfg(test)]
 mod tests {
-    use super::Step::{Group, Key, Paste, Upload};
+    use super::Step::{Group, Key, Paste};
     use super::*;
     use crate::input::code_of;
 
@@ -325,10 +276,9 @@ mod tests {
         }
     }
 
-    fn keys_only() -> Means<'static> {
+    fn keys_only() -> Means {
         Means {
             groups: false,
-            spares: None,
             keysyms: false,
             paste: false,
         }
@@ -399,38 +349,30 @@ mod tests {
     }
 
     #[test]
-    fn a_keyboard_with_its_own_keymap_changes_layout_and_uses_spare_keys() {
+    fn a_keyboard_with_its_own_keymap_changes_layout_and_refuses_the_rest() {
         let keymap = Keymap::named("us,ru");
-        let mut spares = Spares::new(&keymap);
         let mut means = Means {
             groups: true,
-            spares: Some(&mut spares),
-            keysyms: false,
-            paste: false,
-        };
-        let steps = text(&board(&keymap, 0), &mut means, "aж✓a").unwrap();
-        let spare = spares.slots()[0].0;
-        assert_eq!(steps[..2], [Key(A, true), Key(A, false)]);
-        assert_eq!(
-            steps[2..5],
-            [Group(1), Key(SEMICOLON, true), Key(SEMICOLON, false)]
-        );
-        assert!(matches!(&steps[5], Upload(slots) if slots[0] == (spare, Some('✓'))));
-        assert_eq!(steps[6..8], [Key(spare, true), Key(spare, false)]);
-        // Back to the first layout for a character only it has.
-        assert_eq!(steps[8..], [Group(0), Key(A, true), Key(A, false)]);
-
-        // The same character again needs no new keymap.
-        let mut means = Means {
-            groups: true,
-            spares: Some(&mut spares),
             keysyms: false,
             paste: false,
         };
         assert_eq!(
-            text(&board(&keymap, 0), &mut means, "✓").unwrap(),
-            vec![Key(spare, true), Key(spare, false)]
+            text(&board(&keymap, 0), &mut means, "aжa").unwrap(),
+            vec![
+                Key(A, true),
+                Key(A, false),
+                Group(1),
+                Key(SEMICOLON, true),
+                Key(SEMICOLON, false),
+                // Back to the first layout for a character only it has.
+                Group(0),
+                Key(A, true),
+                Key(A, false),
+            ]
         );
+        // A character no layout has is refused before anything is typed.
+        let err = text(&board(&keymap, 0), &mut means, "a✓").unwrap_err();
+        assert_eq!(crate::input::code_of(&err), "untypeable_text");
     }
 
     #[test]

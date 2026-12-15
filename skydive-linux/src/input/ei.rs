@@ -234,7 +234,6 @@ impl Ei {
         };
         let mut means = Means {
             groups: false,
-            spares: None,
             keysyms: self.find::<ei::Text>().is_some(),
             paste: self.clipboard.is_some(),
         };
@@ -259,9 +258,7 @@ impl Ei {
                     pasted = true;
                     self.paste(&text)
                 }
-                Step::Group(_) | Step::Upload(_) => {
-                    Err(anyhow!("libei was planned a step it cannot do"))
-                }
+                Step::Group(_) => Err(anyhow!("libei was planned a step it cannot do")),
             };
             if result.is_err() {
                 break;

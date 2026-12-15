@@ -11,8 +11,9 @@ use crate::hands::{OWN_CONTROLS, POINTER_UNKNOWN};
 /// How text outside the keyboard's layouts gets in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typing {
-    /// The keyboard carries its own keymap: any character is a key.
-    Any,
+    /// Text in any language straight into the field (an input method),
+    /// keys of the layouts where a window takes no input method.
+    Fields,
     /// The compositor takes characters by keysym (`ei_text`).
     Keysyms,
     /// Through the clipboard and Ctrl+V.
@@ -115,7 +116,10 @@ pub fn context(facts: &Facts) -> String {
     }
     lines.push(
         match facts.keyboard.typing {
-            Typing::Any => "Text in any language is typed as keys.",
+            Typing::Fields => {
+                "Text in any language goes straight into the text field; in X11 windows only \
+                 characters of the keyboard layouts can be typed."
+            }
             Typing::Keysyms => {
                 "Text outside the current keyboard layout is typed too, character by character."
             }
@@ -170,7 +174,7 @@ mod tests {
     fn the_context_names_skydives_surfaces_and_carries_the_users_text() {
         let keyboard = Keyboard {
             layouts: Some(vec!["English (US)".into(), "Russian".into()]),
-            typing: Typing::Any,
+            typing: Typing::Fields,
         };
         let text = context(&facts(&keyboard, Route::Wlr, "  Mod+T opens a terminal.\n"));
         assert!(text.starts_with("Screen 1024×640, inspect 1126×704.\nDefault text1 SIZE=14.2\n"));

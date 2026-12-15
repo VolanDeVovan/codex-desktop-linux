@@ -440,7 +440,7 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             state.debug = true;
             state.keys = Some(KeyboardState {
                 held: vec!["ctrl".into()],
-                told: "mods Control, layout English (US); keymap: the user's + 3 spare keys".into(),
+                told: "mods Control, layout English (US); keymap: the user's".into(),
             });
             state.log.add(DebugKind::User, "you moved the pointer (seen at 412, 300): the reply stopped, everything held let go");
             state.log.add(DebugKind::Session, "to the model: Blocked or interrupted by user input. The rest of the affected reply was skipped.");

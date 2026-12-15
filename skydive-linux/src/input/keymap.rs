@@ -1,5 +1,5 @@
-//! Finding keys in an xkb keymap, and the copy of a keymap that carries
-//! characters no layout has on spare keys.
+//! Finding keys in an xkb keymap, and the copy of the user's keymap the
+//! virtual keyboard carries.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -147,164 +147,43 @@ impl Keymap {
             .find_map(|keys| keys.get(&keysym.raw()).copied())
     }
 
-    /// This keymap with `spares` redefined to type one character each (or
-    /// nothing): the text to upload for a virtual keyboard.
-    pub fn with_spares(&self, spares: &[(u32, Option<char>)]) -> Result<String> {
-        let mut keycodes = String::new();
-        let mut symbols = String::new();
-        for (code, character) in spares {
-            let keycode = code + 8;
-            let name = match self.xkb.key_get_name(xkb::Keycode::new(keycode)) {
-                Some(name) => name.to_string(),
-                None => {
-                    let name = format!("S{code:03}");
-                    keycodes.push_str(&format!("\t<{name}> = {keycode};\n"));
-                    name
-                }
-            };
-            // By number: the keysym a character is looked up by is not
-            // always its Unicode one (U+2713 is `checkmark`, 0xaf3).
-            let symbol = match character {
-                Some(character) => format!("0x{:x}", xkb::Keysym::from_char(*character).raw()),
-                None => "VoidSymbol".to_string(),
-            };
-            symbols.push_str(&format!("\treplace key <{name}> {{ [ {symbol} ] }};\n"));
-        }
-        let text = self.xkb.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    /// The keymap as xkbcommon writes it: two keymaps are the same when
+    /// these are.
+    pub fn text(&self) -> String {
+        self.xkb.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+    }
+
+    /// The virtual keyboard's keymap: this one with a key it leaves empty
+    /// set to `VoidSymbol`, so that it types exactly what the user's does
+    /// and yet is another keymap. A compositor with one xkb state for the
+    /// seat (smithay, so niri) then switches to it for the keyboard's keys
+    /// and gives the user's keymap and state back with the user's next key,
+    /// so the model's held Ctrl never meets the user's `q`. None when the
+    /// keymap has no empty key.
+    pub fn marked(&self) -> Option<String> {
+        let empty = (self.xkb.min_keycode().raw()..=self.xkb.max_keycode().raw())
+            .map(xkb::Keycode::new)
+            .find(|key| {
+                self.xkb.key_get_name(*key).is_some()
+                    && (0..self.xkb.num_layouts_for_key(*key)).all(|layout| {
+                        (0..self.xkb.num_levels_for_key(*key, layout)).all(|level| {
+                            self.xkb
+                                .key_get_syms_by_level(*key, layout, level)
+                                .is_empty()
+                        })
+                    })
+            })?;
+        let name = self.xkb.key_get_name(empty)?;
+        let text = self.text();
         // xkbcommon writes each section's closing brace at the start of a
         // line; the symbols section is the last one before the keymap's own.
-        let keymap_end = text
-            .rfind("\n};")
-            .ok_or_else(|| anyhow!("unexpected keymap text"))?;
-        let symbols_end = text[..keymap_end]
-            .rfind("\n};")
-            .ok_or_else(|| anyhow!("unexpected keymap text"))?;
-        let keycodes_start = text
-            .find("xkb_keycodes")
-            .ok_or_else(|| anyhow!("unexpected keymap text"))?;
-        let keycodes_end = keycodes_start
-            + text[keycodes_start..]
-                .find("\n};")
-                .ok_or_else(|| anyhow!("unexpected keymap text"))?;
-        let mut extended = String::with_capacity(text.len() + keycodes.len() + symbols.len());
-        extended.push_str(&text[..keycodes_end + 1]);
-        extended.push_str(&keycodes);
-        extended.push_str(&text[keycodes_end + 1..symbols_end + 1]);
-        extended.push_str(&symbols);
-        extended.push_str(&text[symbols_end + 1..]);
-        Ok(extended)
-    }
-}
-
-/// Keys no keyboard in front of the user is likely to have and Chromium
-/// still has a DOM code for (it drops events from keycodes it does not
-/// know): the Japanese and Korean language keys, then F13–F24. evdev codes.
-/// Only those the user's keymap can spare are used: see
-/// `Keymap::spare_keys`.
-pub const SPARE_KEYS: [u32; 22] = [
-    89, 124, 122, 123, 90, 91, 85, 92, 94, 93, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192,
-    193, 194,
-];
-
-/// The keysyms of the Japanese and Korean language keys: of no use with
-/// other layouts.
-const LANGUAGE_KEYSYMS: [u32; 8] = [
-    0xff22, // Muhenkan
-    0xff23, // Henkan_Mode
-    0xff25, // Hiragana
-    0xff26, // Katakana
-    0xff27, // Hiragana_Katakana
-    0xff2a, // Zenkaku_Hankaku
-    0xff31, // Hangul
-    0xff34, // Hangul_Hanja
-];
-
-/// A Japanese or Korean language key (Hangul, Henkan, …).
-pub fn is_language_key(sym: xkb::Keysym) -> bool {
-    LANGUAGE_KEYSYMS.contains(&sym.raw())
-}
-
-impl Keymap {
-    /// The spare keys this keymap can lend to the virtual keyboard. While
-    /// the virtual keyboard's keymap is the seat's (niri), every keyboard
-    /// on the seat is read through it: a key redefined there no longer
-    /// gives what the user's keymap has on it. F20 is `XF86AudioMicMute`
-    /// and F13–F23 carry other desktop keys, which a mouse button may be
-    /// set to send; so a key is lent only if the keymap leaves it empty,
-    /// or has a language key on it and no Japanese or Korean layout.
-    pub fn spare_keys(&self) -> Vec<u32> {
-        let names = self.layout_names();
-        let languages = !names
-            .iter()
-            .any(|name| name.contains("Japanese") || name.contains("Korean"));
-        SPARE_KEYS
-            .iter()
-            .copied()
-            .filter(|code| {
-                let key = xkb::Keycode::new(code + 8);
-                (0..self.xkb.num_layouts_for_key(key)).all(|layout| {
-                    (0..self.xkb.num_levels_for_key(key, layout)).all(|level| {
-                        self.xkb
-                            .key_get_syms_by_level(key, layout, level)
-                            .iter()
-                            .all(|sym| languages && is_language_key(*sym))
-                    })
-                })
-            })
-            .collect()
-    }
-}
-
-/// Which character each spare key types at the moment.
-pub struct Spares {
-    slots: Vec<(u32, Option<char>)>,
-}
-
-impl Spares {
-    /// The spare keys `keymap` can lend.
-    pub fn new(keymap: &Keymap) -> Self {
-        Self {
-            slots: keymap
-                .spare_keys()
-                .into_iter()
-                .map(|code| (code, None))
-                .collect(),
-        }
-    }
-
-    pub fn slots(&self) -> &[(u32, Option<char>)] {
-        &self.slots
-    }
-
-    pub fn key_for(&self, character: char) -> Option<u32> {
-        self.slots
-            .iter()
-            .find(|(_, held)| *held == Some(character))
-            .map(|(code, _)| *code)
-    }
-
-    /// Put `wanted` on the spare keys, as many as fit, keeping the ones
-    /// already there. True when the assignment changed.
-    pub fn assign(&mut self, wanted: &[char]) -> bool {
-        let wanted: Vec<char> = wanted.iter().copied().take(self.slots.len()).collect();
-        let mut missing: Vec<char> = wanted
-            .iter()
-            .copied()
-            .filter(|character| self.key_for(*character).is_none())
-            .collect();
-        if missing.is_empty() {
-            return false;
-        }
-        for slot in &mut self.slots {
-            if slot.1.is_some_and(|held| wanted.contains(&held)) {
-                continue;
-            }
-            match missing.pop() {
-                Some(character) => slot.1 = Some(character),
-                None => break,
-            }
-        }
-        true
+        let keymap_end = text.rfind("\n};")?;
+        let symbols_end = text[..keymap_end].rfind("\n};")?;
+        Some(format!(
+            "{}\treplace key <{name}> {{ [ VoidSymbol ] }};{}",
+            &text[..symbols_end + 1],
+            &text[symbols_end..]
+        ))
     }
 }
 
@@ -357,76 +236,19 @@ mod tests {
     }
 
     #[test]
-    fn spare_keys_type_what_no_layout_has() {
-        let keymap = layouts("us");
-        let mut spares = Spares::new(&keymap);
-        assert!(spares.assign(&['✓', '日']));
-        assert!(!spares.assign(&['日']));
-        let extended = Keymap::from_text(keymap.with_spares(spares.slots()).unwrap()).unwrap();
-        let code = spares.key_for('✓').unwrap();
-        assert_eq!(
-            extended.locate(sym('✓')),
-            Some(KeyPos {
-                code,
-                shift: false,
-                group: 0
-            })
-        );
-        // The rest of the keymap is the user's own.
-        assert_eq!(extended.locate(sym('a')), keymap.locate(sym('a')));
-        // A spare key without a character types nothing.
-        assert!(extended.locate(xkb::Keysym::VoidSymbol).is_some());
-    }
-
-    #[test]
-    fn a_whole_phrase_fits_on_the_spare_keys() {
-        let keymap = Keymap::system_default().unwrap();
-        let mut spares = Spares::new(&keymap);
-        // Nine keys are spare in a keymap without Japanese or Korean.
-        let wanted: Vec<char> = "Прив✓日本ü".chars().collect();
-        assert!(wanted.len() <= spares.slots().len());
-        assert!(spares.assign(&wanted));
-        let text = keymap.with_spares(spares.slots()).unwrap();
-        let extended = Keymap::from_text(text.clone()).unwrap();
-        for character in wanted {
-            let code = spares.key_for(character).unwrap();
-            assert_eq!(
-                extended.locate(sym(character)).map(|pos| pos.code),
-                Some(code),
-                "{character} in\n{}",
-                text.lines()
-                    .filter(|line| line.contains("replace"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-        }
-    }
-
-    #[test]
-    fn spare_keys_leave_the_users_desktop_keys_alone() {
+    fn the_marked_keymap_types_what_the_users_does_and_is_another() {
         let keymap = layouts("us,ru");
-        let spares = keymap.spare_keys();
-        // F20 is XF86AudioMicMute, F13 XF86Tools, F21 XF86TouchpadToggle.
-        for taken in [190, 183, 191] {
-            assert!(!spares.contains(&taken), "{taken} in {spares:?}");
+        let marked = Keymap::from_text(keymap.marked().unwrap()).unwrap();
+        assert_ne!(marked.text(), keymap.text());
+        for character in ['a', 'A', 'ж', 'Ж', '1', '!'] {
+            assert_eq!(marked.locate(sym(character)), keymap.locate(sym(character)));
         }
-        // RO and Yen are empty; the language keys are of no use here.
-        assert!(spares.contains(&89) && spares.contains(&124));
-        assert!(spares.contains(&122), "Hangul in {spares:?}");
-        // A Japanese layout keeps its language keys.
-        let japanese = layouts("jp").spare_keys();
-        assert!(!japanese.contains(&92), "Henkan in {japanese:?}");
-    }
-
-    #[test]
-    fn spare_assignment_keeps_what_the_text_still_needs() {
-        let mut spares = Spares::new(&layouts("us"));
-        let first: Vec<char> = ('а'..='я').take(spares.slots().len()).collect();
-        assert_eq!(first.len(), spares.slots().len());
-        assert!(spares.assign(&first));
-        let key = spares.key_for('б').unwrap();
-        assert!(spares.assign(&['б', 'ю']));
-        assert_eq!(spares.key_for('б'), Some(key));
-        assert!(spares.key_for('ю').is_some());
+        // Every key keeps its symbols: F20 stays XF86AudioMicMute.
+        let mic = xkb::Keycode::new(190 + 8);
+        assert_eq!(
+            marked.xkb().key_get_syms_by_level(mic, 0, 0),
+            keymap.xkb().key_get_syms_by_level(mic, 0, 0)
+        );
+        assert!(marked.locate(xkb::Keysym::VoidSymbol).is_some());
     }
 }

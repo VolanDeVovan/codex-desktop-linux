@@ -238,9 +238,10 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   ChatGPT runs) and the usual terminals take it. Line breaks and tabs are
   keys. Skydive holds the input method only while it types and leaves it
   to fcitx or IBus where one runs. A window that takes no input method
-  (XWayland, Chromium without Wayland IME) gets keys: characters the
-  layouts lack go on spare keys that the user's keymap leaves empty, so
-  keys a mouse or keyboard sends (`XF86AudioMicMute` on F20) keep working.
+  (XWayland, Chromium without Wayland IME, or any window while fcitx or
+  IBus runs) gets keys of the user's layouts only: a text with a character
+  no layout has fails as `untypeable_text`, and the model types it another
+  way. The virtual keyboard carries the user's keymap, every key as it is.
   On GNOME and KDE they go by `ei_text` where the compositor has it, and
   through the portal session's clipboard and Ctrl+V where it does not.
   Through an input method text is text, not keystrokes: an application

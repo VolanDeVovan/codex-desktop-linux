@@ -14,8 +14,8 @@
 //! monitor's own coordinates.
 //!
 //! The keyboard must never reach the user's own. It carries the user's
-//! keymap with the keys that keymap leaves empty filled in (characters no
-//! layout has, or nothing), so its keymap is never the seat's: compositors
+//! keymap with one key that keymap leaves empty set to nothing
+//! (`Keymap::marked`), so its keymap is never the seat's: compositors
 //! that keep one xkb state for the seat (smithay, so niri) switch to it for
 //! the keyboard's keys and give the user's keymap and state back with the
 //! user's next key, and those that keep one per device (wlroots, KWin's
@@ -45,7 +45,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_man
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 use xkbcommon::xkb;
 
-use super::keymap::{self, Keymap, Spares};
+use super::keymap::Keymap;
 use super::typing::{self, Board, Means, Step};
 use super::{Button, Down, Input, KeyboardState, Keysym};
 use crate::desktop::describe::{Keyboard, Typing};
@@ -102,8 +102,10 @@ pub struct Wlr {
     read_keymap: bool,
     /// `base` changed since the keyboard last got it.
     stale: bool,
-    spares: Spares,
-    /// The virtual keyboard's own state: `base` with the spare keys.
+    /// The keymap the keyboard has, as xkbcommon writes it: seen coming
+    /// back from the seat, it is not the user's.
+    uploaded: String,
+    /// The virtual keyboard's own state, in `base`.
     xkb: xkb::State,
     /// The modifiers and layout last sent, as depressed, latched, locked,
     /// group; None after a new keymap.
@@ -189,7 +191,6 @@ impl Wlr {
         };
         let keyboard = keyboards.create_virtual_keyboard(&seat, &handle, ());
 
-        let spares = Spares::new(&base);
         let xkb = xkb::State::new(base.xkb());
         let mut input = Self {
             queue,
@@ -201,7 +202,7 @@ impl Wlr {
             base,
             read_keymap,
             stale: false,
-            spares,
+            uploaded: String::new(),
             xkb,
             told: None,
             _seat_keyboard: seat_keyboard,
@@ -233,15 +234,17 @@ impl Wlr {
         self.xkb.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE)
     }
 
-    /// Give the virtual keyboard the user's keymap with the current spare
-    /// keys. The new state gets the layout and the locks of the old one, and
+    /// Give the virtual keyboard the user's keymap, marked. The new state gets the layout and the locks of the old one, and
     /// the keys that are down are pressed into it again: a modifier put
     /// there as a mask would not be tied to its key, and its release would
     /// not clear it.
     fn upload(&mut self) -> Result<()> {
-        let text = self.base.with_spares(self.spares.slots())?;
-        let keymap = Keymap::from_text(text.clone())?;
-        let mut xkb = xkb::State::new(keymap.xkb());
+        let text = self.base.marked().unwrap_or_else(|| {
+            eprintln!("skydive: the keymap has no empty key: the keyboard shares the user's state");
+            self.base.text()
+        });
+        self.uploaded = Keymap::from_text(text.clone())?.text();
+        let mut xkb = xkb::State::new(self.base.xkb());
         xkb.update_mask(
             0,
             0,
@@ -331,18 +334,8 @@ impl Wlr {
             return Ok(());
         };
         let keymap = Keymap::from_fd(fd, size as usize)?;
-        let own = self.spares.slots().iter().any(|(code, _)| {
-            let key = xkb::Keycode::new(code + 8);
-            (0..keymap.xkb().num_levels_for_key(key, 0)).any(|level| {
-                keymap
-                    .xkb()
-                    .key_get_syms_by_level(key, 0, level)
-                    .iter()
-                    .any(|sym| !keymap::is_language_key(*sym))
-            })
-        });
-        let text = |keymap: &Keymap| keymap.xkb().get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-        if own || text(&keymap) == text(&self.base) {
+        let text = keymap.text();
+        if text == self.uploaded || text == self.base.text() {
             return Ok(());
         }
         eprintln!(
@@ -351,7 +344,6 @@ impl Wlr {
         );
         self.base = keymap;
         self.read_keymap = true;
-        self.spares = Spares::new(&self.base);
         self.stale = true;
         Ok(())
     }
@@ -379,7 +371,6 @@ impl Wlr {
         };
         let mut means = Means {
             groups: true,
-            spares: Some(&mut self.spares),
             keysyms: false,
             paste: false,
         };
@@ -464,8 +455,6 @@ impl Wlr {
                     self.raw_key(code, pressed)
                 }
                 Step::Group(layout) => self.set_layout(layout),
-                // The plan has changed `self.spares` already.
-                Step::Upload(_) => self.upload()?,
                 Step::Keysym(_) | Step::Paste(_) => {
                     bail!("the virtual keyboard was planned a step it cannot do")
                 }
@@ -483,7 +472,7 @@ impl Input for Wlr {
     fn keyboard(&self) -> Keyboard {
         Keyboard {
             layouts: self.read_keymap.then(|| self.base.layout_names()),
-            typing: Typing::Any,
+            typing: Typing::Fields,
         }
     }
 
@@ -567,7 +556,6 @@ impl Input for Wlr {
             };
             let mut means = Means {
                 groups: true,
-                spares: Some(&mut self.spares),
                 keysyms: false,
                 paste: false,
             };
@@ -635,22 +623,15 @@ impl Input for Wlr {
                 words
             }
         };
-        let used = self
-            .spares
-            .slots()
-            .iter()
-            .filter(|(_, c)| c.is_some())
-            .count();
         KeyboardState {
             held: self.down.names(),
             told: format!(
-                "{told}; keymap: {} + {} spare keys ({used} in use)",
+                "{told}; keymap: {}",
                 if self.read_keymap {
                     "the user's"
                 } else {
                     "the system default"
                 },
-                self.spares.slots().len()
             ),
         }
     }
