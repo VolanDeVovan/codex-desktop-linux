@@ -50,8 +50,7 @@ set -u
 export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
 export GSETTINGS_BACKEND=memory
 export XDG_DESKTOP_PORTAL_DIR=$state/portals
-export XDG_CONFIG_HOME=$state/config XDG_STATE_HOME=$state/state
-export XDG_DATA_DIRS="$state/data:\${XDG_DATA_DIRS:-/usr/share}"
+export XDG_CONFIG_HOME=$state/config XDG_STATE_HOME=$state/state XDG_DATA_HOME=$state/data
 unset DISPLAY WAYLAND_DISPLAY
 $mutter/bin/mutter --headless --wayland --virtual-monitor 1920x1200 \
   --wayland-display $display >"$state/mutter.log" 2>&1 &
@@ -68,7 +67,7 @@ done
 # publishes it to its clients, here it is the newest one.
 x_authority="\$(ls -t "\$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* | head -1)"
 export DISPLAY=\$x_display XAUTHORITY=\$x_authority
-XDG_DATA_HOME="$state/data" $portal/libexec/xdg-permission-store --replace >"$state/permission-store.log" 2>&1 &
+$portal/libexec/xdg-permission-store --replace >"$state/permission-store.log" 2>&1 &
 $gnome_portal/libexec/xdg-desktop-portal-gnome --replace >"$state/portal-gnome.log" 2>&1 &
 sleep 1
 $portal/libexec/xdg-desktop-portal --replace >"$state/portal.log" 2>&1 &
@@ -83,7 +82,7 @@ export XDG_SESSION_TYPE=wayland
 export GSETTINGS_BACKEND=memory
 export XDG_STATE_HOME=$state/state
 export XDG_CONFIG_HOME=$state/config
-export XDG_DATA_DIRS='\$XDG_DATA_DIRS'
+export XDG_DATA_HOME=$state/data
 export DISPLAY=\$x_display
 export XAUTHORITY=\$x_authority
 ENV
