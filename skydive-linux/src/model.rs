@@ -250,10 +250,10 @@ impl Model {
                 left.as_secs_f32().ceil()
             ));
         }
-        if let Some((text, at)) = &self.notice {
-            if at.elapsed() < Duration::from_secs(6) {
-                return Some(text.clone());
-            }
+        if let Some((text, at)) = &self.notice
+            && at.elapsed() < Duration::from_secs(6)
+        {
+            return Some(text.clone());
         }
         match &self.phase {
             Phase::Error(message) => Some(message.clone()),

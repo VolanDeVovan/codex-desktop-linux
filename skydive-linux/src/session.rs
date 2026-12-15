@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,7 @@ pub fn context(
     instructions: &str,
     overlay_visible: bool,
     windowed: bool,
+    view_only: bool,
 ) -> String {
     let mut text = format!(
         "Screen {}×{}.\n\
@@ -81,6 +83,14 @@ pub fn context(
     );
     if overlay_visible {
         text.push_str("Skydive's own overlay (your drawings, its status pill) may be visible in the picture.\n");
+    }
+    if view_only {
+        text.push_str(
+            "This desktop gives no control of the pointer and keyboard: clicks, drags, scrolling, \
+             keys and typing fail. You see the screen, talk and draw. Guide the user step by step \
+             with labels, boxes and lines and let them act; moving the pointer only moves a \
+             highlight the user sees, so use it to point at things.\n",
+        );
     }
     if windowed {
         text.push_str(
@@ -150,7 +160,7 @@ fn idle(cmds: Receiver<Cmd>, shared: Shared, settings: Arc<Mutex<Settings>>) {
         model.safety_check = false;
         model.agent = None;
         model.control = None;
-        model.shapes.clear();
+        // Drawings stay until the user clears them or hides Skydive.
         model.touch();
     }
 }
@@ -163,9 +173,11 @@ fn friendly(err: &anyhow::Error) -> String {
     } else if text.contains("declined") {
         "Screen sharing was declined".into()
     } else if text.contains("portal") || text.contains("Portal") {
-        "This desktop has no remote-control portal".into()
+        "This desktop has no screen-sharing portal".into()
     } else if text.contains("realtime/sd") {
         "Couldn’t connect to Skydive".into()
+    } else if text.contains("H.264 encoder") {
+        "No hardware video encoder".into()
     } else if text.contains("starting codex") {
         "Couldn’t read your ChatGPT account".into()
     } else {
@@ -214,19 +226,34 @@ impl<'a> Live<'a> {
         };
 
         let credentials = auth::credentials().context("getting ChatGPT credentials")?;
-        let embedded = std::env::var("SKYDIVE_CURSOR").is_ok_and(|v| v == "embedded");
-        let desktop = portal::open_with(if embedded {
+        let embedded = std::env::var("SKYDIVE_CURSOR").is_ok_and(|v| v == "embedded")
+            || !cursor_metadata_supported();
+        let desktop = portal::open_any(if embedded {
             portal::CursorMode::EMBEDDED
         } else {
             portal::CursorMode::METADATA
         })?;
-        let video = video_size(desktop.size);
+        let (monitor, screen) = match &desktop {
+            portal::Desktop::Control(session) => (
+                session.size,
+                (session.pipewire_fd.as_raw_fd(), session.node_id),
+            ),
+            portal::Desktop::View(session) => (
+                session.size,
+                (session.pipewire_fd.as_raw_fd(), session.node_id),
+            ),
+        };
+        let view_only = matches!(desktop, portal::Desktop::View(_));
+        let video = video_size(monitor);
         let overlay_hidden = std::env::var_os("NIRI_SOCKET").is_some()
             || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
         {
             let mut model = shared.lock().unwrap();
             model.video = video;
-            model.monitor = desktop.size;
+            model.monitor = monitor;
+            if view_only {
+                model.notify("Skydive can look and draw here, not click or type");
+            }
             model.touch();
         }
 
@@ -234,11 +261,8 @@ impl<'a> Live<'a> {
         let control = executor::Control::new(speed);
         shared.lock().unwrap().control = Some(control.clone());
         let windowed = shared.lock().unwrap().windowed;
-        let screen = (
-            std::os::fd::AsRawFd::as_raw_fd(&desktop.pipewire_fd),
-            desktop.node_id,
-        );
-        let (pipeline, rtc) = build_pipeline(screen, video, !embedded, &control, &tx)?;
+        let (pipeline, rtc) =
+            build_pipeline(screen, video, !embedded && !view_only, &control, &tx)?;
         pipeline.set_state(gst::State::Ready)?;
         let channel = rtc
             .emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
@@ -276,14 +300,23 @@ impl<'a> Live<'a> {
         let (jobs, job_rx) = mpsc::channel::<executor::Job>();
         let (report_tx, reports) = mpsc::channel::<executor::Report>();
         {
-            let eis_fd = desktop.eis_fd.try_clone()?;
-            let paster = desktop.paster();
             let control = control.clone();
-            std::thread::spawn(move || {
-                if let Err(err) = executor::run(eis_fd, paster, video, control, job_rx, report_tx) {
-                    eprintln!("skydive: executor stopped: {err:#}");
+            match &desktop {
+                portal::Desktop::Control(session) => {
+                    let eis_fd = session.eis_fd.try_clone()?;
+                    let paster = session.paster();
+                    std::thread::spawn(move || {
+                        if let Err(err) =
+                            executor::run(eis_fd, paster, video, control, job_rx, report_tx)
+                        {
+                            eprintln!("skydive: executor stopped: {err:#}");
+                        }
+                    });
                 }
-            });
+                portal::Desktop::View(_) => {
+                    std::thread::spawn(move || executor::run_view(control, job_rx, report_tx));
+                }
+            }
         }
 
         let mut live = Live {
@@ -331,7 +364,13 @@ impl<'a> Live<'a> {
                         let body = offer_body(
                             &sdp,
                             video,
-                            &context(video, &instructions, !overlay_hidden && !windowed, windowed),
+                            &context(
+                                video,
+                                &instructions,
+                                !overlay_hidden && !windowed,
+                                windowed,
+                                view_only,
+                            ),
                         );
                         let answer = signal(&credentials, &body, &mut log)?;
                         let sdp = gst_sdp::SDPMessage::parse_buffer(answer.as_bytes())
@@ -390,10 +429,10 @@ impl<'a> Live<'a> {
                 if !opened && live.started.elapsed() > Duration::from_secs(20) {
                     bail!("realtime/sd: the data channel did not open");
                 }
-                if let Some(since) = live.closing {
-                    if since.elapsed() > Duration::from_millis(1500) {
-                        return Ok(());
-                    }
+                if let Some(since) = live.closing
+                    && since.elapsed() > Duration::from_millis(1500)
+                {
+                    return Ok(());
                 }
             }
         })();
@@ -798,6 +837,27 @@ impl<'a> Live<'a> {
     }
 }
 
+/// `pipewiresrc` passes the cursor position on from PipeWire 1.6 (seen
+/// working in 1.6.12; 1.4 has no such code). Older plugins get the cursor
+/// drawn by the compositor, and no pointer watch.
+fn cursor_metadata_supported() -> bool {
+    let Some(plugin) = gst::Registry::get().find_plugin("pipewire") else {
+        return false;
+    };
+    let version = plugin.version();
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    let supported = (major, minor) >= (1, 6);
+    if !supported {
+        eprintln!(
+            "skydive: PipeWire plugin {version} reports no pointer position; the pointer watch is off"
+        );
+    }
+    supported
+}
+
 /// A short tone when voice turns on (rising) or off (falling).
 fn cue(on: bool) {
     if std::env::var_os("SKYDIVE_NO_SOUND").is_some() {
@@ -879,11 +939,19 @@ fn build_pipeline(
     control: &Arc<executor::Control>,
     events: &Sender<Event>,
 ) -> Result<(gst::Pipeline, gst::Element)> {
-    let encoder = std::env::var("SKYDIVE_VENC").unwrap_or_else(|_| {
-        // x264enc streams drew a PLI every second and no model turn; NVENC
-        // is decoded fine.
-        "video/x-raw,format=NV12 ! nvh264enc preset=low-latency-hq gop-size=60 bframes=0 zerolatency=true".into()
-    });
+    // The server's decoder takes NVENC's stream. x264enc drew a keyframe
+    // request every second and no model turn, so software encoding is not
+    // offered; VA-API is the choice for Intel and AMD.
+    let encoder = match std::env::var("SKYDIVE_VENC") {
+        Ok(encoder) => encoder,
+        Err(_) if gst::ElementFactory::find("nvh264enc").is_some() => {
+            "video/x-raw,format=NV12 ! nvh264enc preset=low-latency-hq gop-size=60 bframes=0 zerolatency=true".into()
+        }
+        Err(_) if gst::ElementFactory::find("vah264enc").is_some() => {
+            "video/x-raw,format=NV12 ! vah264enc key-int-max=60 b-frames=0 target-usage=7".into()
+        }
+        Err(_) => bail!("no hardware H.264 encoder: GStreamer has neither nvh264enc nor vah264enc"),
+    };
     let cursor = if draw_cursor {
         let path = config::runtime_dir().join("cursor.png");
         std::fs::create_dir_all(config::runtime_dir())?;
@@ -1163,11 +1231,17 @@ mod tests {
 
     #[test]
     fn context_carries_custom_instructions_the_macos_way() {
-        let text = context((1024, 640), "  Mod+T opens a terminal.\n", false, false);
+        let text = context(
+            (1024, 640),
+            "  Mod+T opens a terminal.\n",
+            false,
+            false,
+            false,
+        );
         assert!(text.starts_with("Screen 1024×640.\n"));
         assert!(text.ends_with("User's custom instructions:\nMod+T opens a terminal."));
-        assert!(!context((1024, 640), "  ", true, false).contains("custom instructions"));
-        assert!(context((1024, 640), "", true, false).contains("overlay"));
+        assert!(!context((1024, 640), "  ", true, false, false).contains("custom instructions"));
+        assert!(context((1024, 640), "", true, false, false).contains("overlay"));
     }
 
     #[test]

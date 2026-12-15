@@ -393,7 +393,7 @@ impl Composer {
         let focused = matches!(self.kind, ComposerKind::Focused | ComposerKind::Window);
         let before: String = self.draft[..self.cursor].iter().collect();
         let after: String = self.draft[self.cursor..].iter().collect();
-        let blink = self.born.elapsed().as_millis() / 530 % 2 == 0;
+        let blink = (self.born.elapsed().as_millis() / 530).is_multiple_of(2);
         let hub = self.hub.clone();
         div()
             .id("field")
@@ -934,10 +934,10 @@ impl Surfaces {
                     )
                     .await;
                 self.overlay = opened.ok().map(Into::into);
-            } else if !(live || drawings) {
-                if let Some(handle) = self.overlay.take() {
-                    close(handle, cx);
-                }
+            } else if !(live || drawings)
+                && let Some(handle) = self.overlay.take()
+            {
+                close(handle, cx);
             }
 
             // Status pill, under whatever the composer is.

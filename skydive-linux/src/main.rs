@@ -36,7 +36,10 @@ fn main() -> Result<()> {
     match verb.as_str() {
         "run" => run(args.next().as_deref() != Some("--background")),
         "toggle" | "open" => match control::request(&verb) {
-            Ok(reply) => Ok(println!("{reply}")),
+            Ok(reply) => {
+                println!("{reply}");
+                Ok(())
+            }
             // Nobody is running: this process becomes the helper.
             Err(_) => run(true),
         },
@@ -49,11 +52,17 @@ fn main() -> Result<()> {
                 format!("{verb} {}", rest.join(" "))
             };
             match control::request(&line) {
-                Ok(reply) => Ok(println!("{reply}")),
+                Ok(reply) => {
+                    println!("{reply}");
+                    Ok(())
+                }
                 Err(_) => bail!("Skydive is not running"),
             }
         }
-        "instructions" => Ok(println!("{}", config::default_instructions())),
+        "instructions" => {
+            println!("{}", config::default_instructions());
+            Ok(())
+        }
         "ui-demo" => {
             let scene = args.next().unwrap_or_else(|| "composer".into());
             let seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);
@@ -106,8 +115,17 @@ fn run(show: bool) -> Result<()> {
     let shared = model::Model::shared();
     let cmds = session::spawn(shared.clone(), settings.clone());
     let hub = control::Hub::new(shared, settings, cmds);
-    control::serve(hub.clone())?;
-    control::attach_chatgpt(hub.clone());
+    let chatgpt = control::chatgpt_socket();
+    if let Err(err) = control::serve(hub.clone()) {
+        // Another helper has the desktop: hand ChatGPT's socket to it.
+        return match chatgpt {
+            Some((path, token)) => control::request(&format!("attach {path} {token}")).map(drop),
+            None => Err(err),
+        };
+    }
+    if let Some((path, token)) = chatgpt {
+        control::connect_chatgpt(hub.clone(), &path, &token, true);
+    }
     if show {
         hub.open();
     }

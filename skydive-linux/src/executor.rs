@@ -265,6 +265,47 @@ fn execute(
 
 /// Executor thread: takes jobs until the sender is dropped, and keeps the
 /// libei connection serviced in between.
+/// The executor of a desktop that shares its screen but takes no input:
+/// waits and stops work, moving the pointer only moves the highlight the
+/// overlay shows, everything else fails with the reason.
+pub fn run_view(control: Arc<Control>, jobs: Receiver<Job>, reports: Sender<Report>) {
+    while let Ok(job) = jobs.recv() {
+        let (status, error) = match job.command["type"].as_str().unwrap_or("") {
+            _ if control.interrupted() => ("interrupted", None),
+            "computer.sleep" => {
+                let ms = job.command["ms"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 60_000.0);
+                if pause(&control, Duration::from_millis(ms as u64)) {
+                    ("succeeded", None)
+                } else {
+                    ("interrupted", None)
+                }
+            }
+            "computer.stop" | "computer.move" => ("succeeded", None),
+            _ => (
+                "failed",
+                Some(
+                    "This desktop does not let Skydive click or type; ask the user to do it."
+                        .to_string(),
+                ),
+            ),
+        };
+        let report = Report {
+            command_id: job.command_id,
+            status,
+            code: (status == "interrupted").then_some("user_input"),
+            error,
+            timestamp_ms: now_ms(),
+            held_modifiers: Vec::new(),
+        };
+        if reports.send(report).is_err() {
+            break;
+        }
+    }
+}
+
 pub fn run(
     eis_fd: OwnedFd,
     paster: Paster,

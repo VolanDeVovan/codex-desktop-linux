@@ -37,6 +37,115 @@ pub struct DesktopSession {
     pub eis_fd: OwnedFd,
 }
 
+/// The desktop has no RemoteDesktop portal (niri, sway): the screen can be
+/// shared, input cannot be given.
+#[derive(Debug)]
+pub struct NoRemoteDesktop(String);
+
+impl std::fmt::Display for NoRemoteDesktop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no RemoteDesktop portal on this desktop: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoRemoteDesktop {}
+
+/// A ScreenCast-only portal session: Skydive looks, the user acts.
+pub struct ViewSession {
+    _screencast: Screencast,
+    _session: Session<Screencast>,
+    _runtime: Arc<tokio::runtime::Runtime>,
+    pub pipewire_fd: OwnedFd,
+    pub node_id: u32,
+    pub size: (u32, u32),
+}
+
+/// What the desktop lets Skydive do.
+pub enum Desktop {
+    /// Screen and input.
+    Control(DesktopSession),
+    /// Screen only.
+    View(ViewSession),
+}
+
+/// Open the full session, or the view-only one where the desktop has no
+/// RemoteDesktop portal.
+pub fn open_any(cursor: CursorMode) -> Result<Desktop> {
+    let forced = std::env::var_os("SKYDIVE_VIEW_ONLY").is_some();
+    if !forced {
+        match open_with(cursor) {
+            Ok(session) => return Ok(Desktop::Control(session)),
+            Err(err) if err.downcast_ref::<NoRemoteDesktop>().is_some() => {
+                eprintln!("skydive: {err}; sharing the screen without input");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let runtime = Arc::new(tokio::runtime::Runtime::new()?);
+    runtime
+        .clone()
+        .block_on(open_view(runtime))
+        .map(Desktop::View)
+}
+
+async fn open_view(runtime: Arc<tokio::runtime::Runtime>) -> Result<ViewSession> {
+    let token_file = token_path().with_file_name("portal-restore-token-view");
+    let token = std::fs::read_to_string(&token_file).ok();
+    let screencast = Screencast::new()
+        .await
+        .context("no ScreenCast portal on this desktop")?;
+    let session = screencast
+        .create_session(CreateSessionOptions::default())
+        .await
+        .context("ScreenCast.CreateSession")?;
+    screencast
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                // The user's own pointer belongs in the picture.
+                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_sources(SourceType::MONITOR)
+                .set_multiple(false)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(token.as_deref()),
+        )
+        .await?
+        .response()
+        .context("ScreenCast.SelectSources")?;
+    let selected = screencast
+        .start(&session, None, Default::default())
+        .await?
+        .response()
+        .context("the user declined screen sharing")?;
+    if let Some(new_token) = selected.restore_token() {
+        if let Some(dir) = token_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&token_file, new_token)?;
+    }
+    let stream = selected
+        .streams()
+        .first()
+        .ok_or_else(|| anyhow!("the portal shared no monitor"))?;
+    let node_id = stream.pipe_wire_node_id();
+    let size = stream
+        .size()
+        .map(|(w, h)| (w as u32, h as u32))
+        .ok_or_else(|| anyhow!("the portal did not report the monitor size"))?;
+    let pipewire_fd = screencast
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .context("ScreenCast.OpenPipeWireRemote")?;
+    Ok(ViewSession {
+        _screencast: screencast,
+        _session: session,
+        _runtime: runtime,
+        pipewire_fd,
+        node_id,
+        size,
+    })
+}
+
 fn token_path() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -104,7 +213,7 @@ async fn open_async(
 
     let remote = RemoteDesktop::new()
         .await
-        .context("no RemoteDesktop portal on this desktop")?;
+        .map_err(|err| NoRemoteDesktop(err.to_string()))?;
     let screencast = Screencast::new()
         .await
         .context("no ScreenCast portal on this desktop")?;
@@ -114,7 +223,7 @@ async fn open_async(
     let session = remote
         .create_session(CreateSessionOptions::default())
         .await
-        .context("RemoteDesktop.CreateSession")?;
+        .map_err(|err| NoRemoteDesktop(err.to_string()))?;
 
     remote
         .select_devices(

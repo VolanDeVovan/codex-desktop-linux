@@ -110,13 +110,13 @@ pub fn keysym_for_key(name: &str) -> Option<xkb::Keysym> {
         return Some(xkb::keysym_from_name(sym, xkb::KEYSYM_NO_FLAGS));
     }
     let lower = name.to_ascii_lowercase();
-    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
-        if (1..=24).contains(&n) {
-            return Some(xkb::keysym_from_name(
-                &format!("F{n}"),
-                xkb::KEYSYM_NO_FLAGS,
-            ));
-        }
+    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+        && (1..=24).contains(&n)
+    {
+        return Some(xkb::keysym_from_name(
+            &format!("F{n}"),
+            xkb::KEYSYM_NO_FLAGS,
+        ));
     }
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
@@ -193,10 +193,8 @@ impl EiInput {
             tv_nsec: timeout.subsec_nanos() as i64,
         };
         let ready = rustix::event::poll(&mut fds, Some(&ts))?;
-        if ready > 0 {
-            if self.context.read()? == 0 {
-                bail!("libei connection closed");
-            }
+        if ready > 0 && self.context.read()? == 0 {
+            bail!("libei connection closed");
         }
         while let Some(result) = self.context.pending_event() {
             match result {
@@ -296,12 +294,14 @@ impl EiInput {
                     _ => {}
                 }
                 let serial = self.serial.max(serial);
-                if let Some(data) = self.devices.get_mut(&device) {
-                    if data.done && data.resumed && !data.emulating {
-                        device.start_emulating(serial, self.sequence);
-                        self.sequence += 1;
-                        data.emulating = true;
-                    }
+                if let Some(data) = self.devices.get_mut(&device)
+                    && data.done
+                    && data.resumed
+                    && !data.emulating
+                {
+                    device.start_emulating(serial, self.sequence);
+                    self.sequence += 1;
+                    data.emulating = true;
                 }
             }
             ei::Event::Keyboard(

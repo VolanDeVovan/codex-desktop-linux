@@ -60,6 +60,9 @@ impl Hub {
         let mut model = self.shared.lock().unwrap();
         model.open = false;
         model.focused = false;
+        if !model.live() {
+            model.shapes.clear();
+        }
         let voice = std::mem::take(&mut model.voice);
         model.touch();
         drop(model);
@@ -212,6 +215,14 @@ pub fn serve(hub: Arc<Hub>) -> Result<()> {
             for stream in listener.incoming().flatten() {
                 let mut line = String::new();
                 if BufReader::new(&stream).read_line(&mut line).is_ok() {
+                    // ChatGPT started while this helper was already up.
+                    if let Some(rest) = line.trim().strip_prefix("attach ") {
+                        if let Some((path, token)) = rest.rsplit_once(' ') {
+                            connect_chatgpt(hub.clone(), path, token, false);
+                        }
+                        let _ = writeln!(&stream, "ok");
+                        continue;
+                    }
                     let reply = hub.command(line.trim());
                     let _ = writeln!(&stream, "{reply}");
                 }
@@ -276,16 +287,18 @@ pub fn settings_reply(hub: &Hub, request: &Value) -> Option<Value> {
     Some(json!({ "sequence": sequence, "sections": settings.sections() }))
 }
 
-/// Connect to ChatGPT's settings socket when it started us. When ChatGPT
-/// goes away, so does a helper it started.
-pub fn attach_chatgpt(hub: Arc<Hub>) {
-    let (Ok(path), Ok(token)) = (
-        std::env::var("SKYDIVE_SETTINGS_SOCKET"),
-        std::env::var("SKYDIVE_SETTINGS_TOKEN"),
-    ) else {
-        return;
-    };
-    let Ok(mut stream) = UnixStream::connect(&path) else {
+/// The settings socket ChatGPT passed to this process, if it started it.
+pub fn chatgpt_socket() -> Option<(String, String)> {
+    Some((
+        std::env::var("SKYDIVE_SETTINGS_SOCKET").ok()?,
+        std::env::var("SKYDIVE_SETTINGS_TOKEN").ok()?,
+    ))
+}
+
+/// Connect to ChatGPT's settings socket. A helper ChatGPT started (`owned`)
+/// goes away with it.
+pub fn connect_chatgpt(hub: Arc<Hub>, path: &str, token: &str, owned: bool) {
+    let Ok(mut stream) = UnixStream::connect(path) else {
         eprintln!("skydive: no settings socket at {path}");
         return;
     };
@@ -319,15 +332,17 @@ pub fn attach_chatgpt(hub: Arc<Hub>) {
             let Ok(request) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if let Some(reply) = settings_reply(&hub, &request) {
-                if writeln!(stream, "{reply}").is_err() {
-                    break;
-                }
+            if let Some(reply) = settings_reply(&hub, &request)
+                && writeln!(stream, "{reply}").is_err()
+            {
+                break;
             }
         }
         *hub.chatgpt.lock().unwrap() = None;
-        let mut model = hub.shared.lock().unwrap();
-        model.quit = true;
-        model.touch();
+        if owned {
+            let mut model = hub.shared.lock().unwrap();
+            model.quit = true;
+            model.touch();
+        }
     });
 }
