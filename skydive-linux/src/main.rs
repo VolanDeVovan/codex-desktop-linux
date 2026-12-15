@@ -1,22 +1,25 @@
 //! Linux Skydive helper for ChatGPT Community.
 
 mod abs_capture_time;
+mod activity;
 mod auth;
+mod capture;
 mod config;
 mod control;
-mod ei;
+mod desktop;
 mod executor;
+mod input;
 mod model;
-mod portal;
-mod probe;
 mod session;
 mod ui;
+mod x11;
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::input::{Button, Input};
 
 const USAGE: &str = "usage:
   codex-skydive-linux run [--background]     the Skydive helper (started by ChatGPT Community)
@@ -27,9 +30,10 @@ const USAGE: &str = "usage:
   codex-skydive-linux settings|status|quit
   codex-skydive-linux instructions           print the description of this desktop
   codex-skydive-linux ui-demo SCENE [SECS]   surfaces with canned state: composer, working, voice, review
-  codex-skydive-linux portal-check
-  codex-skydive-linux eis-hand FD WxH [click:X,Y key:A+B type:TEXT wait:S]...   test input on an EIS socket
-  codex-skydive-linux probe [--platform NAME] [--say TEXT] [--seconds N] [--out DIR] [--screen] [--execute]";
+  codex-skydive-linux check [STEP]...        what this desktop offers; share a screen and play the steps on it
+  codex-skydive-linux eis-hand FD WxH [STEP]...   play the steps on an inherited libei socket
+  codex-skydive-linux wlr-hand WxH [STEP]...      play the steps through the virtual pointer and keyboard
+steps: click:X,Y key:A+B type:TEXT wait:S";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -69,39 +73,11 @@ fn main() -> Result<()> {
             let seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);
             ui_demo(&scene, Duration::from_secs(seconds))
         }
-        "portal-check" => portal_check(),
+        "check" => check(args),
         "eis-hand" => eis_hand(args),
-        "probe" => {
-            let mut options = probe::Options {
-                platform: "windows".to_string(),
-                say: None,
-                duration: Duration::from_secs(15),
-                out_dir: PathBuf::from("probe-out"),
-                screen: false,
-                execute: false,
-            };
-            while let Some(flag) = args.next() {
-                match flag.as_str() {
-                    "--screen" => {
-                        options.screen = true;
-                        continue;
-                    }
-                    "--execute" => {
-                        options.execute = true;
-                        continue;
-                    }
-                    _ => {}
-                }
-                let value = args.next();
-                match (flag.as_str(), value) {
-                    ("--platform", Some(v)) => options.platform = v,
-                    ("--say", Some(v)) => options.say = Some(v),
-                    ("--seconds", Some(v)) => options.duration = Duration::from_secs(v.parse()?),
-                    ("--out", Some(v)) => options.out_dir = PathBuf::from(v),
-                    _ => bail!("{USAGE}"),
-                }
-            }
-            probe::run(options)
+        "wlr-hand" => {
+            let extent = args.next().context(USAGE)?;
+            hand(desktop::Access::Wlr, &extent, args)
         }
         _ => bail!("{USAGE}"),
     }
@@ -114,7 +90,12 @@ fn run(show: bool) -> Result<()> {
     // Keep the generated first-run instructions, so the user edits a file
     // that exists.
     let _ = settings.lock().unwrap().save();
-    let shared = model::Model::shared();
+    let desktop = desktop::probe();
+    match &desktop {
+        Ok(desktop) => eprintln!("skydive: {desktop:?}"),
+        Err(why) => eprintln!("skydive: unsupported desktop: {}", why.reason),
+    }
+    let shared = model::Model::shared(desktop);
     let cmds = session::spawn(shared.clone(), settings.clone());
     let hub = control::Hub::new(shared, settings, cmds);
     let chatgpt = control::chatgpt_socket();
@@ -131,9 +112,21 @@ fn run(show: bool) -> Result<()> {
     if show {
         hub.open();
     }
-    ui::run(hub.clone());
+    // The surfaces start once the desktop has something to make them of.
+    let outcome = loop {
+        let (quit, surfaces) = {
+            let model = hub.shared.lock().unwrap();
+            (model.quit, model.surfaces())
+        };
+        match surfaces {
+            _ if quit => break Ok(()),
+            Some(surfaces) => break ui::run(hub.clone(), surfaces),
+            None => std::thread::sleep(Duration::from_millis(200)),
+        }
+    };
     let _ = std::fs::remove_file(config::control_socket());
-    leave(&hub)
+    leave(&hub)?;
+    outcome
 }
 
 /// Quit asked the session to close; let it take the pipeline down before
@@ -157,7 +150,16 @@ fn leave(hub: &control::Hub) -> Result<()> {
 fn ui_demo(scene: &str, lifetime: Duration) -> Result<()> {
     use model::{Confirm, Phase, Shape};
     use serde_json::json;
-    let shared = model::Model::shared();
+    // The scenes need no portal: only something to draw with.
+    let surfaces = match desktop::probe() {
+        Ok(desktop) => Some(desktop.surfaces),
+        Err(why) => why.surfaces,
+    }
+    .context("this desktop has neither layer-shell nor an X server")?;
+    let shared = model::Model::shared(Ok(desktop::Desktop {
+        input: desktop::InputKind::Wlr,
+        surfaces,
+    }));
     let (cmds, _sink) = std::sync::mpsc::channel();
     let settings = Arc::new(Mutex::new(config::Settings::load()));
     let hub = control::Hub::new(shared.clone(), settings, cmds);
@@ -208,67 +210,83 @@ fn ui_demo(scene: &str, lifetime: Duration) -> Result<()> {
             model.touch();
         });
     }
-    ui::run(hub);
-    Ok(())
+    ui::run(hub, surfaces)
 }
 
-/// Open the portal session, move the pointer across the shared monitor and
-/// type a word: proves capture and input without the server.
-fn portal_check() -> Result<()> {
-    let desktop = portal::open()?;
-    println!(
-        "portal: node {} size {}x{}",
-        desktop.node_id, desktop.size.0, desktop.size.1
-    );
-    let mut input = ei::EiInput::connect(desktop.eis_fd.try_clone()?, desktop.size)?;
-    for (x, y) in [
-        (100.0, 100.0),
-        (desktop.size.0 as f64 / 2.0, desktop.size.1 as f64 / 2.0),
-    ] {
-        input.move_to(x, y)?;
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    input.type_text("12*7=")?;
-    // Text outside the layout goes through the clipboard.
-    desktop.paster().set_text("Привет, ü ✓")?;
-    println!("portal: clipboard set");
-    input.pump(Duration::from_millis(300))?;
-    println!("portal: input sent");
-    Ok(())
-}
-
-/// Test hand for the headless stands: plays clicks and keys on an EIS
-/// socket inherited as file descriptor `FD` (dev/kwin-hand.py gets one from
-/// KWin), so a test can answer a portal dialog the way a user would.
-fn eis_hand(mut args: impl Iterator<Item = String>) -> Result<()> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let (Some(fd), Some(extent)) = (args.next(), args.next()) else {
-        bail!("{USAGE}");
-    };
-    let (width, height) = extent
-        .split_once('x')
-        .ok_or_else(|| anyhow::anyhow!("extent is WxH"))?;
-    // SAFETY: the caller passed this descriptor to us and nothing else in
-    // this process owns it.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd.parse()?) };
-    let mut input = ei::EiInput::connect(fd, (width.parse()?, height.parse()?))?;
-    for step in args {
+/// Play test steps on an input backend, the way a user's hand would.
+fn play(input: &mut dyn Input, steps: impl Iterator<Item = String>) -> Result<()> {
+    for step in steps {
         let (verb, value) = step.split_once(':').unwrap_or((step.as_str(), ""));
         match verb {
             "click" => {
-                let (x, y) = value
-                    .split_once(',')
-                    .ok_or_else(|| anyhow::anyhow!("click:X,Y"))?;
+                let (x, y) = value.split_once(',').context("click:X,Y")?;
                 input.move_to(x.parse()?, y.parse()?)?;
                 input.pump(Duration::from_millis(150))?;
-                input.click("left", 1)?;
+                executor::click(input, Button::Left, 1)?;
             }
-            "key" => input.chord(&value.split('+').collect::<Vec<_>>())?,
-            "type" => input.type_text(value)?,
+            "key" => executor::chord(input, &value.split('+').collect::<Vec<_>>())?,
+            "type" => input.text(value)?,
             "wait" => std::thread::sleep(Duration::from_secs_f64(value.parse()?)),
             _ => bail!("unknown step {step}"),
         }
         input.pump(Duration::from_millis(200))?;
     }
     Ok(())
+}
+
+/// Say what this desktop offers, share a monitor and play steps on it:
+/// capture and input without the server. Coordinates are the monitor's
+/// logical pixels.
+fn check(steps: impl Iterator<Item = String>) -> Result<()> {
+    let desktop = desktop::probe().map_err(|why| anyhow!("unsupported: {}", why.reason))?;
+    println!("desktop: {desktop:?}");
+    let mut share = desktop::share(desktop.input, false)
+        .map_err(|refused| anyhow!("no screen share: {refused:?}"))?;
+    println!(
+        "share: node {}, {:?}, cursor metadata {}",
+        share.node_id, share.monitor, share.cursor_metadata
+    );
+    let mut input = input::open(
+        share.access.take().context("a fresh share has access")?,
+        &share.monitor,
+        share.monitor.size,
+        executor::INPUT_DEADLINE,
+    )?;
+    println!("input: ready");
+    play(input.as_mut(), steps)?;
+    input.pump(Duration::from_millis(300))?;
+    println!("steps: played");
+    Ok(())
+}
+
+/// Test hand for the headless stands: plays steps on a libei socket
+/// inherited as file descriptor `FD` (dev/kwin-hand.py gets one from KWin),
+/// so a test can answer a portal dialog the way a user would.
+fn eis_hand(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (Some(fd), Some(extent)) = (args.next(), args.next()) else {
+        bail!("{USAGE}");
+    };
+    // SAFETY: the caller passed this descriptor to us and nothing else in
+    // this process owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd.parse()?) };
+    let access = desktop::Access::Ei {
+        socket: fd,
+        clipboard: None,
+    };
+    hand(access, &extent, args)
+}
+
+/// The steps on a monitor known by its size alone: a stand's test hand,
+/// where nothing is shared.
+fn hand(access: desktop::Access, extent: &str, steps: impl Iterator<Item = String>) -> Result<()> {
+    let (width, height) = extent.split_once('x').context("extent is WxH")?;
+    let size = (width.parse()?, height.parse()?);
+    let monitor = desktop::Monitor {
+        size,
+        position: None,
+        mapping_id: None,
+    };
+    let mut input = input::open(access, &monitor, size, executor::INPUT_DEADLINE)?;
+    play(input.as_mut(), steps)
 }

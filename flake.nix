@@ -387,7 +387,7 @@
           pkgs.gst_all_1.gst-plugins-bad pkgs.libnice pkgs.pipewire
         ];
         skydiveRuntimeLibraries = [
-          pkgs.wayland pkgs.libxkbcommon pkgs.vulkan-loader pkgs.fontconfig pkgs.freetype
+          pkgs.wayland pkgs.libxkbcommon pkgs.libxcb pkgs.vulkan-loader pkgs.fontconfig pkgs.freetype
         ];
         skydiveRustToolchain = (rust-overlay.lib.mkRustBin { } pkgs).stable."1.100.0".minimal;
         skydiveBuildRustPackage = (pkgs.makeRustPlatform {
@@ -408,6 +408,14 @@
           nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
           buildInputs = skydiveGstPlugins ++ skydiveRuntimeLibraries ++ [ pkgs.glib ];
           doCheck = false;
+          # The desktop file is how the portals know the helper by its
+          # application ID; GLib accepts one only if its Exec program exists.
+          postInstall = ''
+            install -Dm644 ${./linux-features/skydive/resources/io.github.volandevovan.CodexSkydiveLinux.desktop} \
+              "$out/share/applications/io.github.volandevovan.CodexSkydiveLinux.desktop"
+            substituteInPlace "$out/share/applications/io.github.volandevovan.CodexSkydiveLinux.desktop" \
+              --replace-fail "@HELPER@" "$out/bin/codex-skydive-linux"
+          '';
           postFixup = ''
             wrapProgram "$out/bin/codex-skydive-linux" \
               --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" skydiveGstPlugins}" \
@@ -638,6 +646,14 @@
                 "$out/lib/udev/rules.d/70-codex-micro.rules"
               ''}
               mkdir -p "$out/share/applications"
+              ${lib.optionalString (lib.elem "skydive" effectiveFeatureIds) ''
+              # The command to bind to keys, and the desktop file the
+              # portals know Skydive by.
+              mkdir -p "$out/bin"
+              ln -s "${skydiveHelper}/bin/codex-skydive-linux" "$out/bin/codex-skydive-linux"
+              install -Dm0644 -t "$out/share/applications" \
+                "${skydiveHelper}/share/applications/io.github.volandevovan.CodexSkydiveLinux.desktop"
+              ''}
               node "$source_dir/packaging/linux/render-desktop-actions.js" \
                 "$app/.codex-linux/patch-report.json" 0 \
                 < "$source_dir/packaging/linux/codex-desktop.desktop" \

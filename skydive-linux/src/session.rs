@@ -8,7 +8,6 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -18,13 +17,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
-use gstreamer_video as gst_video;
 use gstreamer_webrtc as gst_webrtc;
 use serde_json::{Value, json};
 
 use crate::config::{self, Settings};
-use crate::model::{Cmd, Confirm, Phase, Shape, Shared};
-use crate::{auth, executor, portal};
+use crate::desktop::{self, InputKind, Refused, Share};
+use crate::model::{Cmd, Confirm, Phase, Shape, Shared, Step};
+use crate::{activity, auth, capture, executor};
 
 const SIGNALING_URL: &str = "https://chatgpt.com/realtime/sd";
 const CLIENT_VERSION: &str = "26.1213.1002518";
@@ -32,18 +31,38 @@ const CLIENT_VERSION: &str = "26.1213.1002518";
 const VIDEO_WIDTH: u32 = 1024;
 /// How long commands stay blocked after the user touched the machine.
 const QUIET_PERIOD: Duration = Duration::from_millis(700);
-/// Cursor travel, in video pixels, that counts as the user's hand.
-const USER_MOVE_THRESHOLD: f64 = 12.0;
-const CURSOR_PNG: &[u8] = include_bytes!("cursor.png");
+/// How long the desktop may take from granting the share to its first
+/// picture. `pipewiresrc` itself waits without a limit.
+const SCREEN_DEADLINE: Duration = Duration::from_secs(8);
+/// How long the server may take from the offer to an open data channel.
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(20);
 
 enum Event {
     OfferReady(String),
+    FirstFrame,
+    InputReady(Result<()>),
     ChannelOpen,
     Message(String),
     ChannelClosed,
-    /// The pointer moved and the executor did not move it.
-    UserPointer,
+    /// The user's hand is on the pointer or the keyboard.
+    UserActivity,
 }
+
+/// Why a session ended badly: the words for the status pill, and the cause
+/// for the log.
+struct Failure {
+    words: &'static str,
+    cause: anyhow::Error,
+}
+
+/// Name a failure in the user's words.
+fn failed(words: &'static str) -> impl FnOnce(anyhow::Error) -> Failure {
+    move |cause| Failure { words, cause }
+}
+
+const NO_CONVERSATION: &str = "The conversation ended";
+const NO_CONNECTION: &str = "Couldn’t connect to Skydive";
+const NO_SHARE: &str = "Couldn’t start screen sharing";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -67,38 +86,18 @@ fn video_size(monitor: (u32, u32)) -> (u32, u32) {
 }
 
 /// The text the model gets at the start of a session.
-pub fn context(
-    video: (u32, u32),
-    instructions: &str,
-    overlay_visible: bool,
-    windowed: bool,
-    view_only: bool,
-) -> String {
+pub fn context(video: (u32, u32), instructions: &str) -> String {
     let mut text = format!(
         "Screen {}×{}.\n\
-         This is a Linux desktop ({}); the keyboard profile is the Windows one: `win` is the Super key.\n",
+         This is a Linux desktop ({}); the keyboard profile is the Windows one: `win` is the Super key.\n\
+         Skydive's own surfaces are in the picture. The pills at the top centre of the screen are \
+         its controls for the user, not part of the desktop: a click on them fails with the code \
+         `{}`. Your drawings and the halo around the pointer are in the picture too; they do not take clicks.\n",
         video.0,
         video.1,
-        config::compositor()
+        config::compositor(),
+        executor::OWN_CONTROLS
     );
-    if overlay_visible {
-        text.push_str("Skydive's own overlay (your drawings, its status pill) may be visible in the picture.\n");
-    }
-    if view_only {
-        text.push_str(
-            "This desktop gives no control of the pointer and keyboard: clicks, drags, scrolling, \
-             keys and typing fail. You see the screen, talk and draw. Guide the user step by step \
-             with labels, boxes and lines and let them act; moving the pointer only moves a \
-             highlight the user sees, so use it to point at things.\n",
-        );
-    }
-    if windowed {
-        text.push_str(
-            "The window titled Skydive is this assistant's own control window: do not click it or \
-             type into it, and click the application you work in before you type. \
-             Drawings are shown to the user as a list in that window.\n",
-        );
-    }
     text.push_str("Default save folder: \"~/Documents/Skydive\"");
     let instructions = instructions.trim();
     if !instructions.is_empty() {
@@ -137,20 +136,24 @@ fn idle(cmds: Receiver<Cmd>, shared: Shared, settings: Arc<Mutex<Settings>>) {
             }
             _ => continue,
         };
-        {
+        let input = {
             let mut model = shared.lock().unwrap();
-            model.phase = Phase::Connecting;
+            let Ok(desktop) = model.desktop.clone() else {
+                continue;
+            };
+            model.phase = Phase::Starting(Step::Permission);
             model.title.clear();
             model.notice = None;
             model.touch();
-        }
-        let outcome = Live::run(request, &cmds, &shared, &settings);
+            desktop.input
+        };
+        let outcome = Live::run(request, &cmds, &shared, &settings, input);
         let mut model = shared.lock().unwrap();
         model.phase = match outcome {
             Ok(()) => Phase::Idle,
-            Err(err) => {
-                eprintln!("skydive: session failed: {err:#}");
-                Phase::Error(friendly(&err))
+            Err(failure) => {
+                eprintln!("skydive: {}: {:#}", failure.words, failure.cause);
+                Phase::Error(failure.words.to_string())
             }
         };
         model.voice = false;
@@ -159,30 +162,19 @@ fn idle(cmds: Receiver<Cmd>, shared: Shared, settings: Arc<Mutex<Settings>>) {
         model.confirm = None;
         model.safety_check = false;
         model.agent = None;
-        model.control = None;
+        model.monitor = None;
         // Drawings stay until the user clears them or hides Skydive.
         model.touch();
     }
 }
 
-/// A status line for a failure, in the words the macOS client uses.
-fn friendly(err: &anyhow::Error) -> String {
-    let text = format!("{err:#}");
-    if text.contains("not signed in") || text.contains("getAuthStatus") {
-        "Sign in to ChatGPT to continue".into()
-    } else if text.contains("declined") {
-        "Screen sharing was declined".into()
-    } else if text.contains("portal") || text.contains("Portal") {
-        "This desktop has no screen-sharing portal".into()
-    } else if text.contains("realtime/sd") {
-        "Couldn’t connect to Skydive".into()
-    } else if text.contains("H.264 encoder") {
-        "No hardware video encoder".into()
-    } else if text.contains("starting codex") {
-        "Couldn’t read your ChatGPT account".into()
-    } else {
-        "The conversation ended".into()
-    }
+/// How far the start of a session has come. Every stage but the last has a
+/// deadline: nothing below it gives up by itself.
+enum Stage {
+    Screen { deadline: Instant },
+    Input { deadline: Instant },
+    Connection { deadline: Instant },
+    Running,
 }
 
 struct Live<'a> {
@@ -194,6 +186,8 @@ struct Live<'a> {
     control: Arc<executor::Control>,
     jobs: Sender<executor::Job>,
     video: (u32, u32),
+    /// Video pixels per logical pixel of the shared monitor.
+    scale: f32,
     /// Commands held back while a safety check or a review is pending.
     held: VecDeque<executor::Job>,
     /// A review: the command to answer and the click to make on approval.
@@ -212,10 +206,9 @@ impl<'a> Live<'a> {
         cmds: &Receiver<Cmd>,
         shared: &'a Shared,
         settings: &Arc<Mutex<Settings>>,
-    ) -> Result<()> {
-        let dir = config::state_dir().join("sessions");
-        std::fs::create_dir_all(&dir)?;
-        let mut log = File::create(dir.join(format!("{}.jsonl", now_ms() / 1000)))?;
+        input: InputKind,
+    ) -> Result<(), Failure> {
+        let mut log = session_log().map_err(failed(NO_CONVERSATION))?;
         let (instructions, speed, voice) = {
             let settings = settings.lock().unwrap();
             (
@@ -225,59 +218,51 @@ impl<'a> Live<'a> {
             )
         };
 
-        let credentials = auth::credentials().context("getting ChatGPT credentials")?;
-        let embedded = std::env::var("SKYDIVE_CURSOR").is_ok_and(|v| v == "embedded")
-            || !cursor_metadata_supported();
-        let desktop = portal::open_any(if embedded {
-            portal::CursorMode::EMBEDDED
-        } else {
-            portal::CursorMode::METADATA
-        })?;
-        let (monitor, screen) = match &desktop {
-            portal::Desktop::Control(session) => (
-                session.size,
-                (session.pipewire_fd.as_raw_fd(), session.node_id),
-            ),
-            portal::Desktop::View(session) => (
-                session.size,
-                (session.pipewire_fd.as_raw_fd(), session.node_id),
-            ),
-        };
-        let view_only = matches!(desktop, portal::Desktop::View(_));
-        let video = video_size(monitor);
-        let overlay_hidden = std::env::var_os("NIRI_SOCKET").is_some()
-            || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        let credentials = auth::credentials()
+            .map_err(failed("Couldn’t read your ChatGPT account"))?
+            .ok_or_else(|| anyhow!("Codex is not signed in with ChatGPT"))
+            .map_err(failed("Sign in to ChatGPT to continue"))?;
+
+        // Permission: the user is reading the desktop's dialog, for as
+        // long as it takes.
+        let mut share = desktop::share(input, capture::reads_cursor_position()).map_err(
+            |refused| match refused {
+                Refused::Declined => failed("Screen sharing was declined")(anyhow!(
+                    "the portal dialog was dismissed"
+                )),
+                Refused::NoRemoteInteraction => failed("Turn on Allow Remote Interaction")(
+                    anyhow!("the desktop shared the screen without pointer and keyboard"),
+                ),
+                Refused::Failed(err) => failed(NO_SHARE)(err),
+            },
+        )?;
+        let video = video_size(share.monitor.size);
         {
             let mut model = shared.lock().unwrap();
             model.video = video;
-            model.monitor = monitor;
-            if view_only {
-                model.notify("Skydive can look and draw here, not click or type");
-            }
+            model.monitor = Some(share.monitor.clone());
+            model.phase = Phase::Starting(Step::Screen);
             model.touch();
         }
 
         let (tx, rx) = mpsc::channel::<Event>();
-        let control = executor::Control::new(speed);
-        shared.lock().unwrap().control = Some(control.clone());
-        let windowed = shared.lock().unwrap().windowed;
-        let (pipeline, rtc) =
-            build_pipeline(screen, video, !embedded && !view_only, &control, &tx)?;
-        pipeline.set_state(gst::State::Ready)?;
-        let channel = rtc
-            .emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
-                "create-data-channel",
-                &[
-                    &"",
-                    &gst::Structure::builder("config")
-                        .field("negotiated", true)
-                        .field("id", 0i32)
-                        .field("ordered", true)
-                        .build(),
-                ],
-            )
-            .ok_or_else(|| anyhow!("webrtcbin refused the data channel"))?;
-        {
+        let control = executor::Control::new(speed, video);
+        let (pipeline, rtc) = build_pipeline(&share, video, &control, &tx)?;
+        let channel = (|| -> Result<_> {
+            pipeline.set_state(gst::State::Ready)?;
+            let channel = rtc
+                .emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
+                    "create-data-channel",
+                    &[
+                        &"",
+                        &gst::Structure::builder("config")
+                            .field("negotiated", true)
+                            .field("id", 0i32)
+                            .field("ordered", true)
+                            .build(),
+                    ],
+                )
+                .ok_or_else(|| anyhow!("webrtcbin refused the data channel"))?;
             let tx1 = tx.clone();
             channel.connect_on_open(move |_| {
                 let _ = tx1.send(Event::ChannelOpen);
@@ -292,42 +277,34 @@ impl<'a> Live<'a> {
             channel.connect_on_close(move |_| {
                 let _ = tx3.send(Event::ChannelClosed);
             });
-        }
-        connect_offer(&rtc, tx.clone());
-        pipeline.set_state(gst::State::Playing)?;
-        send_only_video(&rtc);
+            connect_offer(&rtc, tx.clone());
+            pipeline.set_state(gst::State::Playing)?;
+            send_only_video(&rtc);
+            Ok(channel)
+        })()
+        .map_err(failed(NO_SHARE))?;
 
         let (jobs, job_rx) = mpsc::channel::<executor::Job>();
         let (report_tx, reports) = mpsc::channel::<executor::Report>();
-        {
-            let control = control.clone();
-            match &desktop {
-                portal::Desktop::Control(session) => {
-                    let eis_fd = session.eis_fd.try_clone()?;
-                    let paster = session.paster();
-                    std::thread::spawn(move || {
-                        if let Err(err) =
-                            executor::run(eis_fd, paster, video, control, job_rx, report_tx)
-                        {
-                            eprintln!("skydive: executor stopped: {err:#}");
-                        }
-                    });
-                }
-                portal::Desktop::View(_) => {
-                    std::thread::spawn(move || executor::run_view(control, job_rx, report_tx));
-                }
-            }
-        }
+        // The executor starts once there is a picture.
+        let mut executor = Some((
+            share.access.take().expect("a fresh share"),
+            job_rx,
+            report_tx,
+        ));
 
         let mut live = Live {
             shared,
             channel,
             pipeline: pipeline.clone(),
-            log: log.try_clone()?,
+            log: log
+                .try_clone()
+                .map_err(|err| failed(NO_CONVERSATION)(err.into()))?,
             started: Instant::now(),
-            control,
+            control: control.clone(),
             jobs,
             video,
+            scale: video.0 as f32 / share.monitor.size.0.max(1) as f32,
             held: VecDeque::new(),
             review: None,
             quiet_until: None,
@@ -342,8 +319,12 @@ impl<'a> Live<'a> {
         }
 
         let bus = pipeline.bus().unwrap();
-        let mut opened = false;
-        let result = (|| -> Result<()> {
+        let mut stage = Stage::Screen {
+            deadline: Instant::now() + SCREEN_DEADLINE,
+        };
+        let (mut first_frame, mut input_ready, mut offer, mut opened) = (false, None, None, false);
+        let mut hand_watch = None;
+        let result = (|| -> Result<(), Failure> {
             loop {
                 while let Some(message) = bus.pop() {
                     match message.view() {
@@ -352,48 +333,31 @@ impl<'a> Live<'a> {
                                 // The server tears SCTP down right after session.closed.
                                 return Ok(());
                             }
-                            bail!("pipeline error: {} ({:?})", err.error(), err.debug());
+                            let cause =
+                                anyhow!("pipeline error: {} ({:?})", err.error(), err.debug());
+                            return Err(failed(match stage {
+                                Stage::Running => NO_CONVERSATION,
+                                _ => NO_SHARE,
+                            })(cause));
                         }
                         gst::MessageView::Element(element) => live.level(element),
                         _ => {}
                     }
                 }
                 match rx.recv_timeout(Duration::from_millis(30)) {
-                    Ok(Event::OfferReady(sdp)) => {
-                        writeln!(log, "{}", json!({ "dir": "offer", "sdp": sdp }))?;
-                        let body = offer_body(
-                            &sdp,
-                            video,
-                            &context(
-                                video,
-                                &instructions,
-                                !overlay_hidden && !windowed,
-                                windowed,
-                                view_only,
-                            ),
-                        );
-                        let answer = signal(&credentials, &body, &mut log)?;
-                        let sdp = gst_sdp::SDPMessage::parse_buffer(answer.as_bytes())
-                            .map_err(|_| anyhow!("realtime/sd: the answer is not valid SDP"))?;
-                        let answer = gst_webrtc::WebRTCSessionDescription::new(
-                            gst_webrtc::WebRTCSDPType::Answer,
-                            sdp,
-                        );
-                        rtc.emit_by_name::<()>(
-                            "set-remote-description",
-                            &[&answer, &None::<gst::Promise>],
-                        );
-                    }
+                    Ok(Event::OfferReady(sdp)) => offer = Some(sdp),
+                    Ok(Event::FirstFrame) => first_frame = true,
+                    Ok(Event::InputReady(ready)) => input_ready = Some(ready),
                     Ok(Event::ChannelOpen) => opened = true,
                     Ok(Event::Message(text)) => {
-                        if live.message(&text)? {
+                        if live.message(&text).map_err(failed(NO_CONNECTION))? {
                             return Ok(());
                         }
                     }
                     Ok(Event::ChannelClosed) => return Ok(()),
-                    Ok(Event::UserPointer) => live.user_activity(),
+                    Ok(Event::UserActivity) => live.user_activity(),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(err) => bail!("event channel: {err}"),
+                    Err(err) => return Err(failed(NO_CONVERSATION)(err.into())),
                 }
                 while let Ok(report) = reports.try_recv() {
                     // The click of an approved review has no command of its own.
@@ -425,10 +389,112 @@ impl<'a> Live<'a> {
                         }
                     }
                 }
-                live.tick();
-                if !opened && live.started.elapsed() > Duration::from_secs(20) {
-                    bail!("realtime/sd: the data channel did not open");
+                // The desktop took the share back: its own indicator, a
+                // restarted portal.
+                if share.closed.try_recv().is_ok() && live.closing.is_none() {
+                    return Err(failed("Screen sharing was stopped")(anyhow!(
+                        "the portal session was closed"
+                    )));
                 }
+                let now = Instant::now();
+                match stage {
+                    // Stopped before there was a conversation to close.
+                    Stage::Screen { .. } | Stage::Input { .. } | Stage::Connection { .. }
+                        if live.closing.is_some() && !opened =>
+                    {
+                        return Ok(());
+                    }
+                    Stage::Screen { .. } if first_frame => {
+                        let (access, job_rx, report_tx) = executor.take().expect("one executor");
+                        let (monitor, control, ready) =
+                            (share.monitor.clone(), control.clone(), tx.clone());
+                        std::thread::Builder::new()
+                            .name("skydive-executor".into())
+                            .spawn(move || {
+                                executor::run(
+                                    access,
+                                    monitor,
+                                    video,
+                                    control,
+                                    job_rx,
+                                    report_tx,
+                                    move |result| {
+                                        let _ = ready.send(Event::InputReady(result));
+                                    },
+                                )
+                            })
+                            .map_err(|err| failed(NO_CONVERSATION)(err.into()))?;
+                        stage = Stage::Input {
+                            // The backend has the deadline; this one is for
+                            // a backend that hangs.
+                            deadline: now + executor::INPUT_DEADLINE + Duration::from_secs(2),
+                        };
+                        live.step(Step::Input);
+                    }
+                    Stage::Screen { deadline } if now > deadline => {
+                        return Err(failed(
+                            "The desktop granted screen sharing but sent no picture",
+                        )(anyhow!(
+                            "no frame from the screen share in {} s",
+                            SCREEN_DEADLINE.as_secs()
+                        )));
+                    }
+                    Stage::Input { deadline } => match input_ready.take() {
+                        Some(Ok(())) => {
+                            let activity = tx.clone();
+                            hand_watch = activity::watch(control.clone(), move || {
+                                let _ = activity.send(Event::UserActivity);
+                            });
+                            stage = Stage::Connection {
+                                deadline: now + CONNECTION_DEADLINE,
+                            };
+                            live.step(Step::Connection);
+                        }
+                        Some(Err(err)) => {
+                            return Err(failed("Couldn’t take control of pointer and keyboard")(
+                                err,
+                            ));
+                        }
+                        None if now > deadline => {
+                            return Err(failed("Couldn’t take control of pointer and keyboard")(
+                                anyhow!("the input backend did not answer"),
+                            ));
+                        }
+                        None => {}
+                    },
+                    // The server hears of the session only now, with a
+                    // picture and a hand to offer.
+                    Stage::Connection { .. } if offer.is_some() => {
+                        let sdp = offer.take().unwrap();
+                        let answer = (|| -> Result<_> {
+                            writeln!(log, "{}", json!({ "dir": "offer", "sdp": sdp }))?;
+                            let body = offer_body(&sdp, &context(video, &instructions));
+                            let answer = signal(&credentials, &body, &mut log)?;
+                            let sdp = gst_sdp::SDPMessage::parse_buffer(answer.as_bytes())
+                                .map_err(|_| anyhow!("realtime/sd: the answer is not valid SDP"))?;
+                            Ok(gst_webrtc::WebRTCSessionDescription::new(
+                                gst_webrtc::WebRTCSDPType::Answer,
+                                sdp,
+                            ))
+                        })()
+                        .map_err(failed(NO_CONNECTION))?;
+                        rtc.emit_by_name::<()>(
+                            "set-remote-description",
+                            &[&answer, &None::<gst::Promise>],
+                        );
+                        stage = Stage::Connection {
+                            deadline: Instant::now() + CONNECTION_DEADLINE,
+                        };
+                    }
+                    Stage::Connection { .. } if opened => stage = Stage::Running,
+                    Stage::Connection { deadline } if now > deadline => {
+                        return Err(failed(NO_CONNECTION)(anyhow!(
+                            "realtime/sd: the data channel did not open"
+                        )));
+                    }
+                    _ => {}
+                }
+                live.tick();
                 if let Some(since) = live.closing
                     && since.elapsed() > Duration::from_millis(1500)
                 {
@@ -437,13 +503,23 @@ impl<'a> Live<'a> {
             }
         })();
 
+        drop(hand_watch);
         live.control.interrupt.store(true, Ordering::Relaxed);
         drop(live);
         pipeline.send_event(gst::event::Eos::new());
         std::thread::sleep(Duration::from_millis(200));
         let _ = pipeline.set_state(gst::State::Null);
-        drop(desktop);
+        drop(share);
         result
+    }
+
+    /// The start of the session reached its next step.
+    fn step(&mut self, step: Step) {
+        let mut model = self.shared.lock().unwrap();
+        if matches!(model.phase, Phase::Starting(_)) {
+            model.phase = Phase::Starting(step);
+            model.touch();
+        }
     }
 
     fn send(&mut self, message: Value) {
@@ -509,6 +585,13 @@ impl<'a> Live<'a> {
     fn tick(&mut self) {
         let (focused, open, phase) = {
             let model = self.shared.lock().unwrap();
+            self.control.set_own_surfaces(
+                model
+                    .pills
+                    .iter()
+                    .map(|pill| pill.scaled(self.scale))
+                    .collect(),
+            );
             (model.focused, model.open, model.phase.clone())
         };
         // Typing into the composer is the user's hand too: the model's keys
@@ -837,27 +920,6 @@ impl<'a> Live<'a> {
     }
 }
 
-/// `pipewiresrc` passes the cursor position on from PipeWire 1.6 (seen
-/// working in 1.6.12; 1.4 has no such code). Older plugins get the cursor
-/// drawn by the compositor, and no pointer watch.
-fn cursor_metadata_supported() -> bool {
-    let Some(plugin) = gst::Registry::get().find_plugin("pipewire") else {
-        return false;
-    };
-    let version = plugin.version();
-    let mut parts = version
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0));
-    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    let supported = (major, minor) >= (1, 6);
-    if !supported {
-        eprintln!(
-            "skydive: PipeWire plugin {version} reports no pointer position; the pointer watch is off"
-        );
-    }
-    supported
-}
-
 /// A short tone when voice turns on (rising) or off (falling).
 fn cue(on: bool) {
     if std::env::var_os("SKYDIVE_NO_SOUND").is_some() {
@@ -933,12 +995,11 @@ fn audio_sink() -> String {
 }
 
 fn build_pipeline(
-    (fd, node): (i32, u32),
-    (vw, vh): (u32, u32),
-    draw_cursor: bool,
+    share: &Share,
+    video: (u32, u32),
     control: &Arc<executor::Control>,
     events: &Sender<Event>,
-) -> Result<(gst::Pipeline, gst::Element)> {
+) -> Result<(gst::Pipeline, gst::Element), Failure> {
     // The server's decoder takes NVENC's stream. x264enc drew a keyframe
     // request every second and no model turn, so software encoding is not
     // offered; VA-API is the choice for Intel and AMD.
@@ -950,28 +1011,13 @@ fn build_pipeline(
         Err(_) if gst::ElementFactory::find("vah264enc").is_some() => {
             "video/x-raw,format=NV12 ! vah264enc key-int-max=60 b-frames=0 target-usage=7".into()
         }
-        Err(_) => bail!("no hardware H.264 encoder: GStreamer has neither nvh264enc nor vah264enc"),
+        Err(_) => {
+            return Err(failed("No hardware video encoder")(anyhow!(
+                "GStreamer has neither nvh264enc nor vah264enc"
+            )));
+        }
     };
-    let cursor = if draw_cursor {
-        let path = config::runtime_dir().join("cursor.png");
-        std::fs::create_dir_all(config::runtime_dir())?;
-        std::fs::write(&path, CURSOR_PNG)?;
-        format!(
-            "! videoconvert ! gdkpixbufoverlay name=cursor location={} offset-x=-100 offset-y=-100 ",
-            path.display()
-        )
-    } else {
-        String::new()
-    };
-    // SKYDIVE_TAP=DIR: one JPEG a second of the video the model gets.
-    let tap = match std::env::var("SKYDIVE_TAP") {
-        Ok(dir) => format!(
-            "! tee name=tap tap. ! queue leaky=downstream max-size-buffers=1 ! videorate \
-             ! video/x-raw,framerate=1/1 ! videoconvert ! jpegenc ! multifilesink location={dir}/frame-%03d.jpg \
-             tap. ! queue "
-        ),
-        Err(_) => String::new(),
-    };
+    let screen = capture::branch(share, video).map_err(failed(NO_SHARE))?;
     let abs_capture_time = crate::abs_capture_time::URI;
     let description = format!(
         "webrtcbin name=rtc bundle-policy=max-bundle \
@@ -979,30 +1025,23 @@ fn build_pipeline(
          audiomixer name=mix ! audioconvert ! audioresample \
            ! audio/x-raw,rate=48000,channels=2 ! opusenc ! rtpopuspay pt=111 \
            ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111 ! rtc. \
-         pipewiresrc name=capture fd={fd} path={node} do-timestamp=true keepalive-time=100 \
-           ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! videoscale \
-           ! video/x-raw,width={vw},height={vh} ! videorate ! video/x-raw,framerate=30/1 {cursor}{tap}\
-           ! videoconvert ! {encoder} \
+         {screen} ! videoconvert ! {encoder} \
            ! video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 pt=102 aggregate-mode=zero-latency \
            ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000,packetization-mode=(string)1,extmap-1=(string){abs_capture_time} \
            ! rtc."
     );
-    let pipeline = gst::parse::launch(&description)?
+    let pipeline = gst::parse::launch(&description)
+        .map_err(|err| failed(NO_SHARE)(err.into()))?
         .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("not a pipeline"))?;
+        .map_err(|_| failed(NO_SHARE)(anyhow!("not a pipeline")))?;
     let rtc = pipeline.by_name("rtc").unwrap();
-    let capture = pipeline.by_name("capture").unwrap();
-    let capture_pad = capture.static_pad("src").unwrap();
-    crate::abs_capture_time::stamp_captures(&capture_pad);
-    if draw_cursor {
-        watch_cursor(
-            &capture_pad,
-            pipeline.by_name("cursor"),
-            vw,
-            control.clone(),
-            events.clone(),
-        );
-    }
+    let events = Mutex::new(events.clone());
+    capture::watch(&pipeline, share, video.0, control.clone(), move |signal| {
+        let _ = events.lock().unwrap().send(match signal {
+            capture::Signal::FirstFrame => Event::FirstFrame,
+            capture::Signal::UserPointer => Event::UserActivity,
+        });
+    });
 
     // The model's voice, when it has one.
     let sink = audio_sink();
@@ -1034,81 +1073,13 @@ fn build_pipeline(
     Ok((pipeline, rtc))
 }
 
-/// Follow the cursor position the compositor attaches to every frame:
-/// draw the pointer into the video, and notice when it moves without the
-/// executor having moved it.
-fn watch_cursor(
-    pad: &gst::Pad,
-    overlay: Option<gst::Element>,
-    video_width: u32,
-    control: Arc<executor::Control>,
-    events: Sender<Event>,
-) {
-    struct Watch {
-        settled: Option<(f64, f64)>,
-        reported: Instant,
-        seen: bool,
-    }
-    let watch = Mutex::new(Watch {
-        settled: None,
-        reported: Instant::now(),
-        seen: false,
-    });
-    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let Some(buffer) = info.buffer() else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let Some(rect) = buffer
-            .iter_meta::<gst_video::VideoRegionOfInterestMeta>()
-            .find(|meta| meta.roi_type() == "cursor")
-            .map(|meta| meta.rect())
-        else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let stream_width = pad
-            .current_caps()
-            .and_then(|caps| caps.structure(0).and_then(|s| s.get::<i32>("width").ok()))
-            .unwrap_or(video_width as i32)
-            .max(1) as f64;
-        // In video pixels, like everything the executor works in.
-        let scale = video_width as f64 / stream_width;
-        let (x, y) = (rect.0 as f64 * scale, rect.1 as f64 * scale);
-        if let Some(overlay) = &overlay {
-            // The arrow's tip is at 2,2 of the picture.
-            overlay.set_property("offset-x", x.round() as i32 - 2);
-            overlay.set_property("offset-y", y.round() as i32 - 2);
-        }
-        let far = |a: (f64, f64)| ((x - a.0).powi(2) + (y - a.1).powi(2)).sqrt();
-        let mut watch = watch.lock().unwrap();
-        if !watch.seen {
-            watch.seen = true;
-            eprintln!("skydive: the compositor reports the pointer position");
-        }
-        // The agent is moving it, or it rests where the agent left it
-        // (frames lag behind the executor).
-        let agent_recent =
-            control.last_pointer_action.lock().unwrap().elapsed() < Duration::from_millis(400);
-        let agent_left_it = control.put_pointer_near(x, y, USER_MOVE_THRESHOLD);
-        match watch.settled {
-            Some(settled) if !agent_recent && !agent_left_it => {
-                let moved = far(settled);
-                if moved > USER_MOVE_THRESHOLD {
-                    watch.settled = Some((x, y));
-                    if std::env::var_os("SKYDIVE_DEBUG").is_some() {
-                        eprintln!(
-                            "skydive: the user moved the pointer {moved:.0} px to {x:.0},{y:.0}"
-                        );
-                    }
-                    if watch.reported.elapsed() > Duration::from_millis(150) {
-                        watch.reported = Instant::now();
-                        let _ = events.send(Event::UserPointer);
-                    }
-                }
-            }
-            _ => watch.settled = Some((x, y)),
-        }
-        gst::PadProbeReturn::Ok
-    });
+/// The session's record of what went over the data channel.
+fn session_log() -> Result<File> {
+    let dir = config::state_dir().join("sessions");
+    std::fs::create_dir_all(&dir)?;
+    Ok(File::create(
+        dir.join(format!("{}.jsonl", now_ms() / 1000)),
+    )?)
 }
 
 /// Offer once negotiation is needed; hand it over after ICE gathering (no
@@ -1168,7 +1139,7 @@ fn send_only_video(rtc: &gst::Element) {
     }
 }
 
-fn offer_body(offer: &str, _video: (u32, u32), context: &str) -> Value {
+fn offer_body(offer: &str, context: &str) -> Value {
     json!({
         "session": {
             "type": "skydive",
@@ -1230,18 +1201,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_carries_custom_instructions_the_macos_way() {
-        let text = context(
-            (1024, 640),
-            "  Mod+T opens a terminal.\n",
-            false,
-            false,
-            false,
-        );
+    fn context_names_skydives_surfaces_and_carries_custom_instructions() {
+        let text = context((1024, 640), "  Mod+T opens a terminal.\n");
         assert!(text.starts_with("Screen 1024×640.\n"));
+        assert!(text.contains("pills at the top centre"));
         assert!(text.ends_with("User's custom instructions:\nMod+T opens a terminal."));
-        assert!(!context((1024, 640), "  ", true, false, false).contains("custom instructions"));
-        assert!(context((1024, 640), "", true, false, false).contains("overlay"));
+        assert!(!context((1024, 640), "  ").contains("custom instructions"));
     }
 
     #[test]

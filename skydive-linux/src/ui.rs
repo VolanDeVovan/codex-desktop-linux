@@ -1,52 +1,41 @@
-//! Skydive's surfaces.
+//! Skydive's surfaces: a click-through overlay for the model's drawings
+//! and the agent's pointer, the composer pill at the top centre (the
+//! blossom in voice mode) and the status pill under it.
 //!
-//! On compositors with layer-shell: a click-through overlay for the model's
-//! drawings and the agent's pointer, the composer pill at the top centre
-//! (or the blossom in voice mode) and the status pill under it. Without
-//! layer-shell (GNOME): one regular window with the composer, the status
-//! and the model's labels.
+//! The views are the same everywhere. What they are shown in depends on
+//! the desktop: layer-shell surfaces where the compositor has them, X11
+//! windows under XWayland where it does not (GNOME).
 
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Bounds, Context, Corners, FocusHandle, FontWeight,
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, Corners, DisplayId, FocusHandle, FontWeight,
     KeyDownEvent, LineCap, LineJoin, MouseButton, PathBuilder, PathStyle, Pixels, Point, Rgba,
-    SharedString, Size, StrokeOptions, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, canvas, div, fill, layer_shell::*, point, prelude::*,
-    px, rgba, size,
+    SharedString, StrokeOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowKind, WindowOptions, canvas, div, fill, layer_shell::*, point,
+    prelude::*, px, rgba, size,
 };
-use gpui_platform::application;
 
 use crate::control::Hub;
-use crate::model::{Cmd, Phase, Shape, ShapeKind};
+use crate::desktop::{Monitor, SurfaceKind};
+use crate::model::{Cmd, Phase, Rect, Shape, ShapeKind};
+use crate::x11::{Area, X11};
 
 const TOP_OFFSET: f32 = 12.0;
 const COMPOSER_HEIGHT: f32 = 52.0;
 const COMPACT_HEIGHT: f32 = 40.0;
 const BLOSSOM_SIZE: f32 = 84.0;
 const STATUS_HEIGHT: f32 = 32.0;
-const WINDOW_WIDTH: f32 = 460.0;
-const WINDOW_PADDING: f32 = 14.0;
-const WINDOW_GAP: f32 = 10.0;
-const WINDOW_LABELS: usize = 6;
 const FRAME: Duration = Duration::from_millis(33);
 
-/// Compositors known to blur behind surfaces that ask for it.
-fn blur_available() -> bool {
-    match std::env::var("SKYDIVE_BLUR").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => {
-            std::env::var_os("NIRI_SOCKET").is_some()
-                || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-                || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("KDE"))
-        }
-    }
-}
+/// The compositor blurs behind the pills, so they can be glass.
+static BLUR: AtomicBool = AtomicBool::new(false);
 
 fn glass() -> Rgba {
-    if blur_available() {
+    if BLUR.load(Ordering::Relaxed) {
         rgba(0x1c2036a0)
     } else {
         rgba(0x1c2036f0)
@@ -229,8 +218,6 @@ enum ComposerKind {
     Passive,
     /// Voice mode.
     Blossom,
-    /// The regular window of desktops without layer-shell.
-    Window,
 }
 
 struct Composer {
@@ -275,12 +262,6 @@ impl Composer {
     }
 
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        // A regular window keeps the keyboard while the agent works: keys
-        // the agent presses are not the user's request.
-        let agent = self.hub.shared.lock().unwrap().control.clone();
-        if agent.is_some_and(|control| control.agent_typing()) {
-            return;
-        }
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
         let command = mods.control || mods.platform || mods.alt;
@@ -298,10 +279,7 @@ impl Composer {
                 let again = self
                     .last_escape
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-                let working = {
-                    let model = self.hub.shared.lock().unwrap();
-                    matches!(model.phase, Phase::Working | Phase::Connecting)
-                };
+                let working = self.hub.shared.lock().unwrap().busy();
                 if !self.draft.is_empty() {
                     self.draft.clear();
                     self.cursor = 0;
@@ -315,8 +293,6 @@ impl Composer {
                         .lock()
                         .unwrap()
                         .notify("Press Esc again to stop");
-                } else if self.kind == ComposerKind::Window {
-                    self.hub.hide();
                 } else {
                     self.hub.unfocus();
                 }
@@ -394,7 +370,7 @@ impl Composer {
     }
 
     fn field(&self, cx: &mut Context<Self>, size: f32) -> impl IntoElement + use<> {
-        let focused = matches!(self.kind, ComposerKind::Focused | ComposerKind::Window);
+        let focused = self.kind == ComposerKind::Focused;
         let before: String = self.draft[..self.cursor].iter().collect();
         let after: String = self.draft[self.cursor..].iter().collect();
         let blink = (self.born.elapsed().as_millis() / 530).is_multiple_of(2);
@@ -478,22 +454,11 @@ fn text_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoE
 
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (working, voice, level, status, labels) = {
+        let (working, voice, level) = {
             let model = self.hub.shared.lock().unwrap();
-            (
-                matches!(model.phase, Phase::Working | Phase::Connecting),
-                model.voice,
-                model.mic_level,
-                model.status(),
-                model
-                    .shapes
-                    .iter()
-                    .filter(|shape| shape.kind == ShapeKind::Label)
-                    .map(|shape| shape.text.clone())
-                    .collect::<Vec<_>>(),
-            )
+            (model.busy(), model.voice, model.mic_level)
         };
-        if matches!(self.kind, ComposerKind::Focused | ComposerKind::Window) {
+        if self.kind == ComposerKind::Focused {
             window.focus(&self.focus, cx);
         }
         let hub = self.hub.clone();
@@ -547,74 +512,13 @@ impl Render for Composer {
                 )
             });
 
-        let root = div()
+        div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key(event, cx)))
-            .size_full();
-        if self.kind != ComposerKind::Window {
-            return root.child(pill).into_any_element();
-        }
-        // The regular window: composer, status, the model's labels.
-        let hub_clear = hub.clone();
-        // No layer-shell means no say in where the window sits or what it
-        // covers, so it stays as small as what it shows.
-        let wanted = size(px(WINDOW_WIDTH), px(window_height(&labels)));
-        if window.viewport_size() != wanted {
-            window.resize(wanted);
-        }
-        root.bg(rgba(0x171a2cff))
-            // No title bar on GNOME: the window moves by its background.
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .p(px(WINDOW_PADDING))
-            .flex()
-            .flex_col()
-            .gap(px(WINDOW_GAP))
+            .size_full()
             .child(pill)
-            .child(
-                div()
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .text_color(rgba(0xc9d2ffff))
-                    .child(SharedString::from(status.unwrap_or_else(|| {
-                        "Type a request, or turn on the microphone.".into()
-                    })))
-                    .when(!labels.is_empty(), |row| {
-                        row.child(text_button("Clear", move || {
-                            hub_clear.send(Cmd::ClearDrawings)
-                        }))
-                    }),
-            )
-            .children(labels.into_iter().rev().take(WINDOW_LABELS).map(|text| {
-                div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(10.))
-                    .bg(rgba(0xffffff14))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(rgba(TEXT))
-                    .child(SharedString::from(text))
-            }))
             .into_any_element()
     }
-}
-
-/// Height of the regular window for the labels it lists: the composer, the
-/// status line and one row per label, wrapped lines counted by length.
-fn window_height(labels: &[String]) -> f32 {
-    let rows: f32 = labels
-        .iter()
-        .rev()
-        .take(WINDOW_LABELS)
-        .map(|text| {
-            let lines = text.chars().count().div_ceil(52).max(1) as f32;
-            WINDOW_GAP + 12.0 + lines * 20.0
-        })
-        .sum();
-    WINDOW_PADDING * 2.0 + COMPOSER_HEIGHT + WINDOW_GAP + 22.0 + rows
 }
 
 /// The voice indicator: six petals that swell with the microphone level,
@@ -721,7 +625,7 @@ impl Render for Status {
                 clear: false,
             });
             (
-                model.phase == Phase::Working || model.phase == Phase::Connecting,
+                model.busy(),
                 model.voice && model.live(),
                 line.review,
                 line.clear,
@@ -785,124 +689,385 @@ impl Render for Status {
 
 // --------------------------------------------------------------- surfaces
 
-fn layer_window(
-    namespace: &str,
-    anchor: Anchor,
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Role {
+    Overlay,
+    Composer(ComposerKind),
+    Status,
+}
+
+/// A pill's place: centred at the top of its monitor, in logical pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Spot {
+    width: f32,
+    height: f32,
     top: f32,
-    keyboard: KeyboardInteractivity,
-    size: Size<Pixels>,
-    background: WindowBackgroundAppearance,
-) -> WindowOptions {
-    WindowOptions {
-        titlebar: None,
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(0.), px(0.)),
-            size,
-        })),
-        app_id: Some(crate::config::APP_ID.to_string()),
-        window_background: background,
-        kind: WindowKind::LayerShell(LayerShellOptions {
-            namespace: namespace.to_string(),
-            layer: Layer::Overlay,
-            anchor,
-            margin: Some((px(top), px(0.), px(0.), px(0.))),
-            exclusive_zone: Some(px(-1.)),
-            keyboard_interactivity: keyboard,
-            ..Default::default()
-        }),
-        ..Default::default()
+}
+
+impl Spot {
+    fn of(kind: ComposerKind) -> Self {
+        let (width, height) = match kind {
+            ComposerKind::Focused => (560.0, COMPOSER_HEIGHT),
+            ComposerKind::Passive => (250.0, COMPACT_HEIGHT),
+            ComposerKind::Blossom => (BLOSSOM_SIZE, BLOSSOM_SIZE),
+        };
+        Spot {
+            width,
+            height,
+            top: TOP_OFFSET,
+        }
+    }
+
+    /// The pill's rectangle on a monitor that wide.
+    fn on(&self, monitor_width: f32) -> Rect {
+        Rect {
+            x: (monitor_width - self.width) / 2.0,
+            y: self.top,
+            width: self.width,
+            height: self.height,
+        }
     }
 }
 
-fn pill_background() -> WindowBackgroundAppearance {
-    if blur_available() {
-        WindowBackgroundAppearance::Blurred
-    } else {
-        WindowBackgroundAppearance::Transparent
-    }
+/// Where the surfaces go: the shared monitor while a session runs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Target {
+    /// A Wayland output; None leaves the choice to the compositor.
+    Output(Option<DisplayId>),
+    /// A monitor of the X screen, in its pixels.
+    Area(Area),
 }
 
-#[derive(Default)]
+struct Placement {
+    target: Target,
+    /// Logical width of the shared monitor, when the surfaces are on it.
+    shared_width: Option<f32>,
+}
+
+/// What the surfaces are made of on this desktop.
+enum Shell {
+    Layer,
+    X11(Rc<X11>),
+}
+
+struct Surface {
+    handle: AnyWindowHandle,
+    /// The X11 window, on that shell.
+    xid: Option<u32>,
+    spot: Spot,
+}
+
 struct Surfaces {
-    /// None until the first surface shows whether layer-shell exists.
-    layer_shell: Option<bool>,
-    overlay: Option<AnyWindowHandle>,
-    composer: Option<(ComposerKind, AnyWindowHandle)>,
-    status: Option<(f32, f32, AnyWindowHandle)>,
+    shell: Shell,
+    target: Target,
+    overlay: Option<Surface>,
+    composer: Option<(ComposerKind, Surface)>,
+    status: Option<Surface>,
     generation: u64,
 }
 
-fn close(handle: AnyWindowHandle, cx: &mut AsyncApp) {
-    let _ = handle.update(cx, |_, window, _| window.remove_window());
+fn xid(window: &Window) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        RawWindowHandle::Xlib(handle) => Some(handle.window as u32),
+        _ => None,
+    }
+}
+
+/// The Wayland output a session shares: by connector name, then by place,
+/// then by being the only one of its size.
+fn shared_output(monitor: &Monitor, cx: &App) -> Option<DisplayId> {
+    let displays = cx.displays();
+    let named = monitor.mapping_id.as_ref().and_then(|name| {
+        let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes());
+        displays
+            .iter()
+            .find(|display| display.uuid().is_ok_and(|other| other == uuid))
+    });
+    let placed = || {
+        let (x, y) = monitor.position?;
+        displays
+            .iter()
+            .find(|display| display.bounds().origin == point(px(x as f32), px(y as f32)))
+    };
+    let sized = || {
+        let wanted = size(px(monitor.size.0 as f32), px(monitor.size.1 as f32));
+        let mut same = displays
+            .iter()
+            .filter(|display| display.bounds().size == wanted);
+        match (same.next(), same.next()) {
+            (Some(display), None) => Some(display),
+            _ => None,
+        }
+    };
+    let only = || (displays.len() == 1).then(|| &displays[0]);
+    named
+        .or_else(placed)
+        .or_else(sized)
+        .or_else(only)
+        .map(|display| display.id())
+}
+
+impl Shell {
+    fn placement(&self, shared: Option<&Monitor>, cx: &App) -> Placement {
+        match self {
+            Shell::Layer => {
+                let output = shared.and_then(|monitor| shared_output(monitor, cx));
+                Placement {
+                    target: Target::Output(output),
+                    shared_width: shared
+                        .filter(|_| output.is_some())
+                        .map(|monitor| monitor.size.0 as f32),
+                }
+            }
+            Shell::X11(x11) => {
+                let (area, is_shared) = x11.monitor(shared).unwrap_or((
+                    Area {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    false,
+                ));
+                Placement {
+                    target: Target::Area(area),
+                    shared_width: shared
+                        .filter(|_| is_shared)
+                        .map(|monitor| monitor.size.0 as f32),
+                }
+            }
+        }
+    }
+
+    /// The pill's or, without a spot, the whole monitor's part of the X
+    /// screen, for a window of that scale.
+    fn area(target: Area, spot: Option<Spot>, scale: f32) -> Area {
+        match spot {
+            None => target,
+            Some(spot) => {
+                let width = (spot.width * scale).round() as u32;
+                Area {
+                    x: target.x + (target.width as i32 - width as i32) / 2,
+                    y: target.y + (spot.top * scale).round() as i32,
+                    width,
+                    height: (spot.height * scale).round() as u32,
+                }
+            }
+        }
+    }
+
+    fn options(&self, role: Role, spot: Option<Spot>, target: Target) -> WindowOptions {
+        let extent = spot.map_or(size(px(0.), px(0.)), |spot| {
+            size(px(spot.width), px(spot.height))
+        });
+        let glass = role != Role::Overlay
+            && role != Role::Composer(ComposerKind::Blossom)
+            && BLUR.load(Ordering::Relaxed);
+        let common = WindowOptions {
+            titlebar: None,
+            app_id: Some(crate::config::APP_ID.to_string()),
+            window_background: if glass {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Transparent
+            },
+            ..Default::default()
+        };
+        match (self, target) {
+            (Shell::X11(_), Target::Area(monitor)) => {
+                // The focused composer is a window like any other, so that
+                // it gets the keyboard. Everything else is override-redirect:
+                // above every window, and never given the keyboard, which
+                // stays with the application the agent types into.
+                let managed = role == Role::Composer(ComposerKind::Focused);
+                let area = Self::area(monitor, spot, 1.0);
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(area.x as f32), px(area.y as f32)),
+                        size: size(px(area.width as f32), px(area.height as f32)),
+                    })),
+                    kind: if managed {
+                        WindowKind::Normal
+                    } else {
+                        WindowKind::PopUp
+                    },
+                    focus: managed,
+                    is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    window_decorations: Some(WindowDecorations::Client),
+                    ..common
+                }
+            }
+            (_, target) => {
+                let (namespace, anchor, keyboard) = match role {
+                    Role::Overlay => (
+                        "skydive-overlay",
+                        Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                        KeyboardInteractivity::None,
+                    ),
+                    Role::Composer(ComposerKind::Focused) => (
+                        "skydive-composer",
+                        Anchor::TOP,
+                        KeyboardInteractivity::Exclusive,
+                    ),
+                    Role::Composer(_) => {
+                        ("skydive-composer", Anchor::TOP, KeyboardInteractivity::None)
+                    }
+                    Role::Status => ("skydive-status", Anchor::TOP, KeyboardInteractivity::None),
+                };
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: extent,
+                    })),
+                    display_id: match target {
+                        Target::Output(output) => output,
+                        Target::Area(_) => None,
+                    },
+                    kind: WindowKind::LayerShell(LayerShellOptions {
+                        namespace: namespace.to_string(),
+                        layer: Layer::Overlay,
+                        anchor,
+                        margin: Some((
+                            px(spot.map_or(0.0, |spot| spot.top)),
+                            px(0.),
+                            px(0.),
+                            px(0.),
+                        )),
+                        // Panels do not push the pills down: their place on
+                        // the monitor is the one the click guard knows.
+                        exclusive_zone: Some(px(-1.)),
+                        keyboard_interactivity: keyboard,
+                        ..Default::default()
+                    }),
+                    ..common
+                }
+            }
+        }
+    }
+}
+
+fn close(surface: Surface, cx: &mut AsyncApp) {
+    let _ = surface
+        .handle
+        .update(cx, |_, window, _| window.remove_window());
 }
 
 impl Surfaces {
-    async fn open_composer(&mut self, hub: &Arc<Hub>, kind: ComposerKind, cx: &mut AsyncApp) {
-        let (width, height, keyboard) = match kind {
-            ComposerKind::Focused => (560.0, COMPOSER_HEIGHT, KeyboardInteractivity::Exclusive),
-            ComposerKind::Passive => (250.0, COMPACT_HEIGHT, KeyboardInteractivity::None),
-            ComposerKind::Blossom => (BLOSSOM_SIZE, BLOSSOM_SIZE, KeyboardInteractivity::None),
-            ComposerKind::Window => (
-                WINDOW_WIDTH,
-                window_height(&[]),
-                KeyboardInteractivity::None,
-            ),
+    async fn open(
+        &self,
+        hub: &Arc<Hub>,
+        role: Role,
+        spot: Option<Spot>,
+        cx: &mut AsyncApp,
+    ) -> Option<Surface> {
+        let options = self.shell.options(role, spot, self.target);
+        let x11 = match (&self.shell, self.target) {
+            (Shell::X11(x11), Target::Area(monitor)) => Some((x11.clone(), monitor)),
+            _ => None,
         };
-        let options = if kind == ComposerKind::Window {
-            WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Skydive".into()),
-                    ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(0.), px(0.)),
-                    size: size(px(width), px(height)),
-                })),
-                app_id: Some(crate::config::APP_ID.to_string()),
-                ..Default::default()
-            }
-        } else {
-            layer_window(
-                "skydive-composer",
-                Anchor::TOP,
-                TOP_OFFSET,
-                keyboard,
-                size(px(width), px(height)),
-                if kind == ComposerKind::Blossom {
-                    WindowBackgroundAppearance::Transparent
-                } else {
-                    pill_background()
-                },
-            )
-        };
-        let view_hub = hub.clone();
-        let opened = cx
-            .open_window(options, move |window, cx| {
-                if !matches!(kind, ComposerKind::Blossom | ComposerKind::Window) {
-                    window.set_client_corner_radii(Corners::all(px(height / 2.0)));
+        // What the window needs beyond its options, before its first frame.
+        let prepare = move |window: &mut Window| -> Option<u32> {
+            let Some((x11, monitor)) = x11 else {
+                match (role, spot) {
+                    // Empty input region: clicks go to what is underneath.
+                    (Role::Overlay, _) => window.set_input_region(Some(&[])),
+                    (Role::Composer(ComposerKind::Blossom), _) | (_, None) => {}
+                    (_, Some(spot)) => {
+                        window.set_client_corner_radii(Corners::all(px(spot.height / 2.0)))
+                    }
                 }
-                cx.new(|cx| Composer::new(view_hub, kind, cx))
-            })
-            .await;
+                return None;
+            };
+            let xid = xid(window)?;
+            match role {
+                Role::Overlay => x11.click_through(xid),
+                Role::Composer(ComposerKind::Focused) => x11.keep_above(xid),
+                _ => {}
+            }
+            // GPUI creates the window two pixels off, and in pixels of
+            // scale one.
+            x11.place(xid, Shell::area(monitor, spot, window.scale_factor()));
+            if role == Role::Composer(ComposerKind::Focused) {
+                window.activate_window();
+            }
+            Some(xid)
+        };
+        let hub = hub.clone();
+        let xid = Rc::new(std::cell::Cell::new(None));
+        let found = xid.clone();
+        let opened: anyhow::Result<AnyWindowHandle> = match role {
+            Role::Overlay => cx
+                .open_window(options, move |window, cx| {
+                    found.set(prepare(window));
+                    cx.new(|_| Overlay { hub })
+                })
+                .await
+                .map(Into::into),
+            Role::Composer(kind) => cx
+                .open_window(options, move |window, cx| {
+                    found.set(prepare(window));
+                    cx.new(|cx| Composer::new(hub, kind, cx))
+                })
+                .await
+                .map(Into::into),
+            Role::Status => cx
+                .open_window(options, move |window, cx| {
+                    found.set(prepare(window));
+                    cx.new(|_| Status { hub })
+                })
+                .await
+                .map(Into::into),
+        };
         match opened {
-            Ok(handle) => {
-                self.layer_shell.get_or_insert(kind != ComposerKind::Window);
-                self.composer = Some((kind, handle.into()));
+            Ok(handle) => Some(Surface {
+                handle,
+                xid: xid.get(),
+                spot: spot.unwrap_or(Spot {
+                    width: 0.0,
+                    height: 0.0,
+                    top: 0.0,
+                }),
+            }),
+            Err(err) => {
+                eprintln!("skydive: {role:?} surface: {err:#}");
+                None
             }
-            Err(err) if err.downcast_ref::<LayerShellNotSupportedError>().is_some() => {
-                eprintln!("skydive: no layer-shell here, using a regular window");
-                self.layer_shell = Some(false);
-                let mut model = hub.shared.lock().unwrap();
-                model.windowed = true;
-                model.focused = false;
-                model.touch();
+        }
+    }
+
+    /// Give an open pill a new width in place. False when it has to be
+    /// opened anew.
+    fn refit(&self, surface: &mut Surface, spot: Spot, cx: &mut AsyncApp) -> bool {
+        match (&self.shell, self.target, surface.xid) {
+            (Shell::X11(x11), Target::Area(monitor), Some(xid)) => {
+                let x11 = x11.clone();
+                let placed = surface.handle.update(cx, |_, window, _| {
+                    x11.place(xid, Shell::area(monitor, Some(spot), window.scale_factor()));
+                });
+                surface.spot = spot;
+                placed.is_ok()
             }
-            Err(err) => eprintln!("skydive: composer: {err:#}"),
+            // A layer surface stays centred when it changes its size; its
+            // margin is set once.
+            _ if surface.spot.top == spot.top => {
+                surface.spot = spot;
+                surface
+                    .handle
+                    .update(cx, |_, window, _| {
+                        window.resize(size(px(spot.width), px(spot.height)))
+                    })
+                    .is_ok()
+            }
+            _ => false,
         }
     }
 
     async fn sync(&mut self, hub: &Arc<Hub>, cx: &mut AsyncApp) {
-        let (open, focused, voice, live, drawings, generation) = {
+        let (open, focused, voice, live, drawings, generation, unsupported, monitor) = {
             let model = hub.shared.lock().unwrap();
             (
                 model.open,
@@ -911,14 +1076,27 @@ impl Surfaces {
                 model.live(),
                 !model.shapes.is_empty() || model.agent.is_some(),
                 model.generation,
+                model.desktop.is_err(),
+                model.monitor.clone(),
             )
         };
-        let layered = self.layer_shell != Some(false);
+
+        // Everything moves to the monitor a session shares.
+        let placement = cx.update(|cx| self.shell.placement(monitor.as_ref(), cx));
+        if placement.target != self.target {
+            self.target = placement.target;
+            let open = [
+                self.overlay.take(),
+                self.composer.take().map(|(_, surface)| surface),
+                self.status.take(),
+            ];
+            for surface in open.into_iter().flatten() {
+                close(surface, cx);
+            }
+        }
 
         // Composer.
-        let wanted = if !layered {
-            open.then_some(ComposerKind::Window)
-        } else if !open {
+        let wanted = if !open || unsupported {
             None
         } else if voice {
             Some(ComposerKind::Blossom)
@@ -927,104 +1105,73 @@ impl Surfaces {
         } else {
             Some(ComposerKind::Passive)
         };
-        if self.composer.map(|(kind, _)| kind) != wanted {
-            if let Some((_, handle)) = self.composer.take() {
-                close(handle, cx);
+        if self.composer.as_ref().map(|(kind, _)| *kind) != wanted {
+            if let Some((_, surface)) = self.composer.take() {
+                close(surface, cx);
             }
             if let Some(kind) = wanted {
-                self.open_composer(hub, kind, cx).await;
-            }
-        } else if let Some((ComposerKind::Window, handle)) = self.composer {
-            // The user closed the window: that hides Skydive.
-            if handle.update(cx, |_, _, _| ()).is_err() {
-                self.composer = None;
-                hub.hide();
+                self.composer = self
+                    .open(hub, Role::Composer(kind), Some(Spot::of(kind)), cx)
+                    .await
+                    .map(|surface| (kind, surface));
             }
         }
 
-        if self.layer_shell == Some(true) {
-            // Overlay: while a session runs or drawings remain.
-            if (live || drawings) && self.overlay.is_none() {
-                let view_hub = hub.clone();
-                let opened = cx
-                    .open_window(
-                        layer_window(
-                            "skydive-overlay",
-                            Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                            0.0,
-                            KeyboardInteractivity::None,
-                            size(px(0.), px(0.)),
-                            WindowBackgroundAppearance::Transparent,
-                        ),
-                        move |window, cx| {
-                            // Empty input region: clicks go to what is underneath.
-                            window.set_input_region(Some(&[]));
-                            cx.new(|_| Overlay { hub: view_hub })
-                        },
-                    )
-                    .await;
-                self.overlay = opened.ok().map(Into::into);
-            } else if !(live || drawings)
-                && let Some(handle) = self.overlay.take()
-            {
-                close(handle, cx);
-            }
+        // Overlay: while a session runs or drawings remain.
+        if (live || drawings) && self.overlay.is_none() {
+            self.overlay = self.open(hub, Role::Overlay, None, cx).await;
+        } else if !(live || drawings)
+            && let Some(surface) = self.overlay.take()
+        {
+            close(surface, cx);
+        }
 
-            // Status pill, under whatever the composer is.
-            let composer = self.composer.map(|(kind, _)| kind);
-            let line = StatusLine::current(hub);
-            let top = TOP_OFFSET
-                + match composer {
+        // Status pill, under whatever the composer is.
+        let wanted = StatusLine::current(hub).map(|line| Spot {
+            width: line.width(),
+            height: STATUS_HEIGHT,
+            top: TOP_OFFSET
+                + match self.composer.as_ref().map(|(kind, _)| *kind) {
                     Some(ComposerKind::Focused) => COMPOSER_HEIGHT + 8.0,
                     Some(ComposerKind::Passive) => COMPACT_HEIGHT + 8.0,
                     Some(ComposerKind::Blossom) => BLOSSOM_SIZE - 6.0,
-                    _ => 0.0,
-                };
-            match (line, self.status) {
-                (None, Some((_, _, handle))) => {
-                    close(handle, cx);
-                    self.status = None;
+                    None => 0.0,
+                },
+        });
+        match (wanted, self.status.take()) {
+            (None, None) => {}
+            (None, Some(surface)) => close(surface, cx),
+            (Some(spot), Some(mut surface)) => {
+                let same =
+                    surface.spot.top == spot.top && (surface.spot.width - spot.width).abs() <= 6.0;
+                if same || self.refit(&mut surface, spot, cx) {
+                    self.status = Some(surface);
+                } else {
+                    close(surface, cx);
+                    self.status = self.open(hub, Role::Status, Some(spot), cx).await;
                 }
-                (Some(line), current) => {
-                    let width = line.width();
-                    if let Some((_, old_top, handle)) = current.filter(|(_, old, _)| *old != top) {
-                        let _ = old_top;
-                        close(handle, cx);
-                        self.status = None;
-                    }
-                    match self.status {
-                        Some((old_width, _, handle)) if (old_width - width).abs() > 6.0 => {
-                            let _ = handle.update(cx, |_, window, _| {
-                                window.resize(size(px(width), px(STATUS_HEIGHT)));
-                            });
-                            self.status = Some((width, top, handle));
-                        }
-                        Some(_) => {}
-                        None => {
-                            let view_hub = hub.clone();
-                            let opened = cx
-                                .open_window(
-                                    layer_window(
-                                        "skydive-status",
-                                        Anchor::TOP,
-                                        top,
-                                        KeyboardInteractivity::None,
-                                        size(px(width), px(STATUS_HEIGHT)),
-                                        pill_background(),
-                                    ),
-                                    move |window, cx| {
-                                        window.set_client_corner_radii(Corners::all(px(
-                                            STATUS_HEIGHT / 2.0,
-                                        )));
-                                        cx.new(|_| Status { hub: view_hub })
-                                    },
-                                )
-                                .await;
-                            self.status = opened.ok().map(|handle| (width, top, handle.into()));
-                        }
-                    }
-                }
-                (None, None) => {}
+            }
+            (Some(spot), None) => {
+                self.status = self.open(hub, Role::Status, Some(spot), cx).await;
+            }
+        }
+
+        // The pills are in the model's picture: tell the session where.
+        let pills: Vec<Rect> = match placement.shared_width {
+            Some(width) => [
+                self.composer.as_ref().map(|(_, surface)| surface.spot),
+                self.status.as_ref().map(|surface| surface.spot),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|spot| spot.on(width))
+            .collect(),
+            None => Vec::new(),
+        };
+        {
+            let mut model = hub.shared.lock().unwrap();
+            if model.pills != pills {
+                model.pills = pills;
             }
         }
 
@@ -1032,26 +1179,46 @@ impl Surfaces {
         let animating = live || voice || focused;
         if generation != self.generation || animating {
             self.generation = generation;
-            for handle in [
-                self.overlay,
-                self.composer.map(|(_, handle)| handle),
-                self.status.map(|(_, _, handle)| handle),
+            for surface in [
+                self.overlay.as_ref(),
+                self.composer.as_ref().map(|(_, surface)| surface),
+                self.status.as_ref(),
             ]
             .into_iter()
             .flatten()
             {
-                let _ = handle.update(cx, |_, window, _| window.refresh());
+                let _ = surface.handle.update(cx, |_, window, _| window.refresh());
             }
         }
     }
 }
 
 /// Run the surfaces until the helper is told to quit.
-pub fn run(hub: Arc<Hub>) {
-    application().run(move |cx: &mut App| {
+pub fn run(hub: Arc<Hub>, kind: SurfaceKind) -> anyhow::Result<()> {
+    let (shell, application) = match kind {
+        SurfaceKind::LayerShell { blur } => {
+            BLUR.store(blur, Ordering::Relaxed);
+            (
+                Shell::Layer,
+                gpui_platform::linux(gpui::WindowingModes::WAYLAND),
+            )
+        }
+        SurfaceKind::X11 => (
+            Shell::X11(Rc::new(X11::connect()?)),
+            gpui_platform::linux(gpui::WindowingModes::X11),
+        ),
+    };
+    application.run(move |cx: &mut App| {
         cx.set_quit_mode(gpui::QuitMode::Explicit);
         cx.spawn(async move |cx| {
-            let mut surfaces = Surfaces::default();
+            let mut surfaces = Surfaces {
+                shell,
+                target: Target::Output(None),
+                overlay: None,
+                composer: None,
+                status: None,
+                generation: 0,
+            };
             loop {
                 if hub.shared.lock().unwrap().quit {
                     cx.update(|cx| cx.quit());
@@ -1063,4 +1230,41 @@ pub fn run(hub: Arc<Hub>) {
         })
         .detach();
     });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pills_are_centred_at_the_top_of_the_monitor() {
+        let composer = Spot::of(ComposerKind::Focused);
+        assert_eq!(
+            composer.on(1920.0),
+            Rect {
+                x: 680.0,
+                y: 12.0,
+                width: 560.0,
+                height: 52.0
+            }
+        );
+        let monitor = Area {
+            x: 1920,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        // The same pill on an X screen scaled by two.
+        assert_eq!(
+            Shell::area(monitor, Some(composer), 2.0),
+            Area {
+                x: 1920 + 1360,
+                y: 24,
+                width: 1120,
+                height: 104
+            }
+        );
+        assert_eq!(Shell::area(monitor, None, 2.0), monitor);
+    }
 }

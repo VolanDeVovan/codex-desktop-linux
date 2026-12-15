@@ -7,11 +7,27 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::desktop::{Desktop, Monitor, Unsupported};
+
+/// The steps a session starts in. Each has its own deadline and its own
+/// words on the status pill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// The desktop asks the user which screen to share.
+    Permission,
+    /// Until the first picture arrives.
+    Screen,
+    /// Until the pointer and the keyboard can be driven.
+    Input,
+    /// Until the model answers.
+    Connection,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     /// No session.
     Idle,
-    Connecting,
+    Starting(Step),
     /// Session up, the model waits for the user.
     Ready,
     /// The model is acting.
@@ -156,6 +172,30 @@ impl Shape {
     }
 }
 
+/// A rectangle of the shared monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    pub fn scaled(&self, by: f32) -> Rect {
+        Rect {
+            x: self.x * by,
+            y: self.y * by,
+            width: self.width * by,
+            height: self.height * by,
+        }
+    }
+}
+
 /// A risky action waiting for the user's review.
 #[derive(Clone, Debug)]
 pub struct Confirm {
@@ -166,6 +206,8 @@ pub struct Confirm {
 
 pub struct Model {
     pub generation: u64,
+    /// What this desktop offers, or why Skydive cannot work on it.
+    pub desktop: Result<Desktop, Unsupported>,
     /// The composer is on screen.
     pub open: bool,
     /// The composer holds the keyboard.
@@ -187,21 +229,22 @@ pub struct Model {
     pub clicked: Option<Instant>,
     /// Size of the video the model sees.
     pub video: (u32, u32),
-    /// Size of the shared monitor in logical pixels.
-    pub monitor: (u32, u32),
-    /// The desktop has no layer-shell: Skydive is one regular window.
-    pub windowed: bool,
-    /// The executor of the running session.
-    pub control: Option<Arc<crate::executor::Control>>,
+    /// The monitor the running session shares.
+    pub monitor: Option<Monitor>,
+    /// Where Skydive's own pills are on that monitor, in its logical
+    /// pixels. They are in the model's picture; its clicks must not land
+    /// on them.
+    pub pills: Vec<Rect>,
     pub quit: bool,
 }
 
 pub type Shared = Arc<Mutex<Model>>;
 
 impl Model {
-    pub fn shared() -> Shared {
+    pub fn shared(desktop: Result<Desktop, Unsupported>) -> Shared {
         Arc::new(Mutex::new(Model {
             generation: 0,
+            desktop,
             open: false,
             focused: false,
             voice: false,
@@ -216,9 +259,8 @@ impl Model {
             agent_moved: None,
             clicked: None,
             video: (1024, 640),
-            monitor: (0, 0),
-            windowed: false,
-            control: None,
+            monitor: None,
+            pills: Vec::new(),
             quit: false,
         }))
     }
@@ -232,16 +274,37 @@ impl Model {
         self.touch();
     }
 
-    /// The session is connected or connecting.
+    /// The session is connected or starting.
     pub fn live(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Connecting | Phase::Ready | Phase::Working
+            Phase::Starting(_) | Phase::Ready | Phase::Working
         )
+    }
+
+    /// The model acts, or the session is on its way there.
+    pub fn busy(&self) -> bool {
+        matches!(self.phase, Phase::Starting(_) | Phase::Working)
+    }
+
+    /// What the surfaces can be made of here, supported desktop or not.
+    pub fn surfaces(&self) -> Option<crate::desktop::SurfaceKind> {
+        match &self.desktop {
+            Ok(desktop) => Some(desktop.surfaces),
+            Err(why) => why.surfaces,
+        }
+    }
+
+    /// Why Skydive cannot work on this desktop, if it cannot.
+    pub fn unsupported(&self) -> Option<&str> {
+        self.desktop.as_ref().err().map(|why| why.reason.as_str())
     }
 
     /// The line the status pill shows, if any.
     pub fn status(&self) -> Option<String> {
+        if let Some(reason) = self.unsupported() {
+            return self.open.then(|| reason.to_string());
+        }
         if let Some(confirm) = &self.confirm {
             let left = confirm.total.saturating_sub(confirm.started.elapsed());
             return Some(format!(
@@ -257,7 +320,10 @@ impl Model {
         }
         match &self.phase {
             Phase::Error(message) => Some(message.clone()),
-            Phase::Connecting => Some("Connecting".into()),
+            Phase::Starting(Step::Permission) => Some("Choose a screen to share".into()),
+            Phase::Starting(Step::Screen) => Some("Starting screen sharing".into()),
+            Phase::Starting(Step::Input) => Some("Taking control of pointer and keyboard".into()),
+            Phase::Starting(Step::Connection) => Some("Connecting".into()),
             Phase::Working if self.safety_check => Some("Checking this action for safety".into()),
             Phase::Working if !self.title.is_empty() => Some(self.title.clone()),
             Phase::Working => Some("Working".into()),
@@ -330,9 +396,14 @@ mod tests {
 
     #[test]
     fn status_prefers_review_then_notice_then_phase() {
-        let shared = Model::shared();
+        let shared = Model::shared(Ok(Desktop {
+            input: crate::desktop::InputKind::Wlr,
+            surfaces: crate::desktop::SurfaceKind::LayerShell { blur: false },
+        }));
         let mut model = shared.lock().unwrap();
         assert_eq!(model.status(), None);
+        model.phase = Phase::Starting(Step::Screen);
+        assert_eq!(model.status().as_deref(), Some("Starting screen sharing"));
         model.phase = Phase::Working;
         model.title = "Painting the plane".into();
         assert_eq!(model.status().as_deref(), Some("Painting the plane"));
@@ -349,5 +420,34 @@ mod tests {
             total: Duration::from_secs(5),
         });
         assert_eq!(model.status().as_deref(), Some("Review this click · 5 s"));
+    }
+
+    #[test]
+    fn an_unsupported_desktop_says_why_and_nothing_else() {
+        let shared = Model::shared(Err(Unsupported {
+            reason: "Skydive needs a Wayland session".into(),
+            surfaces: None,
+        }));
+        let mut model = shared.lock().unwrap();
+        assert_eq!(model.status(), None);
+        model.open = true;
+        model.notify("Microphone muted");
+        assert_eq!(
+            model.status().as_deref(),
+            Some("Skydive needs a Wayland session")
+        );
+    }
+
+    #[test]
+    fn a_rectangle_scales_with_the_video() {
+        let pill = Rect {
+            x: 680.0,
+            y: 12.0,
+            width: 560.0,
+            height: 52.0,
+        };
+        let in_video = pill.scaled(1024.0 / 1920.0);
+        assert!(in_video.contains(512.0, 20.0));
+        assert!(!in_video.contains(512.0, 40.0));
     }
 }

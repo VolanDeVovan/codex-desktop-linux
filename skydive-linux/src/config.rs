@@ -7,7 +7,13 @@ use std::process::Command;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-pub const APP_ID: &str = "codex-skydive-linux";
+/// Who Skydive is to the desktop: the portal's application ID, the
+/// Wayland `app_id`, the X11 `WM_CLASS` and the name of the desktop file
+/// the package installs.
+pub const APP_ID: &str = "io.github.volandevovan.CodexSkydiveLinux";
+/// The name of the helper's own directories; ChatGPT Community reads the
+/// settings and the log there.
+const DIR_NAME: &str = "codex-skydive-linux";
 /// The server's limit for custom instructions.
 pub const INSTRUCTIONS_LIMIT: usize = 32_768;
 
@@ -23,22 +29,27 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    xdg("XDG_CONFIG_HOME", ".config").join(APP_ID)
+    xdg("XDG_CONFIG_HOME", ".config").join(DIR_NAME)
 }
 
 pub fn state_dir() -> PathBuf {
-    xdg("XDG_STATE_HOME", ".local/state").join(APP_ID)
+    xdg("XDG_STATE_HOME", ".local/state").join(DIR_NAME)
 }
 
 pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(APP_ID)
+        .join(DIR_NAME)
 }
 
 pub fn control_socket() -> PathBuf {
     runtime_dir().join("control.sock")
+}
+
+/// The portal's token for sharing the same screen again without a dialog.
+pub fn restore_token() -> PathBuf {
+    state_dir().join("portal-restore-token")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,7 +154,7 @@ impl Settings {
                     {
                         "id": "forgetScreenShare", "label": "Screen sharing choice", "kind": "action",
                         "value": "Forget", "enabled": true,
-                        "hint": "Ask again which screen to share and whether Skydive may control it.",
+                        "hint": "Ask again which screen to share.",
                     },
                 ],
             },
@@ -169,7 +180,7 @@ impl Settings {
                 self.mouse_speed = value.to_string();
             }
             "forgetScreenShare" => {
-                let _ = std::fs::remove_file(state_dir().join("portal-restore-token"));
+                crate::desktop::forget();
                 return Ok(());
             }
             _ => bail!("This setting is no longer available."),
@@ -287,6 +298,22 @@ fn niri_binds(config: &str) -> Vec<String> {
     binds
 }
 
+/// niri up to 26.04 matches its own key bindings against physical
+/// keyboards only: a bind pressed through a virtual keyboard does nothing.
+fn niri_ignores_virtual_binds(version: &str) -> bool {
+    // "niri 26.04 (commit)".
+    let mut parts = version
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .split('.')
+        .map(|part| part.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(year), Some(month)) => (year, month) <= (26, 4),
+        _ => false,
+    }
+}
+
 /// A first description of this desktop for the model. The user edits it in
 /// the settings.
 pub fn default_instructions() -> String {
@@ -314,7 +341,14 @@ pub fn default_instructions() -> String {
                 lines.push(format!("Keyboard layout switch: xkb option {option}."));
             }
             let binds = niri_binds(&config);
-            if !binds.is_empty() {
+            if output("niri", &["--version"]).is_some_and(|v| niri_ignores_virtual_binds(&v)) {
+                lines.push(
+                    "This niri version does not run its own key bindings for keys you press: \
+                     Mod shortcuts do nothing. Use the pointer and the applications' own \
+                     shortcuts, and ask the user to press a compositor shortcut when one is needed."
+                        .into(),
+                );
+            } else if !binds.is_empty() {
                 lines.push("Key bindings:".into());
                 lines.extend(binds.into_iter().map(|bind| format!("- {bind}")));
             }
@@ -358,6 +392,19 @@ binds {
             niri_binds(config),
             vec!["Mod+T: spawn \"kitty\"", "Mod+D: spawn \"fuzzel\""]
         );
+    }
+
+    #[test]
+    fn old_niri_is_known_to_ignore_virtual_binds() {
+        assert!(niri_ignores_virtual_binds("niri 26.04 (ad837d7)"));
+        assert!(niri_ignores_virtual_binds("niri 25.11 (v25.11)"));
+        assert!(!niri_ignores_virtual_binds("niri 26.07 (abc)"));
+        assert!(!niri_ignores_virtual_binds("niri unstable"));
+    }
+
+    #[test]
+    fn the_application_id_is_one_the_portal_takes() {
+        assert!(APP_ID.parse::<ashpd::AppID>().is_ok());
     }
 
     #[test]

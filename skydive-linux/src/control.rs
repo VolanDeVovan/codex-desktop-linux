@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config::{self, Settings};
-use crate::model::{Cmd, Phase, Shared};
+use crate::desktop;
+use crate::model::{Cmd, Phase, Shared, Step};
 
 pub struct Hub {
     pub shared: Shared,
@@ -35,8 +36,29 @@ impl Hub {
         let _ = self.cmds.send(cmd);
     }
 
-    /// Show the composer and give it the keyboard.
+    /// Why Skydive cannot work on this desktop, if it cannot. Looks again
+    /// first: a portal may have come up since the helper started.
+    fn unsupported(&self) -> Option<String> {
+        if self.shared.lock().unwrap().desktop.is_ok() {
+            return None;
+        }
+        let desktop = desktop::probe();
+        let mut model = self.shared.lock().unwrap();
+        model.desktop = desktop;
+        model.touch();
+        model.unsupported().map(str::to_string)
+    }
+
+    /// Show the composer and give it the keyboard; on a desktop Skydive
+    /// cannot work on, show the reason instead.
     pub fn open(&self) {
+        if self.unsupported().is_some() {
+            let mut model = self.shared.lock().unwrap();
+            model.open = true;
+            model.focused = false;
+            model.touch();
+            return;
+        }
         let with_voice = self.settings.lock().unwrap().open_with_voice;
         let mut model = self.shared.lock().unwrap();
         let was_open = model.open;
@@ -52,7 +74,7 @@ impl Hub {
             self.send(Cmd::Voice(true));
             return;
         }
-        model.focused = !model.voice && !model.windowed;
+        model.focused = !model.voice;
         model.touch();
     }
 
@@ -73,12 +95,16 @@ impl Hub {
 
     /// The `Open Skydive` shortcut: open, focus, or hide.
     pub fn toggle(&self) {
-        let (open, focused, voice) = {
+        let (open, focused, voice, unsupported) = {
             let model = self.shared.lock().unwrap();
-            (model.open, model.focused, model.voice)
+            (
+                model.open,
+                model.focused,
+                model.voice,
+                model.desktop.is_err(),
+            )
         };
-        let windowed = self.shared.lock().unwrap().windowed;
-        if open && (focused || voice || windowed) {
+        if open && (focused || voice || unsupported) {
             self.hide();
         } else {
             self.open();
@@ -97,13 +123,16 @@ impl Hub {
     }
 
     pub fn set_voice(&self, on: bool) {
+        if on && self.unsupported().is_some() {
+            return self.open();
+        }
         let mut model = self.shared.lock().unwrap();
         if model.voice == on {
             return;
         }
         model.voice = on;
         model.open = true;
-        model.focused = !on && !model.windowed;
+        model.focused = !on;
         model.touch();
         drop(model);
         self.send(Cmd::Voice(on));
@@ -119,12 +148,15 @@ impl Hub {
         if text.is_empty() {
             return;
         }
+        if self.unsupported().is_some() {
+            return self.open();
+        }
         {
             let mut model = self.shared.lock().unwrap();
             model.open = true;
             model.focused = false;
             if !model.live() {
-                model.phase = Phase::Connecting;
+                model.phase = Phase::Starting(Step::Permission);
             }
             model.touch();
         }
@@ -159,6 +191,10 @@ impl Hub {
             "voice": model.voice,
             "phase": format!("{:?}", model.phase),
             "status": model.status(),
+            "unsupported": model.unsupported(),
+            "desktop": model.desktop.as_ref().ok().map(|desktop| format!("{desktop:?}")),
+            "monitor": model.monitor.as_ref().map(|monitor| format!("{monitor:?}")),
+            "pills": model.pills.iter().map(|pill| json!([pill.x, pill.y, pill.width, pill.height])).collect::<Vec<_>>(),
             "drawings": model.shapes.len(),
             "video": [model.video.0, model.video.1],
             "chatgpt": self.chatgpt.lock().unwrap().is_some(),
@@ -196,7 +232,10 @@ impl Hub {
             }
             _ => return format!("unknown command {verb}"),
         }
-        "ok".into()
+        match self.shared.lock().unwrap().unsupported() {
+            Some(reason) => format!("unsupported: {reason}"),
+            None => "ok".into(),
+        }
     }
 }
 
@@ -234,7 +273,8 @@ pub fn serve(hub: Arc<Hub>) -> Result<()> {
 /// Send one command to the running helper.
 pub fn request(line: &str) -> Result<String> {
     let mut stream = UnixStream::connect(config::control_socket())?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // Opening may wait for the desktop's portals to answer.
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     writeln!(stream, "{line}")?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply)?;
@@ -247,7 +287,7 @@ fn launcher_state(hub: &Hub) -> String {
     json!({
         "sequence": -1,
         "visible": model.open,
-        "working": model.phase == Phase::Working || model.phase == Phase::Connecting,
+        "working": model.busy(),
         "settingsReady": true,
         "canReopen": true,
     })

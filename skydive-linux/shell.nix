@@ -5,7 +5,7 @@ let
   # Pinned: an unpinned tarball re-downloads (and rebuilds the toolchain) hourly.
   rustOverlay = import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/4740c1e9f7ac4f135d7944780e1e891f5605a9cd.tar.gz");
   pkgs = import <nixpkgs> { overlays = [ rustOverlay ]; };
-  runtimeLibs = with pkgs; [ wayland libxkbcommon vulkan-loader fontconfig freetype ];
+  runtimeLibs = with pkgs; [ wayland libxkbcommon libxcb vulkan-loader fontconfig freetype ];
   gstLibs = with pkgs.gst_all_1; [
     gstreamer
     gst-plugins-base

@@ -90,7 +90,9 @@ impl Drop for AppServer {
     }
 }
 
-pub fn credentials() -> Result<Credentials> {
+/// The signed-in ChatGPT account; None when Codex is not signed in with
+/// ChatGPT.
+pub fn credentials() -> Result<Option<Credentials>> {
     let mut server = AppServer::spawn()?;
     server.request(
         "initialize",
@@ -101,19 +103,16 @@ pub fn credentials() -> Result<Credentials> {
         "getAuthStatus",
         json!({ "includeToken": true, "refreshToken": true }),
     )?;
-    if status.get("authMethod").and_then(Value::as_str) != Some("chatgpt") {
-        bail!("Codex is not signed in with ChatGPT: {status}");
-    }
-    let access_token = status
-        .get("authToken")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("getAuthStatus returned no token"))?
-        .to_string();
-    let account_id = account_id(&access_token)?;
-    Ok(Credentials {
-        access_token,
-        account_id,
-    })
+    let token = status.get("authToken").and_then(Value::as_str);
+    let (Some("chatgpt"), Some(access_token)) =
+        (status.get("authMethod").and_then(Value::as_str), token)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Credentials {
+        account_id: account_id(access_token)?,
+        access_token: access_token.to_string(),
+    }))
 }
 
 /// `chatgpt_account_id` from the access token's auth claim.
