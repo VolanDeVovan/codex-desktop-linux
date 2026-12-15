@@ -40,6 +40,8 @@ pub enum UiAction {
     /// The microphone off and on again, voice going on.
     ToggleMute,
     Dismiss(Dismiss),
+    /// The × of the drawing with this number.
+    Erase(u64),
     /// Where the pills are on the shared output, in its logical pixels;
     /// None when they could not be put on that output.
     Placed(Option<Vec<Rect>>),

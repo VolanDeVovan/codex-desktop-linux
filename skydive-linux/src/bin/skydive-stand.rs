@@ -19,7 +19,8 @@ use skydive::ui;
 
 const USAGE: &str = "usage:
   skydive-stand ui-demo SCENE [SECS] [OUTPUT]  surfaces with canned state: composer, working, voice,
-                                            review, guardian, welcome, paused, debug;
+                                            review, guardian, welcome, paused, debug,
+                                            drawings (the model at rest: each drawing has its ×);
                                             with OUTPUT, as a session that shares that monitor has them
   skydive-stand check [STEP]...             what this desktop offers; share a screen and play the steps on it
   skydive-stand picture FILE [STEP]...      share a screen, play the steps on it in the picture's pixels,
@@ -420,6 +421,10 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             });
         }
         "welcome" => state.welcome = true,
+        "drawings" => {
+            state.phase = Phase::Idle;
+            state.pointer = None;
+        }
         "paused" => state.paused = Some((Scope::Pointer, now + lifetime)),
         "debug" => {
             state.debug = true;

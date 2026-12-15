@@ -392,6 +392,8 @@ pub struct Overlay {
     pub clicked: Option<Instant>,
     /// The halo stays while the model works and fades when it rests.
     pub working: bool,
+    /// Each drawing has its × (layer-shell surfaces, the model at rest).
+    pub erasable: bool,
     /// The debug panel, when it is on.
     pub debug: Option<DebugPanel>,
 }
@@ -636,6 +638,8 @@ impl State {
                     pointer: self.pointer,
                     clicked: self.clicked,
                     working: self.phase == Phase::Working && !self.resting,
+                    erasable: matches!(self.surfaces, Some(Surfaces::LayerShell { .. }))
+                        && !(self.phase == Phase::Working && !self.resting),
                     debug,
                 });
         Snapshot {

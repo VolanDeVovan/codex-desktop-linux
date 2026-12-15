@@ -438,7 +438,7 @@ impl Windows {
             Role::Overlay => cx
                 .open_window(options, move |window, cx| {
                     tell.set(prepare(window));
-                    cx.new(|cx| Overlay::new(shown, cx))
+                    cx.new(|cx| Overlay::new(shown, act, cx))
                 })
                 .await
                 .map(Into::into),

@@ -94,7 +94,7 @@ pub struct Text {
 impl Text {
     /// Roughly where the text is, for the eraser; the overlay lays it out
     /// for real.
-    fn bounds(&self) -> (Point, Point) {
+    pub fn bounds(&self) -> (Point, Point) {
         let longest = self
             .text
             .lines()
@@ -129,9 +129,29 @@ pub enum Mark {
     Text(Text),
 }
 
-/// A mark and when it began to appear.
+impl Mark {
+    /// The corners of the box the mark covers, ink width included.
+    pub fn bounds(&self) -> (Point, Point) {
+        match self {
+            Mark::Text(text) => text.bounds(),
+            Mark::Stroke(stroke) => {
+                let half = stroke.width / 2.0;
+                let (mut low, mut high) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
+                for &(x, y) in &stroke.points {
+                    low = (low.0.min(x - half), low.1.min(y - half));
+                    high = (high.0.max(x + half), high.1.max(y + half));
+                }
+                (low, high)
+            }
+        }
+    }
+}
+
+/// A mark, its number among the marks (the user erases by it), and when
+/// it began to appear.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
+    pub id: u64,
     pub mark: Mark,
     pub since: Instant,
 }
@@ -156,6 +176,8 @@ impl Placed {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ink {
     marks: Vec<Placed>,
+    /// The number the next mark gets.
+    next: u64,
 }
 
 impl Ink {
@@ -175,18 +197,34 @@ impl Ink {
         self.marks.clear();
     }
 
+    /// The user's ×: one drawing goes. False if it was gone already.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.marks.len();
+        self.marks.retain(|placed| placed.id != id);
+        self.marks.len() != before
+    }
+
+    fn placed(&mut self, mark: Mark, since: Instant) -> Placed {
+        self.next += 1;
+        Placed {
+            id: self.next,
+            mark,
+            since,
+        }
+    }
+
     pub fn apply(&mut self, op: Op, now: Instant) {
         match op {
             Op::Clear => self.clear(),
             Op::Stroke(stroke) if stroke.tool == Tool::Eraser => self.erase(&stroke),
-            Op::Stroke(stroke) => self.marks.push(Placed {
-                mark: Mark::Stroke(stroke),
-                since: now,
-            }),
-            Op::Text(text) => self.marks.push(Placed {
-                mark: Mark::Text(text),
-                since: now,
-            }),
+            Op::Stroke(stroke) => {
+                let placed = self.placed(Mark::Stroke(stroke), now);
+                self.marks.push(placed);
+            }
+            Op::Text(text) => {
+                let placed = self.placed(Mark::Text(text), now);
+                self.marks.push(placed);
+            }
         }
     }
 
@@ -203,7 +241,7 @@ impl Ink {
         let path = &eraser.points;
         let hit = |p: Point, slack: f32| distance_to_path(p, path) <= reach + slack;
         let mut kept = Vec::with_capacity(self.marks.len());
-        for placed in self.marks.drain(..) {
+        for placed in std::mem::take(&mut self.marks) {
             match placed.mark {
                 Mark::Text(text) => {
                     let ((x0, y0), (x1, y1)) = text.bounds();
@@ -217,7 +255,7 @@ impl Ink {
                     if !touched {
                         kept.push(Placed {
                             mark: Mark::Text(text),
-                            since: placed.since,
+                            ..placed
                         });
                     }
                 }
@@ -227,7 +265,7 @@ impl Ink {
                     if !dense.iter().any(|p| hit(*p, slack)) {
                         kept.push(Placed {
                             mark: Mark::Stroke(stroke),
-                            since: placed.since,
+                            ..placed
                         });
                         continue;
                     }
@@ -247,14 +285,12 @@ impl Ink {
                         pieces.push(piece);
                     }
                     for points in pieces {
-                        kept.push(Placed {
-                            mark: Mark::Stroke(Stroke {
-                                points,
-                                speed: 0.0,
-                                ..stroke.clone()
-                            }),
-                            since: placed.since,
+                        let piece = Mark::Stroke(Stroke {
+                            points,
+                            speed: 0.0,
+                            ..stroke.clone()
                         });
+                        kept.push(self.placed(piece, placed.since));
                     }
                 }
             }
@@ -555,6 +591,15 @@ mod tests {
             "{right}"
         );
         assert!(!ink.marks().iter().any(|p| matches!(p.mark, Mark::Text(_))));
+        // The halves are drawings of their own; the user's × takes one.
+        let ids: Vec<u64> = ink.marks().iter().map(|placed| placed.id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
+        let ((x0, y0), (x1, _)) = ink.marks()[0].mark.bounds();
+        assert!(x0 < 0.0 && y0 < 100.0 && x1 > 80.0 && x1 < 100.0);
+        assert!(ink.remove(ids[0]));
+        assert!(!ink.remove(ids[0]));
+        assert_eq!(ink.len(), 2);
         ink.apply(Op::Clear, now);
         assert!(ink.is_empty());
     }

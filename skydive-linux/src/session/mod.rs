@@ -49,6 +49,8 @@ const ACCOUNT_DEADLINE: Duration = Duration::from_secs(5);
 /// stops saying it works: the profile has no end-of-turn command short of
 /// `task.finish`, which this helper does not get.
 const REST_AFTER: Duration = Duration::from_secs(4);
+/// What macOS tells the model when the user erases one drawing.
+const ERASED: &str = "Dismissed annotation.";
 /// What macOS tells the model when the user wipes the drawings.
 const CLEARED: &str =
     "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates.";
@@ -479,6 +481,13 @@ impl Session {
     fn stirred(&mut self, state: &mut State) {
         state.resting = false;
         self.resting_at = self.quiet(state).then(|| Instant::now() + REST_AFTER);
+    }
+
+    /// The user erased one drawing with its ×: macOS's words for it.
+    pub fn drawing_erased(&mut self, state: &mut State) {
+        state
+            .log
+            .add(DebugKind::Session, format!("to the model: {ERASED}"));
     }
 
     /// The user wiped the drawings: the model is told, in macOS's words

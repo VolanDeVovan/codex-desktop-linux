@@ -107,16 +107,24 @@ pub fn button_width(label: f32) -> f32 {
 
 // ---------------------------------------------------------------- overlay
 
+/// The ×s on drawings: their size, and how far they sit off the corner.
+const ERASE_SIZE: f32 = 20.0;
+
 pub struct Overlay {
     shown: Entity<Shown>,
+    act: Act,
+    /// Where the overlay takes clicks: on its ×s and nowhere else.
+    region: Vec<Bounds<Pixels>>,
     _watch: Subscription,
 }
 
 impl Overlay {
-    pub fn new(shown: Entity<Shown>, cx: &mut Context<Self>) -> Self {
+    pub fn new(shown: Entity<Shown>, act: Act, cx: &mut Context<Self>) -> Self {
         Self {
             _watch: cx.observe(&shown, |_, _, cx| cx.notify()),
             shown,
+            act,
+            region: Vec::new(),
         }
     }
 }
@@ -262,6 +270,58 @@ impl Render for Overlay {
         }
         if let Some(panel) = &overlay.debug {
             root = root.child(debug_panel(panel));
+        }
+
+        // A × at the top-right corner of every finished drawing, as macOS
+        // has ("Erase this drawing"). The overlay takes clicks there only.
+        let mut region = Vec::new();
+        if overlay.erasable {
+            for placed in overlay.ink.marks() {
+                if placed.drawn(now) < 1.0 {
+                    continue;
+                }
+                let ((_, top), (right, _)) = placed.mark.bounds();
+                // Inside the overlay, which may not have its size yet.
+                let corner = at((right, top));
+                let x = (f32::from(corner.x) - ERASE_SIZE / 2.0)
+                    .min(f32::from(viewport.width) - ERASE_SIZE)
+                    .max(0.0);
+                let y = (f32::from(corner.y) - ERASE_SIZE / 2.0)
+                    .min(f32::from(viewport.height) - ERASE_SIZE)
+                    .max(0.0);
+                region.push(Bounds::new(
+                    point(px(x), px(y)),
+                    gpui::size(px(ERASE_SIZE), px(ERASE_SIZE)),
+                ));
+                let (act, id) = (self.act.clone(), placed.id);
+                root = root.child(
+                    div()
+                        .id(("erase", id as usize))
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .size(px(ERASE_SIZE))
+                        .rounded_full()
+                        .bg(rgba(0x232848e0))
+                        .border_1()
+                        .border_color(rgba(0xffffff60))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(rgba(TEXT))
+                        .hover(|style| style.bg(rgba(0x3a4370f0)))
+                        .child("×")
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            act(UiAction::Erase(id))
+                        }),
+                );
+            }
+        }
+        if region != self.region {
+            window.set_input_region(Some(&region));
+            self.region = region;
         }
         if moving {
             window.request_animation_frame();

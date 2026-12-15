@@ -596,6 +596,16 @@ impl Core {
                     session.drawings_cleared(&mut self.state);
                 }
             }
+            UiAction::Erase(id) => {
+                if self.state.ink.remove(id)
+                    && let Some(session) = &mut self.session
+                {
+                    session.drawing_erased(&mut self.state);
+                }
+                if self.state.ink.is_empty() && self.session.is_none() {
+                    self.state.shared = None;
+                }
+            }
             UiAction::ToggleMute => {
                 let muted = !self.state.muted;
                 match &mut self.session {
