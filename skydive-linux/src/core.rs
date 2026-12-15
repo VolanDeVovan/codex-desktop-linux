@@ -575,6 +575,8 @@ impl Core {
             "video": [self.state.video.0, self.state.video.1],
             "chatgpt": self.chatgpt.is_some(),
             "session": self.session.as_ref().map(Session::report),
+            // The debug panel's connection figures, for the stands.
+            "link": self.state.link.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
         });
         status
     }
@@ -833,6 +835,7 @@ impl Core {
         state.pointer = None;
         state.clicked = None;
         state.focused = state.focused && state.open;
+        state.ink_previews.clear();
         // Drawings stay where they are until the user clears them or hides
         // Skydive.
         if state.ink.is_empty() {
@@ -842,6 +845,7 @@ impl Core {
 
     fn clear_drawings(&mut self) {
         self.state.ink.clear();
+        self.state.ink_previews.clear();
         if self.session.is_none() {
             self.state.shared = None;
         }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::desktop::{SharedOutput, Surfaces};
 use crate::hands::Scope;
-use crate::ink::Ink;
+use crate::ink::{Ink, Op};
 use crate::input::KeyboardState;
 use crate::session::link::LinkLine;
 
@@ -263,6 +263,9 @@ pub struct State {
     pub review: Option<Review>,
     /// The model's ink; it outlives the session until cleared.
     pub ink: Ink,
+    /// Ink still coming in, by command, as far as it has come: shown
+    /// whole, under the finished ink's animation.
+    pub ink_previews: Vec<(String, Op)>,
     /// Where the model's pointer is going, in video pixels, and since when.
     pub pointer: Option<((f32, f32), Instant)>,
     pub clicked: Option<Instant>,
@@ -325,6 +328,7 @@ impl Default for State {
             safety_check: false,
             review: None,
             ink: Ink::default(),
+            ink_previews: Vec::new(),
             pointer: None,
             clicked: None,
             video: (1024, 640),
@@ -386,6 +390,7 @@ pub struct StatusLine {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Overlay {
+    /// The finished ink, then what is still coming in.
     pub ink: Ink,
     pub video: (u32, u32),
     pub pointer: Option<((f32, f32), Instant)>,
@@ -633,7 +638,13 @@ impl State {
         let overlay =
             (self.live() || !self.ink.is_empty() || self.pointer.is_some() || debug.is_some())
                 .then(|| Overlay {
-                    ink: self.ink.clone(),
+                    ink: {
+                        let mut ink = self.ink.clone();
+                        for (_, op) in &self.ink_previews {
+                            ink.apply(op.clone(), now);
+                        }
+                        ink
+                    },
                     video: self.video,
                     pointer: self.pointer,
                     clicked: self.clicked,
@@ -719,10 +730,16 @@ mod tests {
         let now = Instant::now();
         let mut state = State::default();
         assert_eq!(state.snapshot(now).overlay, None);
-        let line = crate::ink::Op::from_command(&serde_json::json!({
-            "type": "computer.ink", "points": [[0, 0], [10, 10]]
-        }))
-        .expect("a line");
+        let crate::session::protocol::Command::Ink(line) =
+            crate::session::protocol::Command::parse(
+                &serde_json::json!({
+                    "type": "computer.ink", "tool": "pen", "points": ["0,0", "10,10"]
+                }),
+                0,
+            )
+        else {
+            panic!("a line")
+        };
         state.ink.apply(line, now);
         let snapshot = state.snapshot(now);
         assert!(snapshot.overlay.is_some());

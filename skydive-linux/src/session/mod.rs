@@ -29,31 +29,24 @@ use crate::auth::{self, Credentials};
 use crate::capture::{self, CursorImage};
 use crate::config;
 use crate::desktop::describe::{self, Facts, Keyboard};
-use crate::desktop::outputs::shared_output;
+use crate::desktop::outputs::{INSPECT, PICTURE, Picture, shared_output};
 use crate::desktop::{Bus, Plan, Rect, Refused, Route, ScreenShare, SharedOutput, survey};
 use crate::hands::{
-    Action, FromHands, Hands, Id, Interruption, Pace, REST_SKIPPED, Report, Scope, Setup, Status,
-    TAKEN_EFFECT, ToHands, now_ms,
+    Action, Coord, FromHands, Hands, Id, Interruption, Pace, REST_SKIPPED, Report, Scope, Setup,
+    Status, TAKEN_EFFECT, ToHands, now_ms,
 };
-use crate::state::{DebugKind, DebugMark, Phase, Review, State, Step};
+use crate::ink;
+use crate::state::{DebugKind, DebugMark, Guardian, GuardianOutcome, Phase, Review, State, Step};
 use link::{Link, Speech};
 use media::{Media, MediaEvent, NoMedia, Part};
-use protocol::{Command, Incoming};
+use protocol::{Command, Incoming, Safety, Update};
 use record::Record;
 
-/// Width of the video the model sees; the height follows the monitor.
-const VIDEO_WIDTH: u32 = 1024;
+/// How long the server has to take an input up (`input.accepted`) before
+/// the user is told it is not answering.
+const ACCEPT_DEADLINE: Duration = Duration::from_secs(5);
 
 const ACCOUNT_DEADLINE: Duration = Duration::from_secs(5);
-/// How long the model is quiet after its last result before the status
-/// stops saying it works: the profile has no end-of-turn command short of
-/// `task.finish`, which this helper does not get.
-const REST_AFTER: Duration = Duration::from_secs(4);
-/// What macOS tells the model when the user erases one drawing.
-const ERASED: &str = "Dismissed annotation.";
-/// What macOS tells the model when the user wipes the drawings.
-const CLEARED: &str =
-    "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates.";
 /// From the granted share to its first picture; `pipewiresrc` itself waits
 /// without a limit.
 const PICTURE_DEADLINE: Duration = Duration::from_secs(8);
@@ -65,6 +58,10 @@ const CONNECTION_DEADLINE: Duration = Duration::from_secs(20);
 /// How long the server gets to say goodbye, and the pipeline to run dry.
 const CLOSING_DEADLINE: Duration = Duration::from_millis(1500);
 const DRAINING_DEADLINE: Duration = Duration::from_millis(500);
+/// A command planned on a picture this old says the model is behind.
+const BEHIND: Duration = Duration::from_secs(5);
+/// macOS's `reasoning_effort` for its Default model speed.
+const EFFORT: &str = "xhigh";
 
 const NO_CONVERSATION: &str = "The conversation ended";
 const NO_CONNECTION: &str = "Couldn’t connect to Skydive";
@@ -72,6 +69,24 @@ const NO_SHARE: &str = "Couldn’t start screen sharing";
 const NO_HANDS: &str = "Couldn’t take control of pointer and keyboard";
 const NO_ACCOUNT: &str = "Couldn’t read your ChatGPT account";
 const SHARE_STOPPED: &str = "Screen sharing was stopped";
+const UNAVAILABLE: &str = "Skydive is unavailable";
+const IN_USE: &str = "Another Skydive session is using this account";
+const OUT_OF_USAGE: &str = "Out of usage";
+const TOO_LONG: &str = "Shorten your request to send it";
+
+/// How long the model is quiet after its last result before the status
+/// stops saying it works: the profile has no end-of-turn command short of
+/// `task.finish`, which this helper does not get.
+const REST_AFTER: Duration = Duration::from_secs(4);
+/// What macOS tells the model when the user erases one drawing.
+const ERASED: &str = "Dismissed annotation.";
+/// What macOS tells the model when the user clears the drawings.
+const CLEARED: &str =
+    "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates.";
+/// And when the display changes under a task.
+const DISPLAY_CHANGED: &str = "Continue the unfinished tasks silently using the new picture. \
+     The display changed, and earlier actions may already have taken effect. Verify their \
+     effects before repeating an action and use only current coordinates.";
 
 /// Why a session ended badly: the words for the status pill, and the cause
 /// for the log.
@@ -158,6 +173,41 @@ pub struct Start {
     pub post: Post,
 }
 
+/// The commands of one `computer.commands` batch whose results go back
+/// together, as macOS sends them.
+struct Batch {
+    waiting: Vec<Id>,
+    done: Vec<Report>,
+}
+
+/// What the session tells the model of its own accord, in macOS's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// The user erased one drawing with its ×.
+    Erased,
+    /// The user wiped the drawings.
+    Cleared,
+    /// The shared monitor changed under the task.
+    DisplayChanged,
+    /// Commands were cut short or skipped; `true` when the rest of the
+    /// reply was skipped and everything held let go.
+    Interrupted(Interruption, bool),
+}
+
+impl Notice {
+    fn words(self) -> String {
+        match self {
+            Notice::Erased => ERASED.into(),
+            Notice::Cleared => CLEARED.into(),
+            Notice::DisplayChanged => DISPLAY_CHANGED.into(),
+            Notice::Interrupted(why, false) => why.words().into(),
+            Notice::Interrupted(why, true) => {
+                format!("{} {REST_SKIPPED} {TAKEN_EFFECT}", why.words())
+            }
+        }
+    }
+}
+
 pub struct Session {
     // Dropped in this order: the hands let go of what they hold while the
     // devices are still theirs, the pipeline stops reading the stream, and
@@ -183,23 +233,33 @@ pub struct Session {
     link: Link,
     /// A request typed before the server was there to take it.
     request: Option<String>,
+    /// Voice is on, and whether the microphone is muted within it.
     voice: bool,
+    muted: bool,
     credentials: Option<Credentials>,
     plan: Option<Plan>,
     /// The route the hands are on.
     route: Option<Route>,
     shared: Option<SharedOutput>,
-    video: (u32, u32),
+    /// Where the monitor is in the picture the model gets, now.
+    picture: Picture,
+    /// The pixels the hands, the overlay and the guard work in: the
+    /// monitor's image as the picture had it when the hands started. A
+    /// later picture maps into them by the share of the monitor.
+    hands_space: (u32, u32),
     sees_pointer: bool,
     keyboard: Option<Keyboard>,
     first_frame: bool,
     offer: Option<String>,
+    offered_at: Option<Instant>,
+    opened_at: Option<Instant>,
     channel_open: bool,
     /// The server said `session.created`.
     created: bool,
     /// Skydive's pills on the shared output, in its logical pixels.
     pills: Option<Vec<Rect>>,
-    /// Commands waiting for a safety check to finish.
+    /// Commands waiting for a safety check to finish, with the capture
+    /// time of the picture they were planned on.
     held: VecDeque<(Id, Action, Option<u64>)>,
     /// Reviews under way, with the model's names for them.
     reviews: Vec<(Id, String)>,
@@ -207,7 +267,13 @@ pub struct Session {
     turn_end: Option<Id>,
     /// What the hands last said the model holds.
     held_modifiers: Vec<&'static str>,
-    composer_focused: bool,
+    /// Results that go back by batch.
+    batches: VecDeque<Batch>,
+    /// Ink still streaming in, in picture pixels.
+    previews: Vec<(String, ink::Op)>,
+    /// When the shared monitor last changed (Unix ms): commands planned on
+    /// an earlier picture are stale. (The user's input the hands judge.)
+    reshaped_at_ms: Option<u64>,
     /// The screen is locked or the system sleeps.
     locked: bool,
     /// Commands with the hands, not answered yet.
@@ -216,15 +282,14 @@ pub struct Session {
     speaking: bool,
     /// When the model, quiet since its last result, counts as resting.
     resting_at: Option<Instant>,
+    /// Inputs the server has not taken up yet, and by when it should.
+    unaccepted: Vec<(String, Instant)>,
+    /// Notices waiting for the next input to go with.
+    notices: Vec<Notice>,
+    /// Commands planned on pictures older than `BEHIND`, in a row.
+    late_commands: u32,
+    composer_focused: bool,
     events: u64,
-}
-
-/// The size of the picture the model gets of a monitor of this logical
-/// size.
-pub fn video_size(monitor: (u32, u32)) -> (u32, u32) {
-    let height =
-        (VIDEO_WIDTH as f64 * monitor.1 as f64 / monitor.0.max(1) as f64 / 2.0).round() as u32 * 2;
-    (VIDEO_WIDTH, height)
 }
 
 /// Ask the desktop for the screen: look at it, plan, and open the first
@@ -279,20 +344,34 @@ fn log_incoming(message: &Value, incoming: &Incoming, state: &mut State) {
     let kind = message["type"].as_str().unwrap_or("?");
     match incoming {
         Incoming::Created => log.add(DebugKind::Server, "session created"),
-        Incoming::Closed => log.add(DebugKind::Server, "the server closed the session"),
+        Incoming::Closed(reason) => {
+            log.add(DebugKind::Server, format!("the server closed the session ({reason})"))
+        }
         Incoming::Label(title) => log.add(DebugKind::Server, format!("title: {title}")),
         Incoming::SafetyStarted => log.add(DebugKind::Server, "safety check…"),
-        Incoming::SafetyFinished { allowed } => log.add(
+        Incoming::SafetyFinished {
+            outcome,
+            explanation,
+        } => log.add(
             DebugKind::Server,
-            if *allowed {
-                "safety check: allowed"
-            } else {
-                "safety check: blocked"
-            },
+            format!(
+                "safety check: {}{}",
+                match outcome {
+                    Safety::Allowed => "allowed",
+                    Safety::Blocked => "blocked",
+                    Safety::Unavailable => "unavailable",
+                },
+                explanation
+                    .as_ref()
+                    .map_or(String::new(), |why| format!(" ({why})"))
+            ),
         ),
-        Incoming::Accepted => log.add(DebugKind::Server, "request accepted"),
-        Incoming::Error(error) => log.add(DebugKind::Server, format!("error {error}")),
-        Incoming::Commands(_) => {
+        Incoming::Accepted(_) => log.add(DebugKind::Server, "request accepted"),
+        Incoming::Error { code, message } => {
+            log.add(DebugKind::Server, format!("error {code}: {message}"))
+        }
+        Incoming::InspectStarted(_) => log.add(DebugKind::Server, "the model looks closer"),
+        Incoming::Commands { .. } => {
             for update in message["updates"].as_array().into_iter().flatten() {
                 let id = update["command_id"].as_str().unwrap_or("?");
                 match update["op"].as_str() {
@@ -309,6 +388,33 @@ fn log_incoming(message: &Value, incoming: &Incoming, state: &mut State) {
     }
 }
 
+/// The words for an offer the server turned down.
+fn rejected(err: anyhow::Error) -> Failure {
+    let words = match err.downcast_ref::<signalling::Rejected>() {
+        Some(rejected) => match (rejected.status, rejected.code.as_deref()) {
+            (401, _) => "Sign in to ChatGPT to continue",
+            (403, _) => "This account doesn’t have Skydive access",
+            (409, _) | (_, Some("task_state_conflict")) => IN_USE,
+            (429, _) | (_, Some("rate_limit_exceeded")) => OUT_OF_USAGE,
+            (500..=599, _) => UNAVAILABLE,
+            _ => NO_CONNECTION,
+        },
+        None => NO_CONNECTION,
+    };
+    Failure { words, cause: err }
+}
+
+/// What a data-channel error means for the session: the words, where it
+/// ends it.
+fn error_ends(code: &str) -> Option<&'static str> {
+    match code {
+        "rate_limit_exceeded" => Some(OUT_OF_USAGE),
+        "task_state_conflict" => Some(IN_USE),
+        "service_unavailable_error" | "usage_check_failed" => Some(UNAVAILABLE),
+        _ => None,
+    }
+}
+
 impl Session {
     pub fn start(start: Start, state: &mut State) -> Self {
         let post = start.post.clone();
@@ -318,9 +424,12 @@ impl Session {
         state.phase = Phase::Starting(Step::Account);
         state.title.clear();
         state.notice = None;
+        state.guardian = None;
+        state.slow_connection = false;
         state.log.restart();
         state.log.add(DebugKind::Session, "session starting");
         state.link.clear();
+        let picture = Picture::of(PICTURE);
         Self {
             hands: None,
             media: None,
@@ -337,18 +446,22 @@ impl Session {
             record: Record::start(start.record),
             debug: start.debug,
             own_hidden: start.own_hidden,
-            link: Link::new((VIDEO_WIDTH, 640)),
+            link: Link::default(),
             request: start.request,
             voice: start.voice,
+            muted: false,
             credentials: None,
             plan: None,
             route: None,
             shared: None,
-            video: (VIDEO_WIDTH, 640),
+            picture,
+            hands_space: picture.content,
             sees_pointer: false,
             keyboard: None,
             first_frame: false,
             offer: None,
+            offered_at: None,
+            opened_at: None,
             channel_open: false,
             created: false,
             pills: None,
@@ -356,10 +469,16 @@ impl Session {
             reviews: Vec::new(),
             turn_end: None,
             held_modifiers: Vec::new(),
+            batches: VecDeque::new(),
+            previews: Vec::new(),
+            reshaped_at_ms: None,
             locked: false,
             in_flight: 0,
             speaking: false,
             resting_at: None,
+            unaccepted: Vec::new(),
+            notices: Vec::new(),
+            late_commands: 0,
             composer_focused: false,
             events: 0,
         }
@@ -374,9 +493,15 @@ impl Session {
         matches!(self.stage, Stage::Closing | Stage::Draining)
     }
 
-    /// When the session wants `timeout` called.
+    /// When the session wants `timeout` called: a stage's deadline, the
+    /// time an input should have been taken up by, or when a quiet model
+    /// counts as resting.
     pub fn deadline(&self) -> Option<Instant> {
-        [self.deadline, self.resting_at].into_iter().flatten().min()
+        let accept = self.unaccepted.iter().map(|(_, by)| *by).min();
+        [self.deadline, accept, self.resting_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// For `status`.
@@ -385,6 +510,8 @@ impl Session {
             "stage": format!("{:?}", self.stage),
             "route": self.route.map(Route::name),
             "shared": self.shared.as_ref().map(|shared| format!("{shared:?}")),
+            "picture": format!("{:?}", self.picture),
+            "media": self.media.as_ref().map(|media| format!("{:?}", media.equipment())),
             "keyboard": self.keyboard.as_ref().map(|keyboard| format!("{keyboard:?}")),
             "sees_pointer": self.sees_pointer,
             "pills": self.pills.as_ref().map(|pills| {
@@ -420,7 +547,21 @@ impl Session {
                     .add(DebugKind::Session, "the model is quiet: resting");
             }
         }
-        if !self.deadline.is_some_and(|deadline| deadline <= now) {
+        // An input the server did not take up: say so once, and stop
+        // waiting for it.
+        let before = self.unaccepted.len();
+        self.unaccepted.retain(|(_, by)| *by > now);
+        if self.unaccepted.len() < before {
+            state.log.add(
+                DebugKind::Server,
+                format!(
+                    "the server did not take the request up within {} s",
+                    ACCEPT_DEADLINE.as_secs()
+                ),
+            );
+            state.notify("Skydive isn’t answering");
+        }
+        if self.deadline.is_none_or(|deadline| deadline > now) {
             return None;
         }
         self.deadline = None;
@@ -454,18 +595,6 @@ impl Session {
         Self::outcome(self.close())
     }
 
-    /// The microphone out of the audio and back, voice going on: the
-    /// model hears silence meanwhile.
-    pub fn set_muted(&mut self, muted: bool, state: &mut State) {
-        state.muted = muted;
-        if let Some(media) = &mut self.media
-            && self.voice
-            && let Err(err) = media.set_muted(muted)
-        {
-            eprintln!("skydive: the microphone: {err:#}");
-        }
-    }
-
     /// Nothing is left of the model's turn: no command with the hands or
     /// waiting for a safety check, no review, no speech.
     fn quiet(&self, state: &State) -> bool {
@@ -483,44 +612,120 @@ impl Session {
         self.resting_at = self.quiet(state).then(|| Instant::now() + REST_AFTER);
     }
 
-    /// The user erased one drawing with its ×: macOS's words for it.
-    pub fn drawing_erased(&mut self, state: &mut State) {
-        state
-            .log
-            .add(DebugKind::Session, format!("to the model: {ERASED}"));
-    }
-
-    /// The user wiped the drawings: the model is told, in macOS's words
-    /// (through the same sender as `interrupted`, once it is there).
-    pub fn drawings_cleared(&mut self, state: &mut State) {
-        state
-            .log
-            .add(DebugKind::Session, format!("to the model: {CLEARED}"));
-    }
-
     /// A typed request.
     pub fn submit(&mut self, text: String, state: &mut State) {
+        if text.len() > protocol::LONGEST_INPUT {
+            state.notify(TOO_LONG);
+            return;
+        }
         state.log.add(DebugKind::User, debug::quote(&text));
         if !self.created {
             self.request = Some(text);
             return;
         }
-        let id = self.event_id();
-        self.send(protocol::request(&id, &text));
+        // The user speaks over the model: its voice stops.
+        if self.link.model_speaking() {
+            self.barge_in(state);
+        }
+        self.flush_notices();
+        self.input(&text);
         self.link.asked(Instant::now());
         state.phase = Phase::Working;
         self.stirred(state);
     }
 
+    /// One input for the model, watched until the server takes it up.
+    fn input(&mut self, text: &str) {
+        let id = self.event_id();
+        self.send(protocol::request(&id, text));
+        self.unaccepted.push((id, Instant::now() + ACCEPT_DEADLINE));
+    }
+
+    /// Tell the model something of the session's own, in macOS's words.
+    /// The server takes no input on this profile but typed text (other
+    /// sources and `computer.input.nack` are refused), so the words go as
+    /// one: at once while the model works, with the next request while it
+    /// waits or rests, so that they do not start a turn of their own.
+    pub fn tell(&mut self, notice: Notice, state: &State) {
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
+        if self.created && state.phase == Phase::Working && !state.resting {
+            self.flush_notices();
+        }
+    }
+
+    fn flush_notices(&mut self) {
+        for notice in std::mem::take(&mut self.notices) {
+            self.input(&notice.words());
+        }
+    }
+
+    /// The user wiped the drawings.
+    pub fn drawings_cleared(&mut self, state: &mut State) {
+        self.previews.clear();
+        self.show_previews(state);
+        self.notices.retain(|notice| *notice != Notice::Erased);
+        self.say(Notice::Cleared, state);
+    }
+
+    /// The user erased one drawing with its ×.
+    pub fn drawing_erased(&mut self, state: &mut State) {
+        self.say(Notice::Erased, state);
+    }
+
+    /// `tell`, and the debug log says so.
+    fn say(&mut self, notice: Notice, state: &mut State) {
+        state.log.add(
+            DebugKind::Session,
+            format!("to the model: {}", notice.words()),
+        );
+        self.tell(notice, state);
+    }
+
+    /// The model's voice is cut short: what is still to be played is
+    /// dropped here, and the server is told to drop the rest.
+    fn barge_in(&mut self, state: &mut State) {
+        if let Some(media) = &self.media {
+            media.silence_model();
+        }
+        if self.created {
+            let id = self.event_id();
+            self.send(json!({ "type": "audio_clear", "event_id": id }));
+        }
+        state.log.add(DebugKind::User, "the model's voice is cut short");
+    }
+
     pub fn set_voice(&mut self, on: bool, state: &mut State) {
+        if self.voice && !on && self.link.model_speaking() {
+            self.barge_in(state);
+        }
         self.voice = on;
+        if !on {
+            self.muted = false;
+            state.muted = false;
+        }
+        self.listen(state);
+    }
+
+    /// Mute the microphone and keep voice on, or let it through again.
+    pub fn set_muted(&mut self, muted: bool, state: &mut State) {
+        self.muted = muted;
+        state.muted = muted;
+        self.listen(state);
+    }
+
+    /// Let the microphone through while voice is on and not muted.
+    fn listen(&mut self, state: &mut State) {
+        let on = self.voice && !self.muted;
         if !on {
             state.mic_level = 0.0;
         }
+        self.link.listening(on);
         let Some(media) = &mut self.media else {
             return;
         };
-        if let Err(err) = media.set_voice(on) {
+        if let Err(err) = media.set_listening(on) {
             eprintln!("skydive: microphone: {err:#}");
             self.no_voice(state);
         }
@@ -531,10 +736,11 @@ impl Session {
         self.voice = false;
         state.voice = false;
         state.mic_level = 0.0;
+        self.link.listening(false);
         if let Some(media) = &mut self.media {
-            let _ = media.set_voice(false);
+            let _ = media.set_listening(false);
         }
-        state.notify("Voice unavailable");
+        state.notify("Couldn’t start voice");
     }
 
     pub fn set_pace(&mut self, pace: Pace) {
@@ -633,7 +839,8 @@ impl Session {
         self.record.write("out", &message);
     }
 
-    /// One command's result goes to the model.
+    /// One command's result: it goes to the model with the rest of its
+    /// batch.
     fn result(&mut self, report: Report, state: &mut State) {
         state.log.mark(
             &report.id,
@@ -653,8 +860,38 @@ impl Session {
             self.reviews.remove(index);
             state.review = None;
         }
-        let id = self.event_id();
-        self.send(protocol::result(&id, &report));
+        let batch = self
+            .batches
+            .iter_mut()
+            .find(|batch| batch.waiting.contains(&report.id));
+        match batch {
+            Some(batch) => {
+                batch.waiting.retain(|id| *id != report.id);
+                batch.done.push(report);
+            }
+            // Not of a batch this session keeps: on its own.
+            None => {
+                let id = self.event_id();
+                let held = self.held_modifiers.clone();
+                self.send(protocol::results(&id, &[report], &held));
+            }
+        }
+        // Batches go back in order, each once all of it is done.
+        while self
+            .batches
+            .front()
+            .is_some_and(|batch| batch.waiting.is_empty())
+        {
+            let Some(batch) = self.batches.pop_front() else {
+                break;
+            };
+            if batch.done.is_empty() {
+                continue;
+            }
+            let id = self.event_id();
+            let held = self.held_modifiers.clone();
+            self.send(protocol::results(&id, &batch.done, &held));
+        }
     }
 
     /// A result the session gives itself, for a command that needs no hands
@@ -671,35 +908,81 @@ impl Session {
         self.result(report, state);
     }
 
-    /// The composer has the keyboard: the model's input would land in it.
-    /// (The user's own input elsewhere is the hands' to judge.)
-    fn steered(&self) -> bool {
-        self.composer_focused
+    /// Commands were cut short or skipped: the model is told why, in
+    /// macOS's words (`cut` when the rest of the reply was skipped and
+    /// everything held let go), besides the `interrupted` results. The
+    /// server takes no other kind of input on this profile than typed
+    /// text (`computer.input.nack` and other sources are refused), so the
+    /// words go as one, at once while the model works and with the next
+    /// request otherwise.
+    fn interrupted(&mut self, why: Interruption, cut: bool, state: &mut State) {
+        self.say(Notice::Interrupted(why, cut), state);
     }
 
-    /// Commands were cut short or skipped: the model is told why, in
-    /// macOS's words. `cut` when the rest of the reply was skipped and
-    /// everything held let go.
-    ///
-    /// The words go out through the sender that carries them to the model
-    /// (the protocol's; macOS sends them with the next picture). Until it
-    /// is there they reach the debug panel only, and the `interrupted`
-    /// results with code `user_input` are what the model gets.
-    fn interrupted(&mut self, why: Interruption, cut: bool, state: &mut State) {
-        let mut words = vec![why.words()];
-        if cut {
-            words.push(REST_SKIPPED);
-            words.push(TAKEN_EFFECT);
+    /// A point of the picture, in the hands' pixels.
+    fn to_hands(&self, at: (f64, f64)) -> (f64, f64) {
+        self.picture.to_space(at, self.hands_space)
+    }
+
+    /// Hands' pixels per pixel of the monitor's image in the picture.
+    fn hands_scale(&self) -> (f64, f64) {
+        self.picture.scale_to(self.hands_space)
+    }
+
+    /// The model's command, from its picture to the hands'.
+    fn place(&self, action: Action) -> Action {
+        let (sx, sy) = self.hands_scale();
+        match action {
+            Action::Move { x, y } => {
+                let (left, top) = (
+                    self.picture.offset.0 as f64,
+                    self.picture.offset.1 as f64,
+                );
+                let place = |coord, bar: f64, scale: f64| match coord {
+                    Coord::Absolute(at) => Coord::Absolute((at - bar) * scale),
+                    Coord::Relative(by) => Coord::Relative(by * scale),
+                };
+                Action::Move {
+                    x: place(x, left, sx),
+                    y: place(y, top, sy),
+                }
+            }
+            Action::Scroll { dx, dy } => Action::Scroll {
+                dx: dx * sx,
+                dy: dy * sy,
+            },
+            Action::Review { at, wait } => Action::Review {
+                at: self.to_hands(at),
+                wait,
+            },
+            other => other,
         }
-        state.log.add(
-            DebugKind::Session,
-            format!("to the model: {}", words.join(" ")),
-        );
+    }
+
+    /// Ink from the picture's pixels to the hands' (the overlay's).
+    fn place_ink(&self, op: ink::Op) -> ink::Op {
+        let (sx, _) = self.hands_scale();
+        op.placed(
+            |(x, y)| {
+                let (x, y) = self.to_hands((x as f64, y as f64));
+                (x as f32, y as f32)
+            },
+            sx as f32,
+        )
+    }
+
+    /// The ink still streaming in, as far as it has come, for the overlay.
+    fn show_previews(&self, state: &mut State) {
+        state.ink_previews = self
+            .previews
+            .iter()
+            .map(|(id, op)| (id.clone(), self.place_ink(op.clone()).shown()))
+            .collect();
     }
 
     fn send_guard(&self) {
         if let (Some(hands), Some(pills), Some(shared)) = (&self.hands, &self.pills, &self.shared) {
-            let scale = self.video.0 as f64 / shared.logical.width.max(1.0);
+            let scale = self.hands_space.0 as f64 / shared.logical.width.max(1.0);
             hands.send(ToHands::Guard(
                 pills.iter().map(|pill| pill.scaled(scale)).collect(),
             ));
@@ -734,7 +1017,7 @@ impl Session {
             SessionEvent::Media(event) => self.media_event(event, state),
             SessionEvent::Hands(event) => self.hands_event(event, state),
             SessionEvent::Answer(result) if self.stage == Stage::Connecting => {
-                let sdp = result.map_err(failed(NO_CONNECTION))?;
+                let sdp = result.map_err(rejected)?;
                 self.media
                     .as_ref()
                     .ok_or_else(|| anyhow!("no pipeline"))
@@ -754,19 +1037,22 @@ impl Session {
             plan,
             shared,
         } = opened;
-        self.video = video_size(share.stream.size);
+        self.picture = Picture::of(share.stream.size);
+        self.hands_space = self.picture.content;
         self.sees_pointer = share.stream.cursor_metadata;
-        self.link.video(self.video);
+        self.link.picture(self.picture);
         state.log.add(
             DebugKind::Session,
             format!(
-                "sharing {} as a {}×{} picture",
+                "sharing {} as {}×{} in the {}×{} picture",
                 shared.name.as_deref().unwrap_or("the screen"),
-                self.video.0,
-                self.video.1
+                self.picture.content.0,
+                self.picture.content.1,
+                PICTURE.0,
+                PICTURE.1
             ),
         );
-        state.video = self.video;
+        state.video = self.hands_space;
         state.shared = Some(shared.clone());
         state.phase = Phase::Starting(Step::Screen);
 
@@ -780,15 +1066,37 @@ impl Session {
             .try_clone()
             .map_err(|err| failed(NO_SHARE)(err.into()))?;
         let post = self.post.clone();
-        let media = Media::start(pipewire, &share.stream, self.video, cursor, move |event| {
-            post(SessionEvent::Media(event))
-        })
+        let media = Media::start(
+            media::Setup {
+                session: self.id,
+                pipewire,
+                stream: &share.stream,
+                picture: self.picture,
+                cursor,
+            },
+            move |event| post(SessionEvent::Media(event)),
+        )
         .map_err(|no| match no {
-            NoMedia::NoEncoder => failed("No hardware video encoder")(anyhow!(
-                "GStreamer has neither nvh264enc nor vah264enc"
+            NoMedia::NoEncoder => failed("No H.264 video encoder")(anyhow!(
+                "GStreamer has none of nvh264enc, vah264enc, x264enc, openh264enc"
             )),
             NoMedia::Failed(err) => failed(NO_SHARE)(err),
         })?;
+        let equipment = media.equipment();
+        self.link.equipment(equipment);
+        state.log.add(
+            DebugKind::Session,
+            format!(
+                "video: {} scaling, {}; microphone: {}",
+                equipment.scaler.name(),
+                equipment.encoder.element(),
+                match (equipment.microphone, equipment.echo_cancel) {
+                    (false, _) => "none (no sound server)",
+                    (true, true) => "with echo cancellation",
+                    (true, false) => "without echo cancellation",
+                }
+            ),
+        );
         self.media = Some(media);
 
         let (post, ended) = (self.post.clone(), share.ended());
@@ -800,9 +1108,7 @@ impl Session {
         self.plan = Some(plan);
         self.shared = Some(shared);
         self.step = None;
-        if self.voice {
-            self.set_voice(true, state);
-        }
+        self.listen(state);
         self.enter(Stage::Picture, Some(PICTURE_DEADLINE));
         Ok(false)
     }
@@ -831,7 +1137,7 @@ impl Session {
             Setup {
                 route,
                 shared: shared.clone(),
-                video: self.video,
+                video: self.hands_space,
                 eis,
                 clipboard,
                 pace: self.pace,
@@ -865,17 +1171,20 @@ impl Session {
 
     /// There is a picture and there are hands to offer: tell the server.
     fn connect(&mut self, state: &mut State) -> Flow {
-        let (Some(sdp), Some(keyboard), Some(route), Some(credentials)) = (
+        let (Some(sdp), Some(keyboard), Some(route), Some(credentials), Some(shared)) = (
             self.offer.take(),
             &self.keyboard,
             self.route,
             self.credentials.take(),
+            &self.shared,
         ) else {
             return Err(failed(NO_CONNECTION)(anyhow!("nothing to offer")));
         };
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let context = describe::context(&Facts {
-            video: self.video,
+            picture: PICTURE,
+            inspect: INSPECTS.then_some(INSPECT),
+            text_size: self.picture.text_size(shared.logical.width),
             desktop: desktop.as_deref(),
             route,
             keyboard,
@@ -884,18 +1193,62 @@ impl Session {
             debug_panel: self.debug,
             own_hidden: self.own_hidden,
         });
+        if context.len() > describe::LONGEST_CONTEXT {
+            return Err(failed("Shorten your custom instructions")(anyhow!(
+                "the context is {} bytes, over the server's {}",
+                context.len(),
+                describe::LONGEST_CONTEXT
+            )));
+        }
         self.record.write("context", &json!(context));
-        let body = signalling::offer(&sdp, &context);
+        let body = signalling::offer(&signalling::Ask {
+            sdp: &sdp,
+            context: &context,
+            effort: EFFORT,
+            inspect: INSPECTS,
+            // macOS marks every offer after the first of a run.
+            instant_connect: self.id > 1,
+        });
         let post = self.post.clone();
         self.step = Some(Task::spawn(async move {
             post(SessionEvent::Answer(
                 signalling::exchange(&credentials, &body).await,
             ));
         }));
+        self.offered_at = Some(Instant::now());
         self.enter(Stage::Connecting, Some(CONNECTION_DEADLINE));
         state.phase = Phase::Starting(Step::Connection);
         state.log.add(DebugKind::Session, "connecting");
         Ok(false)
+    }
+
+    /// The shared monitor's frames changed size: a new mode, scale or
+    /// turn. The picture is refitted; where the monitor's shape changed,
+    /// what the hands hold is let go and the model is told to look again.
+    fn reshaped(&mut self, size: (u32, u32), state: &mut State) {
+        let picture = Picture::of(size);
+        state.log.add(
+            DebugKind::Session,
+            format!("the shared monitor is now {}×{}", size.0, size.1),
+        );
+        if picture == self.picture {
+            return;
+        }
+        self.picture = picture;
+        self.link.picture(picture);
+        if let Some(media) = &self.media {
+            media.refit(picture);
+        }
+        // What the hands still have to do was planned on the old picture.
+        if let Some(hands) = &self.hands {
+            hands.send(ToHands::Interrupt(Interruption::StaleContext));
+        }
+        self.reshaped_at_ms = Some(now_ms());
+        self.previews.clear();
+        self.show_previews(state);
+        if self.created {
+            self.tell(Notice::DisplayChanged, state);
+        }
     }
 
     fn media_event(&mut self, event: MediaEvent, state: &mut State) -> Flow {
@@ -915,9 +1268,14 @@ impl Session {
                     return self.take_hands(route, state);
                 }
             }
+            MediaEvent::Resized(size) => {
+                self.link.capture(Some(size));
+                self.reshaped(size, state);
+            }
             MediaEvent::Cursor(x, y) => {
                 if let Some(hands) = &self.hands {
-                    hands.send(ToHands::CursorSeen(x, y));
+                    let (sx, sy) = self.hands_scale();
+                    hands.send(ToHands::CursorSeen(x * sx, y * sy));
                 }
             }
             MediaEvent::Offer(sdp) => {
@@ -928,6 +1286,7 @@ impl Session {
             }
             MediaEvent::ChannelOpen => {
                 self.channel_open = true;
+                self.opened_at = Some(Instant::now());
                 state.log.add(DebugKind::Session, "connected");
                 if self.stage == Stage::Connecting {
                     self.step = None;
@@ -937,10 +1296,15 @@ impl Session {
             MediaEvent::Message(text) => return self.message(&text, state),
             MediaEvent::ChannelClosed => return self.drain(),
             MediaEvent::Level(level) => {
-                if self.voice {
+                if self.voice && !self.muted {
                     state.mic_level = state.mic_level * 0.5 + level * 0.5;
                     match self.link.you(level, Instant::now()) {
-                        Some(Speech::Began) => state.log.add(DebugKind::User, "speaking…"),
+                        Some(Speech::Began) => {
+                            state.log.add(DebugKind::User, "speaking…");
+                            if self.link.model_speaking() {
+                                self.barge_in(state);
+                            }
+                        }
                         Some(Speech::Ended(lasted)) => state.log.add(
                             DebugKind::User,
                             format!("stopped speaking ({:.1} s)", lasted.as_secs_f32()),
@@ -967,6 +1331,8 @@ impl Session {
                 None => {}
             },
             MediaEvent::Stats(counters) => {
+                let lossy = counters.loss.is_some_and(|loss| loss > 0.1);
+                state.slow_connection = lossy || self.late_commands >= 2;
                 state.link = self.link.counters(counters, Instant::now());
             }
             // The server tears SCTP down right after its goodbye.
@@ -1083,13 +1449,34 @@ impl Session {
         Ok(false)
     }
 
+    /// The startup figures macOS reports, once the session exists.
+    fn report_startup(&mut self) {
+        let (Some(offered), Some(opened)) = (self.offered_at, self.opened_at) else {
+            return;
+        };
+        let now = Instant::now();
+        let id = self.event_id();
+        self.send(json!({
+            "type": "telemetry.report",
+            "event_id": id,
+            "records": [{
+                "type": "startup",
+                "observed_at_ntp_ms": crate::abs_capture_time::ntp_ms_of_unix_ms(now_ms()),
+                "data": {
+                    "offer_to_data_channel_open_ms": opened.duration_since(offered).as_millis() as u64,
+                    "data_channel_open_to_session_created_ms": now.duration_since(opened).as_millis() as u64,
+                },
+            }],
+        }));
+    }
+
     /// One data-channel message.
     fn message(&mut self, text: &str, state: &mut State) -> Flow {
         let parsed: Value = serde_json::from_str(text).unwrap_or_default();
         self.record.write("in", &parsed);
         self.link.received(Instant::now());
-        let incoming = Incoming::parse(&parsed);
-        if matches!(&incoming, Incoming::Commands(commands) if !commands.is_empty()) {
+        let incoming = Incoming::parse(&parsed, now_ms());
+        if matches!(&incoming, Incoming::Commands { updates, .. } if !updates.is_empty()) {
             self.answered(state);
         }
         log_incoming(&parsed, &incoming, state);
@@ -1097,41 +1484,85 @@ impl Session {
             Incoming::Created => {
                 self.created = true;
                 state.phase = Phase::Ready;
+                self.report_startup();
                 if let Some(text) = self.request.take() {
                     self.submit(text, state);
                 }
             }
-            Incoming::Closed => return self.drain(),
+            Incoming::Closed(reason) => {
+                if reason != "client_closed" && !self.ending() {
+                    return Err(failed(NO_CONVERSATION)(anyhow!(
+                        "the server closed the session: {reason}"
+                    )));
+                }
+                return self.drain();
+            }
             Incoming::Label(title) => state.title = title,
-            Incoming::SafetyStarted => state.safety_check = true,
-            Incoming::SafetyFinished { allowed } => {
+            Incoming::SafetyStarted => {
+                state.safety_check = true;
+                state.guardian = None;
+            }
+            Incoming::SafetyFinished {
+                outcome,
+                explanation,
+            } => {
                 state.safety_check = false;
                 let held = std::mem::take(&mut self.held);
-                if allowed {
-                    for (id, action, basis) in held {
-                        self.act(id, action, basis, state);
+                if outcome == Safety::Allowed {
+                    for (id, action, seen_ms) in held {
+                        self.act(id, action, seen_ms, state);
                     }
                 } else {
-                    state.notify("Action blocked by auto-review");
+                    // The pill says it, with the check's explanation.
+                    state.guardian = Some(Guardian {
+                        outcome: match outcome {
+                            Safety::Unavailable => GuardianOutcome::Unavailable,
+                            _ => GuardianOutcome::Blocked,
+                        },
+                        explanation: explanation.unwrap_or_default(),
+                    });
                     for (id, _, _) in held {
                         self.answer(id, Status::Interrupted, state);
                     }
                 }
             }
-            Incoming::Accepted => {
+            Incoming::Accepted(id) => {
+                self.unaccepted.retain(|(waiting, _)| *waiting != id);
                 if state.phase == Phase::Ready {
                     state.phase = Phase::Working;
                 }
             }
-            Incoming::Error(error) => {
-                eprintln!("skydive: server error: {error}");
+            Incoming::Error { code, message } => {
+                eprintln!("skydive: server error: {code}: {message}");
                 if !self.created {
-                    return Err(failed(NO_CONNECTION)(anyhow!("realtime/sd: {error}")));
+                    return Err(failed(error_ends(&code).unwrap_or(NO_CONNECTION))(anyhow!(
+                        "realtime/sd: {code}: {message}"
+                    )));
+                }
+                if let Some(words) = error_ends(&code) {
+                    return Err(failed(words)(anyhow!("realtime/sd: {code}: {message}")));
+                }
+                if code == "oversized" {
+                    state.notify(TOO_LONG);
                 }
             }
-            Incoming::Commands(commands) => {
-                for (id, command, basis) in commands {
-                    if self.command(id, command, basis, state)? {
+            Incoming::InspectStarted(_) => {}
+            Incoming::Commands { updates, .. } => {
+                let ready: Vec<Id> = updates
+                    .iter()
+                    .filter_map(|update| match update {
+                        Update::Ready { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !ready.is_empty() {
+                    self.batches.push_back(Batch {
+                        waiting: ready,
+                        done: Vec::new(),
+                    });
+                }
+                for update in updates {
+                    if self.update(update, state)? {
                         return Ok(true);
                     }
                 }
@@ -1142,15 +1573,71 @@ impl Session {
         Ok(false)
     }
 
-    fn command(&mut self, id: Id, command: Command, basis: Option<u64>, state: &mut State) -> Flow {
+    /// One update of a batch: a preview grows, or a command is whole.
+    fn update(&mut self, update: Update, state: &mut State) -> Flow {
+        match update {
+            // An eraser takes nothing away before it is whole.
+            Update::Begin {
+                id,
+                preview: Some(op),
+            } if !matches!(&op, ink::Op::Stroke(stroke) if stroke.tool == ink::Tool::Eraser) => {
+                self.previews.push((id, op));
+                self.show_previews(state);
+            }
+            Update::Begin { .. } => {}
+            Update::Append { id, field, more } => {
+                if let Some((_, op)) = self.previews.iter_mut().find(|(at, _)| *at == id) {
+                    op.extend(&field, &more);
+                    self.show_previews(state);
+                }
+            }
+            Update::Cancelled { id } => {
+                self.previews.retain(|(at, _)| *at != id);
+                self.show_previews(state);
+            }
+            Update::Ready {
+                id,
+                mut command,
+                seen_ms,
+            } => {
+                if self.previews.iter().any(|(at, _)| *at == id) {
+                    self.previews.retain(|(at, _)| *at != id);
+                    self.show_previews(state);
+                    // Shown as it came: it stays, without drawing itself
+                    // again.
+                    if let Command::Ink(op) = command {
+                        command = Command::Ink(op.shown());
+                    }
+                }
+                if let Some(seen) = seen_ms {
+                    let lag = Duration::from_millis(now_ms().saturating_sub(seen));
+                    self.link.command_lag(lag);
+                    self.late_commands = if lag > BEHIND {
+                        self.late_commands + 1
+                    } else {
+                        0
+                    };
+                }
+                return self.command(id, command, seen_ms, state);
+            }
+        }
+        Ok(false)
+    }
+
+    fn command(&mut self, id: Id, command: Command, seen_ms: Option<u64>, state: &mut State) -> Flow {
         match command {
             Command::Ink(op) => {
-                if op != crate::ink::Op::Clear {
+                if op == ink::Op::Clear {
+                    self.previews.clear();
+                    self.show_previews(state);
+                } else {
                     state.phase = Phase::Working;
                 }
-                state.ink.apply(op, Instant::now());
+                state.ink.apply(self.place_ink(op), Instant::now());
                 self.answer(id, Status::Succeeded, state);
             }
+            // A closer look needs no hands: the next frames are the look.
+            Command::Inspect => self.answer(id, Status::Succeeded, state),
             Command::Hangup => {
                 self.answer(id, Status::Succeeded, state);
                 return self.close();
@@ -1166,32 +1653,43 @@ impl Session {
             // after what the turn still has them doing.
             Command::Stop => {
                 self.turn_end = Some(id.clone());
-                self.act(id, Action::Stop, basis, state);
+                self.act(id, Action::Stop, seen_ms, state);
             }
             Command::Review { at, wait, action } => {
                 self.reviews.push((id.clone(), action));
                 state.phase = Phase::Working;
-                self.act(id, Action::Review { at, wait }, basis, state);
+                let review = self.place(Action::Review { at, wait });
+                self.act(id, review, seen_ms, state);
             }
             Command::Act(action) => {
                 state.phase = Phase::Working;
-                self.act(id, action, basis, state);
+                let action = self.place(action);
+                self.act(id, action, seen_ms, state);
             }
         }
         Ok(false)
     }
 
-    /// Give a command to the hands, unless the user has the machine or a
-    /// safety check has to pass first.
-    fn act(&mut self, id: Id, action: Action, basis: Option<u64>, state: &mut State) {
-        if self.steered() && action != Action::Stop {
+    /// Whether a command was planned on a picture from before the shared
+    /// monitor changed: macOS skips those ("stale input context"). Against
+    /// the user's own input the hands judge it, by the same capture time.
+    fn before_reshape(&self, seen_ms: Option<u64>) -> bool {
+        matches!((seen_ms, self.reshaped_at_ms), (Some(seen), Some(at)) if seen < at)
+    }
+
+    /// Give a command to the hands, unless the composer has the keyboard,
+    /// it was planned on a picture of another monitor shape, or a safety
+    /// check has to pass first.
+    fn act(&mut self, id: Id, action: Action, seen_ms: Option<u64>, state: &mut State) {
+        let stop = action == Action::Stop;
+        if !stop && (self.composer_focused || self.before_reshape(seen_ms)) {
             self.answer(id, Status::Interrupted, state);
         } else if state.safety_check {
             state.log.mark(&id, DebugMark::Held);
-            self.held.push_back((id, action, basis));
+            self.held.push_back((id, action, seen_ms));
         } else if let Some(hands) = &self.hands {
             self.in_flight += 1;
-            hands.send(ToHands::Run(id, action, basis));
+            hands.send(ToHands::Run(id, action, seen_ms));
         }
     }
 
@@ -1237,13 +1735,47 @@ impl Session {
     }
 }
 
+/// Whether the offer says the client answers `computer.inspect`.
+const INSPECTS: bool = true;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn video_keeps_the_monitor_aspect() {
-        assert_eq!(video_size((1920, 1200)), (1024, 640));
-        assert_eq!(video_size((3840, 2160)), (1024, 576));
+    fn the_model_is_told_in_macos_words() {
+        assert_eq!(
+            Notice::Interrupted(Interruption::UserInput(Scope::Pointer), true).words(),
+            "Blocked or interrupted by user input. The rest of the affected reply was \
+             skipped. All held keys, modifiers, and mouse buttons were released. Earlier \
+             commands may already have taken effect. Use this picture to decide what to do \
+             next. Do not repeat those actions blindly."
+        );
+        assert_eq!(
+            Notice::Interrupted(Interruption::StaleContext, false).words(),
+            "Skipped Skydive command: stale input context."
+        );
+        assert!(Notice::DisplayChanged.words().starts_with("Continue the unfinished tasks"));
+        assert_eq!(Notice::Erased.words(), "Dismissed annotation.");
+    }
+
+    #[test]
+    fn server_errors_are_told_in_macos_words() {
+        let rejected = |status, code: Option<&str>| {
+            super::rejected(anyhow::Error::new(signalling::Rejected {
+                status,
+                code: code.map(str::to_string),
+                text: String::new(),
+            }))
+            .words
+        };
+        assert_eq!(rejected(401, None), "Sign in to ChatGPT to continue");
+        assert_eq!(rejected(409, None), IN_USE);
+        assert_eq!(rejected(400, Some("rate_limit_exceeded")), OUT_OF_USAGE);
+        assert_eq!(rejected(503, None), UNAVAILABLE);
+        assert_eq!(rejected(400, None), NO_CONNECTION);
+        assert_eq!(super::rejected(anyhow!("timeout")).words, NO_CONNECTION);
+        assert_eq!(error_ends("usage_check_failed"), Some(UNAVAILABLE));
+        assert_eq!(error_ends("invalid_event"), None);
     }
 }
