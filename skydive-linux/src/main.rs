@@ -11,6 +11,7 @@ const USAGE: &str = "usage:
   codex-skydive-linux toggle|open|hide     show, focus or hide the composer (starts the helper if needed)
   codex-skydive-linux voice                switch between voice and typing
   codex-skydive-linux stop                 stop the task
+  codex-skydive-linux continue             let a review go on before its countdown ends
   codex-skydive-linux submit TEXT          send a typed request
   codex-skydive-linux settings|status|quit";
 
@@ -43,7 +44,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        "hide" | "voice" | "stop" | "settings" | "quit" | "submit" => {
+        "hide" | "voice" | "stop" | "continue" | "settings" | "quit" | "submit" => {
             let rest: Vec<String> = args.collect();
             let line = if rest.is_empty() {
                 verb
