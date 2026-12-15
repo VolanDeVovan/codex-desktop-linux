@@ -28,7 +28,7 @@ stand = []
 anyhow = "1"
 # GPUI brings ashpd with async-io, and the two runtimes exclude each other
 # there. Its futures run on any executor, the core's included.
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard", "global_shortcuts"] }
 reis = "0.7"
 calloop = "0.14"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util", "process"] }

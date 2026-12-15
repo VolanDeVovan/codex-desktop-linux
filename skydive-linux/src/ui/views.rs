@@ -11,7 +11,7 @@ use gpui::{
 
 use super::{Act, Shown, UiAction};
 use crate::ink::{self, Mark, Tool};
-use crate::state::{ComposerKind, DebugKind, DebugLine, DebugMark, DebugPanel};
+use crate::state::{Button, ComposerKind, DebugKind, DebugLine, DebugMark, DebugPanel};
 
 pub const TOP_OFFSET: f32 = 12.0;
 pub const COMPOSER_HEIGHT: f32 = 52.0;
@@ -25,7 +25,11 @@ pub const STATUS_GAP: f32 = 8.0;
 pub const STOP_DIAMETER: f32 = 20.0;
 const BUTTON_PADDING: f32 = 10.0;
 pub const BUTTON_TEXT: f32 = 12.0;
-pub const CLEAR: &str = "Clear";
+/// A card: the status pill with more to say.
+pub const CARD_WIDTH: f32 = 420.0;
+pub const CARD_PADDING: f32 = 14.0;
+pub const CARD_DETAIL_TEXT: f32 = 12.5;
+pub const CARD_LINE: f32 = 17.0;
 
 const RIM: u32 = 0x78aeffd0;
 const TEXT: u32 = 0xf4f6ffff;
@@ -368,6 +372,23 @@ fn debug_panel(panel: &DebugPanel) -> impl IntoElement {
                     })),
             )
         })
+        // What the model's keyboard holds: nothing, once a command is over.
+        .when_some(panel.keys.clone(), |block, keys| {
+            block.child(
+                div()
+                    .pb(px(4.))
+                    .mb(px(4.))
+                    .border_b_1()
+                    .border_color(rgba(0xffffff20))
+                    .truncate()
+                    .text_color(rgba(if keys.contains("holds") {
+                        0xffd23cff
+                    } else {
+                        0x9fe3c0ff
+                    }))
+                    .child(SharedString::from(keys)),
+            )
+        })
         .when(lines.is_empty(), |panel| {
             panel.child(
                 div()
@@ -387,6 +408,9 @@ pub struct Composer {
     focus: FocusHandle,
     draft: Vec<char>,
     cursor: usize,
+    /// Which earlier request Up and Down have brought back, and the draft
+    /// they took the place of.
+    recall: Option<(usize, Vec<char>)>,
     caret_lit: bool,
     _watch: Subscription,
     _blink: Option<Task<()>>,
@@ -417,6 +441,7 @@ impl Composer {
             focus: cx.focus_handle(),
             draft: Vec::new(),
             cursor: 0,
+            recall: None,
             caret_lit: true,
             _blink: blink,
         }
@@ -446,12 +471,49 @@ impl Composer {
         self.cursor = start;
     }
 
+    /// Up (back) or Down (forward) through the earlier requests; past the
+    /// newest is the draft that was there.
+    fn recall(&mut self, history: &[String], back: bool) {
+        let at = match (&self.recall, back) {
+            (None, false) => return,
+            (None, true) if history.is_empty() => return,
+            (None, true) => history.len() - 1,
+            (Some((at, _)), true) => at.saturating_sub(1),
+            (Some((at, _)), false) if at + 1 < history.len() => at + 1,
+            (Some(_), false) => {
+                if let Some((_, draft)) = self.recall.take() {
+                    self.draft = draft;
+                    self.cursor = self.draft.len();
+                }
+                return;
+            }
+        };
+        let draft = match self.recall.take() {
+            Some((_, draft)) => draft,
+            None => std::mem::take(&mut self.draft),
+        };
+        self.draft = history[at].chars().collect();
+        self.cursor = self.draft.len();
+        self.recall = Some((at, draft));
+    }
+
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let mods = &keystroke.modifiers;
         let command = mods.control || mods.platform || mods.alt;
         match keystroke.key.as_str() {
+            "up" | "down" => {
+                let history = self
+                    .shown
+                    .read(cx)
+                    .0
+                    .composer
+                    .as_ref()
+                    .map(|composer| composer.history.clone());
+                self.recall(&history.unwrap_or_default(), keystroke.key == "up");
+            }
             "enter" => {
+                self.recall = None;
                 let text: String = std::mem::take(&mut self.draft).into_iter().collect();
                 self.cursor = 0;
                 if text.trim().is_empty() {
@@ -463,6 +525,7 @@ impl Composer {
             "escape" if !self.draft.is_empty() => {
                 self.draft.clear();
                 self.cursor = 0;
+                self.recall = None;
             }
             "escape" => (self.act)(UiAction::Escape),
             "backspace" if mods.control => self.delete_word(),
@@ -616,7 +679,8 @@ impl Render for Composer {
             window.focus(&self.focus, cx);
         }
         if self.kind == ComposerKind::Blossom {
-            return blossom(self.act.clone(), composer.mic_level).into_any_element();
+            return blossom(self.act.clone(), composer.mic_level, composer.muted)
+                .into_any_element();
         }
 
         let compact = self.kind == ComposerKind::Passive;
@@ -676,7 +740,9 @@ impl Render for Composer {
 
 /// The voice indicator: six petals that swell with the microphone level,
 /// the model's arrow in the middle.
-fn blossom(act: Act, level: f32) -> impl IntoElement {
+fn blossom(act: Act, level: f32, muted: bool) -> impl IntoElement {
+    let level = if muted { 0.0 } else { level };
+    let petals = if muted { 0x8a93a8c0 } else { 0x62a8ffd0 };
     let center = BLOSSOM_SIZE / 2.0;
     let petal = 15.0 + level * 5.0;
     let reach = 13.0 + level * 4.0;
@@ -694,7 +760,7 @@ fn blossom(act: Act, level: f32) -> impl IntoElement {
                 .top(px(center + angle.sin() * reach - petal))
                 .size(px(petal * 2.0))
                 .rounded_full()
-                .bg(with_alpha(0x62a8ffd0, 0.75 + level * 0.25)),
+                .bg(with_alpha(petals, 0.75 + level * 0.25)),
         );
     }
     flower
@@ -743,37 +809,80 @@ impl Status {
     }
 }
 
+/// What a button on the status pill does.
+fn pressed(button: Button) -> UiAction {
+    match button {
+        Button::Clear => UiAction::ClearDrawings,
+        Button::Mute | Button::Unmute => UiAction::ToggleMute,
+        Button::Dismiss(what) => UiAction::Dismiss(what),
+    }
+}
+
 impl Render for Status {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.shown.read(cx).0.clone();
         let Some(line) = &snapshot.status else {
             return div();
         };
-        let (stop, clear) = (self.act.clone(), self.act.clone());
-        div()
-            .size_full()
-            .rounded(px(STATUS_HEIGHT / 2.0))
-            .bg(glass(snapshot.blur))
-            .border_1()
-            .border_color(rgba(0xffffff30))
-            .px(px(STATUS_PADDING))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(STATUS_GAP))
-            .child(
-                div()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(STATUS_TEXT))
-                    .text_color(rgba(0xe6ebffff))
-                    .child(SharedString::from(line.text.clone())),
-            )
-            .when(line.clear, |pill| {
-                pill.child(text_button(CLEAR, move || clear(UiAction::ClearDrawings)))
-            })
-            .when(line.stop, |pill| {
-                pill.child(stop_button(stop, STOP_DIAMETER))
-            })
+        let buttons = line.buttons.iter().map(|&button| {
+            let act = self.act.clone();
+            text_button(button.label(), move || act(pressed(button)))
+        });
+        let stop = line
+            .stop
+            .then(|| stop_button(self.act.clone(), STOP_DIAMETER));
+        let title = div()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(STATUS_TEXT))
+            .text_color(rgba(0xe6ebffff));
+        match &line.detail {
+            // A card: the title and its buttons, the words under them.
+            Some(detail) => div()
+                .size_full()
+                .rounded(px(14.))
+                .bg(glass(snapshot.blur))
+                .border_1()
+                .border_color(rgba(0xffffff30))
+                .p(px(CARD_PADDING))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(STATUS_GAP))
+                        .child(
+                            title
+                                .flex_1()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(line.text.clone())),
+                        )
+                        .children(buttons)
+                        .children(stop),
+                )
+                .child(
+                    div()
+                        .text_size(px(CARD_DETAIL_TEXT))
+                        .line_height(px(CARD_LINE))
+                        .text_color(rgba(0xc9d0e6ff))
+                        .child(SharedString::from(detail.clone())),
+                ),
+            None => div()
+                .size_full()
+                .rounded(px(STATUS_HEIGHT / 2.0))
+                .bg(glass(snapshot.blur))
+                .border_1()
+                .border_color(rgba(0xffffff30))
+                .px(px(STATUS_PADDING))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(STATUS_GAP))
+                .child(title.child(SharedString::from(line.text.clone())))
+                .children(buttons)
+                .children(stop),
+        }
     }
 }

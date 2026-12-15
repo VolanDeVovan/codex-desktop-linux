@@ -45,6 +45,13 @@ use record::Record;
 const VIDEO_WIDTH: u32 = 1024;
 
 const ACCOUNT_DEADLINE: Duration = Duration::from_secs(5);
+/// How long the model is quiet after its last result before the status
+/// stops saying it works: the profile has no end-of-turn command short of
+/// `task.finish`, which this helper does not get.
+const REST_AFTER: Duration = Duration::from_secs(4);
+/// What macOS tells the model when the user wipes the drawings.
+const CLEARED: &str =
+    "User cleared desktop shapes, labels and ink. Tools reset. Start with absolute coordinates.";
 /// From the granted share to its first picture; `pipewiresrc` itself waits
 /// without a limit.
 const PICTURE_DEADLINE: Duration = Duration::from_secs(8);
@@ -198,6 +205,12 @@ pub struct Session {
     composer_focused: bool,
     /// The screen is locked or the system sleeps.
     locked: bool,
+    /// Commands with the hands, not answered yet.
+    in_flight: usize,
+    /// The model speaks.
+    speaking: bool,
+    /// When the model, quiet since its last result, counts as resting.
+    resting_at: Option<Instant>,
     events: u64,
 }
 
@@ -338,6 +351,9 @@ impl Session {
             turn_end: None,
             held_modifiers: Vec::new(),
             locked: false,
+            in_flight: 0,
+            speaking: false,
+            resting_at: None,
             composer_focused: false,
             events: 0,
         }
@@ -354,7 +370,7 @@ impl Session {
 
     /// When the session wants `timeout` called.
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        [self.deadline, self.resting_at].into_iter().flatten().min()
     }
 
     /// For `status`.
@@ -388,6 +404,19 @@ impl Session {
 
     /// The deadline passed.
     pub fn timeout(&mut self, state: &mut State) -> Option<Outcome> {
+        let now = Instant::now();
+        if self.resting_at.is_some_and(|at| at <= now) {
+            self.resting_at = None;
+            if state.phase == Phase::Working && self.quiet(state) {
+                state.resting = true;
+                state
+                    .log
+                    .add(DebugKind::Session, "the model is quiet: resting");
+            }
+        }
+        if !self.deadline.is_some_and(|deadline| deadline <= now) {
+            return None;
+        }
         self.deadline = None;
         Self::outcome(match self.stage {
             Stage::Account => Err(failed(NO_ACCOUNT)(anyhow!(
@@ -411,9 +440,49 @@ impl Session {
         })
     }
 
-    /// The user's stop, the model's hangup, or the helper leaving.
-    pub fn stop(&mut self) -> Option<Outcome> {
+    /// The user's stop or the helper leaving, and why, in macOS's words
+    /// where it has them ("Escape pressed twice", "Stop shortcut pressed").
+    pub fn stop(&mut self, why: &str, state: &mut State) -> Option<Outcome> {
+        state.log.add(DebugKind::User, format!("stop: {why}"));
+        self.record.write("stop", &json!({ "reason": why }));
         Self::outcome(self.close())
+    }
+
+    /// The microphone out of the audio and back, voice going on: the
+    /// model hears silence meanwhile.
+    pub fn set_muted(&mut self, muted: bool, state: &mut State) {
+        state.muted = muted;
+        if let Some(media) = &mut self.media
+            && self.voice
+            && let Err(err) = media.set_muted(muted)
+        {
+            eprintln!("skydive: the microphone: {err:#}");
+        }
+    }
+
+    /// Nothing is left of the model's turn: no command with the hands or
+    /// waiting for a safety check, no review, no speech.
+    fn quiet(&self, state: &State) -> bool {
+        self.in_flight == 0
+            && self.held.is_empty()
+            && !self.speaking
+            && !state.safety_check
+            && state.review.is_none()
+    }
+
+    /// Something of the model's turn happened: it works, and rests only
+    /// once it has been quiet a while after it.
+    fn stirred(&mut self, state: &mut State) {
+        state.resting = false;
+        self.resting_at = self.quiet(state).then(|| Instant::now() + REST_AFTER);
+    }
+
+    /// The user wiped the drawings: the model is told, in macOS's words
+    /// (through the same sender as `interrupted`, once it is there).
+    pub fn drawings_cleared(&mut self, state: &mut State) {
+        state
+            .log
+            .add(DebugKind::Session, format!("to the model: {CLEARED}"));
     }
 
     /// A typed request.
@@ -427,6 +496,7 @@ impl Session {
         self.send(protocol::request(&id, &text));
         self.link.asked(Instant::now());
         state.phase = Phase::Working;
+        self.stirred(state);
     }
 
     pub fn set_voice(&mut self, on: bool, state: &mut State) {
@@ -868,12 +938,18 @@ impl Session {
             MediaEvent::ModelLevel(level) => match self.link.model(level, Instant::now()) {
                 Some(Speech::Began) => {
                     self.answered(state);
+                    self.speaking = true;
+                    self.stirred(state);
                     state.log.add(DebugKind::Model, "speaking…");
                 }
-                Some(Speech::Ended(lasted)) => state.log.add(
-                    DebugKind::Model,
-                    format!("stopped speaking ({:.1} s)", lasted.as_secs_f32()),
-                ),
+                Some(Speech::Ended(lasted)) => {
+                    self.speaking = false;
+                    self.stirred(state);
+                    state.log.add(
+                        DebugKind::Model,
+                        format!("stopped speaking ({:.1} s)", lasted.as_secs_f32()),
+                    );
+                }
                 None => {}
             },
             MediaEvent::Stats(counters) => {
@@ -928,11 +1004,13 @@ impl Session {
             }
             FromHands::Ready(_) => {}
             FromHands::Done(report) => {
+                self.in_flight = self.in_flight.saturating_sub(1);
                 self.held_modifiers = report.held.clone();
                 if report.why == Some(Interruption::StaleContext) {
                     self.interrupted(Interruption::StaleContext, false, state);
                 }
                 self.result(report, state);
+                self.stirred(state);
             }
             FromHands::Learned(what) => state.log.add(DebugKind::Session, what),
             FromHands::Keys(keys) => state.keys = Some(keys),
@@ -1043,6 +1121,7 @@ impl Session {
                         return Ok(true);
                     }
                 }
+                self.stirred(state);
             }
             Incoming::Other => {}
         }
@@ -1097,6 +1176,7 @@ impl Session {
             state.log.mark(&id, DebugMark::Held);
             self.held.push_back((id, action, basis));
         } else if let Some(hands) = &self.hands {
+            self.in_flight += 1;
             hands.send(ToHands::Run(id, action, basis));
         }
     }

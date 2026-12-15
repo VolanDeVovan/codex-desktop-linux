@@ -18,7 +18,7 @@ use gpui::{App, AppContext as _};
 use tokio::sync::watch;
 
 use crate::desktop::{Rect, Surfaces};
-use crate::state::Snapshot;
+use crate::state::{Dismiss, Snapshot};
 
 /// What the user did on a surface, and what the surfaces found out.
 #[derive(Debug)]
@@ -37,6 +37,9 @@ pub enum UiAction {
     Stop,
     Hide,
     ClearDrawings,
+    /// The microphone off and on again, voice going on.
+    ToggleMute,
+    Dismiss(Dismiss),
     /// Where the pills are on the shared output, in its logical pixels;
     /// None when they could not be put on that output.
     Placed(Option<Vec<Rect>>),

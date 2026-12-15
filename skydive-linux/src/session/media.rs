@@ -316,6 +316,20 @@ impl Media {
         if on == self.microphone.is_some() {
             return Ok(());
         }
+        self.set_muted(!on)?;
+        if self.speaker {
+            cue(on);
+        }
+        Ok(())
+    }
+
+    /// The microphone out of the mixer and back, without the cue: the
+    /// mixer goes on with silence, and voice with it.
+    pub fn set_muted(&mut self, muted: bool) -> Result<()> {
+        let on = !muted;
+        if on == self.microphone.is_some() {
+            return Ok(());
+        }
         let mixer = self.pipeline.by_name("mix").context("the audio mixer")?;
         if on {
             self.microphone = Some(add_microphone(&self.pipeline, &mixer)?);
@@ -326,9 +340,6 @@ impl Media {
             let _ = bin.set_state(gst::State::Null);
             let _ = self.pipeline.remove(&bin);
             mixer.release_request_pad(&pad);
-        }
-        if self.speaker {
-            cue(on);
         }
         Ok(())
     }

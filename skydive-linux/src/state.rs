@@ -17,6 +17,10 @@ use crate::session::link::LinkLine;
 
 /// How long a notice stays on the status pill.
 const NOTICE: Duration = Duration::from_secs(6);
+/// How long the status says the model paused for the user's hand.
+const PAUSED_SHOWN: Duration = Duration::from_secs(3);
+/// How many requests the composer recalls.
+pub const HISTORY_KEPT: usize = 50;
 /// How many lines the debug log keeps, and how many of them the panel shows.
 const DEBUG_KEPT: usize = 200;
 const DEBUG_SHOWN: usize = 18;
@@ -50,6 +54,72 @@ pub struct Review {
     /// The model's name for what the click does.
     pub action: String,
     pub until: Instant,
+}
+
+/// What the safety check said when it did not let an action through:
+/// `computer.safety.finished{outcome, explanation}` with an outcome other
+/// than `allowed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guardian {
+    pub outcome: GuardianOutcome,
+    /// The check's own words; may be empty.
+    pub explanation: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardianOutcome {
+    Blocked,
+    /// The check could not be made: the task stops.
+    Unavailable,
+}
+
+impl GuardianOutcome {
+    fn title(self) -> &'static str {
+        match self {
+            GuardianOutcome::Blocked => "Action blocked by auto-review",
+            GuardianOutcome::Unavailable => "Task stopped for safety",
+        }
+    }
+}
+
+/// A usage notice (`backend-api/wham/usage`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Usage {
+    /// What the pill says: "Using credits", "Out of usage until 14:05".
+    pub text: String,
+    /// Out of usage: the session cannot go on, and the notice stays.
+    pub exhausted: bool,
+    /// The user dismissed this notice; a new text shows again.
+    pub dismissed: bool,
+}
+
+/// What the user can wave away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dismiss {
+    Guardian,
+    SlowConnection,
+    Usage,
+    Welcome,
+}
+
+/// A button on the status pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Clear,
+    Mute,
+    Unmute,
+    Dismiss(Dismiss),
+}
+
+impl Button {
+    pub fn label(self) -> &'static str {
+        match self {
+            Button::Clear => "Clear",
+            Button::Mute => "Mute",
+            Button::Unmute => "Unmute",
+            Button::Dismiss(_) => "Dismiss",
+        }
+    }
 }
 
 /// Who a line of the debug log is about.
@@ -210,6 +280,34 @@ pub struct State {
     pub keys: Option<KeyboardState>,
     /// The user's hand stopped the model, and when.
     pub paused: Option<(Scope, Instant)>,
+    /// The model works but has been quiet since its last result: the
+    /// status says so instead of "Working" (the profile never says a turn
+    /// ended short of `task.finish`).
+    pub resting: bool,
+    /// The desktop is locked: the hands take nothing.
+    pub locked: bool,
+    /// The microphone is muted; voice goes on.
+    pub muted: bool,
+    /// The composer's recall, oldest first.
+    pub history: Vec<String>,
+    /// The first-run card is due.
+    pub welcome: bool,
+    /// Skydive's global shortcuts as the desktop bound them, in words;
+    /// None where the user binds the CLI.
+    pub shortcuts: Option<String>,
+    /// The keys bound to continuing a review.
+    pub continue_keys: Option<String>,
+    // What the session's connection and account say. The protocol's side
+    // fills these; the status pill shows them.
+    /// The safety check stopped an action.
+    pub guardian: Option<Guardian>,
+    /// A reconnect is under way: when the next attempt starts.
+    pub reconnect: Option<Instant>,
+    /// The connection is too slow for the model to keep up.
+    pub slow_connection: bool,
+    /// The user dismissed the slow-connection notice for this session.
+    pub slow_dismissed: bool,
+    pub usage: Option<Usage>,
 }
 
 impl Default for State {
@@ -237,6 +335,18 @@ impl Default for State {
             link: Vec::new(),
             keys: None,
             paused: None,
+            resting: false,
+            locked: false,
+            muted: false,
+            history: Vec::new(),
+            welcome: false,
+            shortcuts: None,
+            continue_keys: None,
+            guardian: None,
+            reconnect: None,
+            slow_connection: false,
+            slow_dismissed: false,
+            usage: None,
         }
     }
 }
@@ -259,15 +369,19 @@ pub struct Composer {
     pub busy: bool,
     pub voice: bool,
     pub mic_level: f32,
+    pub muted: bool,
+    /// Earlier requests, oldest first, for Up and Down.
+    pub history: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatusLine {
     pub text: String,
+    /// More words under the line: the pill becomes a card.
+    pub detail: Option<String>,
+    pub buttons: Vec<Button>,
     /// A stop button: the blossom has none of its own.
     pub stop: bool,
-    /// A button that wipes the drawings.
-    pub clear: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,6 +399,8 @@ pub struct Overlay {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugPanel {
     pub link: Vec<LinkLine>,
+    /// What the model's keyboard holds and last told the compositor.
+    pub keys: Option<String>,
     pub lines: Vec<DebugLine>,
 }
 
@@ -317,11 +433,60 @@ impl State {
         self.notice = Some((text.to_string(), Instant::now() + NOTICE));
     }
 
-    /// The line of the status pill.
+    /// The words of the status pill.
     pub fn status(&self, now: Instant) -> Option<String> {
+        self.line(now).map(|line| line.text)
+    }
+
+    /// The status pill, most pressing first.
+    fn line(&self, now: Instant) -> Option<StatusLine> {
+        let plain = |text: String| StatusLine {
+            text,
+            detail: None,
+            buttons: Vec::new(),
+            stop: false,
+        };
         if let Some(reason) = self.unsupported {
-            return self.open.then(|| reason.to_string());
+            return self.open.then(|| plain(reason.to_string()));
         }
+        let mut line = self.what(now).map(|(text, button)| StatusLine {
+            buttons: button.into_iter().collect(),
+            ..plain(text)
+        });
+        if let Some(guardian) = &self.guardian {
+            line = Some(StatusLine {
+                text: guardian.outcome.title().into(),
+                detail: Some(guardian.explanation.clone()).filter(|words| !words.is_empty()),
+                buttons: vec![Button::Dismiss(Dismiss::Guardian)],
+                stop: false,
+            });
+        } else if self.welcome && self.open && !self.live() && line.is_none() {
+            line = Some(StatusLine {
+                text: "Welcome to Skydive".into(),
+                detail: Some(self.welcome_words()),
+                buttons: vec![Button::Dismiss(Dismiss::Welcome)],
+                stop: false,
+            });
+        }
+        if self.voice && self.live() {
+            let line = line.get_or_insert_with(|| plain("Listening".into()));
+            line.stop = true;
+            if !self.muted && line.buttons.is_empty() {
+                line.buttons.push(Button::Mute);
+            }
+        }
+        // macOS lets the drawings go at any time.
+        if !self.ink.is_empty() {
+            line.get_or_insert_with(|| plain("Drawings on screen".into()))
+                .buttons
+                .push(Button::Clear);
+        }
+        line
+    }
+
+    /// The line's words, and the button that goes with them.
+    fn what(&self, now: Instant) -> Option<(String, Option<Button>)> {
+        let text = |text: &str| Some((text.to_string(), None));
         if let Some(review) = &self.review {
             let left = review.until.saturating_duration_since(now);
             let what = if review.action.is_empty() {
@@ -329,28 +494,81 @@ impl State {
             } else {
                 format!("Review: {}", review.action)
             };
-            return Some(format!("{what} · {:.0} s", left.as_secs_f32().ceil()));
+            let mut line = format!("{what} · {:.0} s", left.as_secs_f32().ceil());
+            if let Some(keys) = &self.continue_keys {
+                line.push_str(&format!(" · {keys} continues"));
+            }
+            return Some((line, None));
+        }
+        if let Some(at) = self.reconnect {
+            let left = at.saturating_duration_since(now).as_secs_f32().ceil();
+            return Some((
+                format!("Reconnecting in {left:.0} s. Escape cancels."),
+                None,
+            ));
+        }
+        if let Some(usage) = self.usage.as_ref().filter(|usage| usage.exhausted) {
+            return Some((usage.text.clone(), None));
         }
         if let Some((text, until)) = &self.notice
             && now < *until
         {
-            return Some(text.clone());
+            return Some((text.clone(), None));
         }
+        if self.locked && self.live() {
+            return text("Paused while the screen is locked");
+        }
+        if let Some((scope, at)) = self.paused
+            && now.duration_since(at) < PAUSED_SHOWN
+            && self.phase == Phase::Working
+        {
+            return text(match scope {
+                Scope::Pointer => "Paused while you use the mouse",
+                Scope::Input => "Paused while you type or click",
+            });
+        }
+        if self.voice && self.muted && self.live() {
+            return Some(("Microphone muted".into(), Some(Button::Unmute)));
+        }
+        if self.slow_connection && !self.slow_dismissed && self.live() {
+            return Some((
+                "Slow connection: the model may fall behind".into(),
+                Some(Button::Dismiss(Dismiss::SlowConnection)),
+            ));
+        }
+        if let Some(usage) = self.usage.as_ref().filter(|usage| !usage.dismissed) {
+            return Some((usage.text.clone(), Some(Button::Dismiss(Dismiss::Usage))));
+        }
+        let resting = self.phase == Phase::Working && self.resting && !self.safety_check;
         match &self.phase {
-            Phase::Error(message) => Some(message.clone()),
-            Phase::Starting(Step::Account) => Some("Starting Skydive".into()),
-            Phase::Starting(Step::Permission) => Some("Choose a screen to share".into()),
-            Phase::Starting(Step::Screen) => Some("Starting screen sharing".into()),
-            Phase::Starting(Step::Input) => Some("Taking control of pointer and keyboard".into()),
-            Phase::Starting(Step::Connection) => Some("Connecting".into()),
-            Phase::Working if self.safety_check => Some("Checking this action for safety".into()),
-            Phase::Working if !self.title.is_empty() => Some(self.title.clone()),
-            Phase::Working => Some("Working".into()),
-            Phase::Ready if self.voice => Some("Listening".into()),
-            Phase::Ready if !self.title.is_empty() => Some(self.title.clone()),
-            Phase::Idle if self.voice => Some("Starting voice".into()),
+            Phase::Error(message) => text(message),
+            Phase::Starting(Step::Account) => text("Starting Skydive"),
+            Phase::Starting(Step::Permission) => text("Choose a screen to share"),
+            Phase::Starting(Step::Screen) => text("Starting screen sharing"),
+            Phase::Starting(Step::Input) => text("Taking control of pointer and keyboard"),
+            Phase::Starting(Step::Connection) => text("Connecting"),
+            Phase::Working if self.safety_check => text("Checking this action for safety"),
+            Phase::Working if !self.title.is_empty() => text(&self.title),
+            Phase::Working if !resting => text("Working"),
+            Phase::Working | Phase::Ready if self.voice => text("Listening"),
+            Phase::Ready if !self.title.is_empty() => text(&self.title),
+            Phase::Idle if self.voice => text("Starting voice"),
             _ => None,
         }
+    }
+
+    /// The first-run card: how to open and stop Skydive here.
+    fn welcome_words(&self) -> String {
+        let keys = match &self.shortcuts {
+            Some(keys) => format!("Your shortcuts: {keys}."),
+            None => "Bind codex-skydive-linux toggle and codex-skydive-linux stop to keys \
+                     in your desktop's settings."
+                .into(),
+        };
+        format!(
+            "Type a request and press Enter; the first one asks which screen to share. \
+             Press Esc twice to stop. {keys}"
+        )
     }
 
     /// When the picture changes by the clock alone: a notice goes, a
@@ -366,7 +584,19 @@ impl State {
             .as_ref()
             .map(|(_, until)| *until)
             .filter(|until| *until > now);
-        [review, notice].into_iter().flatten().min()
+        let paused = self
+            .paused
+            .map(|(_, at)| at + PAUSED_SHOWN)
+            .filter(|until| *until > now);
+        // The reconnect countdown, second by second.
+        let reconnect = self.reconnect.filter(|at| *at > now).map(|at| {
+            let left = at.duration_since(now);
+            now + Duration::from_nanos(left.subsec_nanos() as u64) + Duration::from_millis(1)
+        });
+        [review, notice, paused, reconnect]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn snapshot(&self, now: Instant) -> Snapshot {
@@ -381,19 +611,21 @@ impl State {
             busy: self.busy(),
             voice: self.voice,
             mic_level: self.mic_level,
+            muted: self.muted,
+            history: self.history.clone(),
         });
-        let clear = !self.ink.is_empty() && self.phase != Phase::Working;
-        let status = match self.status(now) {
-            None if !clear => None,
-            text => Some(StatusLine {
-                text: text.unwrap_or_else(|| "Drawings on screen".into()),
-                stop: self.voice && self.live(),
-                clear,
-            }),
-        };
+        let status = self.line(now);
         // The panel shows while Skydive is open or a session runs.
         let debug = (self.debug && (self.open || self.live())).then(|| DebugPanel {
             link: self.link.clone(),
+            keys: self.keys.as_ref().map(|keys| {
+                let held = if keys.held.is_empty() {
+                    "nothing held".to_string()
+                } else {
+                    format!("holds {}", keys.held.join("+"))
+                };
+                format!("keyboard: {held} · told {}", keys.told)
+            }),
             lines: self.log.shown(),
         });
         let overlay =
@@ -403,7 +635,7 @@ impl State {
                     video: self.video,
                     pointer: self.pointer,
                     clicked: self.clicked,
-                    working: self.phase == Phase::Working,
+                    working: self.phase == Phase::Working && !self.resting,
                     debug,
                 });
         Snapshot {
@@ -494,12 +726,121 @@ mod tests {
             snapshot.status,
             Some(StatusLine {
                 text: "Drawings on screen".into(),
+                detail: None,
+                buttons: vec![Button::Clear],
                 stop: false,
-                clear: true
             })
         );
+        // As on macOS, they can go while the model works.
         state.phase = Phase::Working;
-        assert!(!state.snapshot(now).status.unwrap().clear);
+        let status = state.snapshot(now).status.unwrap();
+        assert_eq!(
+            (status.text.as_str(), status.buttons),
+            ("Working", vec![Button::Clear])
+        );
+    }
+
+    #[test]
+    fn a_quiet_model_rests_and_the_users_hand_pauses_it() {
+        let now = Instant::now();
+        let mut state = State {
+            phase: Phase::Working,
+            ..State::default()
+        };
+        assert_eq!(state.status(now).as_deref(), Some("Working"));
+        state.resting = true;
+        assert_eq!(state.status(now), None);
+        assert!(
+            !state
+                .snapshot(now)
+                .overlay
+                .is_some_and(|overlay| overlay.working)
+        );
+        state.title = "Booking the flight".into();
+        assert_eq!(state.status(now).as_deref(), Some("Booking the flight"));
+        state.paused = Some((Scope::Pointer, now));
+        assert_eq!(
+            state.status(now).as_deref(),
+            Some("Paused while you use the mouse")
+        );
+        assert_eq!(state.next_change(now), Some(now + PAUSED_SHOWN));
+        assert_eq!(
+            state.status(now + PAUSED_SHOWN).as_deref(),
+            Some("Booking the flight")
+        );
+    }
+
+    #[test]
+    fn cards_and_notices_from_the_connection() {
+        let now = Instant::now();
+        let mut state = State {
+            phase: Phase::Working,
+            open: true,
+            ..State::default()
+        };
+        state.guardian = Some(Guardian {
+            outcome: GuardianOutcome::Blocked,
+            explanation: "Sending money needs your approval.".into(),
+        });
+        let card = state.snapshot(now).status.unwrap();
+        assert_eq!(card.text, "Action blocked by auto-review");
+        assert_eq!(
+            card.detail.as_deref(),
+            Some("Sending money needs your approval.")
+        );
+        assert_eq!(card.buttons, vec![Button::Dismiss(Dismiss::Guardian)]);
+        state.guardian = None;
+
+        state.reconnect = Some(now + Duration::from_millis(1500));
+        assert_eq!(
+            state.status(now).as_deref(),
+            Some("Reconnecting in 2 s. Escape cancels.")
+        );
+        state.reconnect = None;
+
+        state.slow_connection = true;
+        let slow = state.snapshot(now).status.unwrap();
+        assert_eq!(slow.buttons, vec![Button::Dismiss(Dismiss::SlowConnection)]);
+        state.slow_dismissed = true;
+        state.usage = Some(Usage {
+            text: "Out of usage until 14:05".into(),
+            exhausted: true,
+            dismissed: false,
+        });
+        let out = state.snapshot(now).status.unwrap();
+        assert_eq!(
+            (out.text.as_str(), out.buttons.len()),
+            ("Out of usage until 14:05", 0)
+        );
+
+        state.usage = None;
+        state.voice = true;
+        let voice = state.snapshot(now).status.unwrap();
+        assert_eq!((voice.stop, voice.buttons), (true, vec![Button::Mute]));
+        state.muted = true;
+        let muted = state.snapshot(now).status.unwrap();
+        assert_eq!(
+            (muted.text.as_str(), muted.buttons),
+            ("Microphone muted", vec![Button::Unmute])
+        );
+    }
+
+    #[test]
+    fn the_first_run_card_names_the_shortcuts() {
+        let now = Instant::now();
+        let mut state = State {
+            open: true,
+            welcome: true,
+            ..State::default()
+        };
+        let card = state.snapshot(now).status.unwrap();
+        assert_eq!(card.text, "Welcome to Skydive");
+        assert!(card.detail.unwrap().contains("codex-skydive-linux toggle"));
+        state.shortcuts = Some("Open Skydive: Ctrl+Space".into());
+        let card = state.snapshot(now).status.unwrap();
+        assert!(card.detail.unwrap().contains("Ctrl+Space"));
+        state.phase = Phase::Ready;
+        assert_eq!(state.snapshot(now).status, None);
     }
 
     #[test]
@@ -538,8 +879,17 @@ mod tests {
         state.open = true;
         assert_eq!(state.snapshot(now).overlay, None);
         state.debug = true;
+        state.keys = Some(KeyboardState {
+            held: vec!["ctrl".into()],
+            told: "mods Control, layout English (US)".into(),
+        });
         let overlay = state.snapshot(now).overlay.unwrap();
-        assert_eq!(overlay.debug.unwrap().lines[0].text, "Starting");
+        let panel = overlay.debug.unwrap();
+        assert_eq!(panel.lines[0].text, "Starting");
+        assert_eq!(
+            panel.keys.as_deref(),
+            Some("keyboard: holds ctrl · told mods Control, layout English (US)")
+        );
         state.open = false;
         assert_eq!(state.snapshot(now).overlay, None);
     }

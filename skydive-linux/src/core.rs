@@ -16,13 +16,75 @@ use tokio::sync::{mpsc, watch};
 
 use crate::config::{self, Change, Settings};
 use crate::control::{self, FromChatGpt, Request, Seat};
+use crate::desktop::lock::{self, Locker, Watched};
+use crate::desktop::shortcuts::{self, Shortcut};
 use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
 use crate::session::{Outcome, Post, Session, SessionEvent, Start, media};
-use crate::state::{DebugKind, Phase, Snapshot, State};
+use crate::state::{DebugKind, Dismiss, HISTORY_KEPT, Phase, Snapshot, State};
 use crate::ui::UiAction;
 
 /// A second Esc within this long stops the task.
 const ESCAPE_AGAIN: Duration = Duration::from_secs(1);
+
+/// Why a session stops, in macOS's words where it has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    EscapeTwice,
+    /// Skydive's stop shortcut, or the `stop` command a desktop binds.
+    Shortcut,
+    Composer,
+    /// The sidebar button in ChatGPT.
+    ChatGpt,
+    /// Nobody watching and nothing to do.
+    Hidden,
+    Sleep,
+    ReconnectCancelled,
+    Quit,
+}
+
+impl StopReason {
+    fn words(self) -> &'static str {
+        match self {
+            StopReason::EscapeTwice => "Escape pressed twice",
+            StopReason::Shortcut => "Stop shortcut pressed",
+            StopReason::Composer => "Stopped from composer",
+            StopReason::ChatGpt => "Stopped from ChatGPT",
+            StopReason::Hidden => "Composer hidden",
+            StopReason::Sleep => "System going to sleep",
+            StopReason::ReconnectCancelled => "Reconnect cancelled",
+            StopReason::Quit => "Skydive quit",
+        }
+    }
+}
+
+/// The composer's recall and the first-run card's "seen", kept between
+/// runs.
+mod kept {
+    use crate::config::state_dir;
+
+    pub fn history() -> Vec<String> {
+        std::fs::read_to_string(state_dir().join("history.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn keep_history(history: &[String]) {
+        let _ = std::fs::create_dir_all(state_dir());
+        if let Ok(text) = serde_json::to_string(history) {
+            let _ = std::fs::write(state_dir().join("history.json"), text);
+        }
+    }
+
+    pub fn welcomed() -> bool {
+        state_dir().join("welcomed").exists()
+    }
+
+    pub fn keep_welcomed() {
+        let _ = std::fs::create_dir_all(state_dir());
+        let _ = std::fs::write(state_dir().join("welcomed"), "");
+    }
+}
 
 pub enum Event {
     Request(Request),
@@ -33,6 +95,12 @@ pub enum Event {
     Session(u64, SessionEvent),
     /// xdg-desktop-portal appeared on the bus (true) or left it.
     PortalOwner(bool),
+    /// One of Skydive's global shortcuts was pressed.
+    Shortcut(Shortcut),
+    /// The desktop bound Skydive's global shortcuts to these keys.
+    Shortcuts(shortcuts::Bound),
+    /// The desktop locked or unlocked, or goes to sleep.
+    Watched(Watched),
     /// The surfaces are gone: the display connection died.
     Quit,
 }
@@ -70,6 +138,8 @@ struct Core {
     /// The launcher state ChatGPT was last told.
     launcher: String,
     last_escape: Option<Instant>,
+    /// Who says the desktop is locked.
+    lockers: Vec<Locker>,
     leaving: bool,
 }
 
@@ -80,6 +150,8 @@ pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)
     let settings = Settings::load();
     let state = State {
         debug: settings.debug_overlay,
+        history: kept::history(),
+        welcome: !kept::welcomed(),
         ..State::default()
     };
     let (snapshots, shown) = watch::channel(Arc::new(state.snapshot(Instant::now())));
@@ -98,6 +170,7 @@ pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)
         connections: 0,
         launcher: String::new(),
         last_escape: None,
+        lockers: Vec::new(),
         leaving: false,
     };
     let thread = std::thread::Builder::new()
@@ -136,6 +209,7 @@ impl Core {
             self.attach(path, token, true);
         }
         self.look().await;
+        self.watch_desktop();
         if let Some(line) = first {
             self.request(&line).await;
         }
@@ -188,6 +262,35 @@ impl Core {
         self.bus = Some(bus);
     }
 
+    /// Skydive's global shortcuts, and the lock and sleep of the desktop.
+    fn watch_desktop(&mut self) {
+        let Some(bus) = self.bus.clone() else {
+            return;
+        };
+        let (bound, pressed) = (self.sender.clone(), self.sender.clone());
+        let shortcut_bus = bus.clone();
+        tokio::task::spawn_local(async move {
+            let served = shortcuts::serve(
+                shortcut_bus,
+                move |keys| {
+                    let _ = bound.send(Event::Shortcuts(keys));
+                },
+                move |shortcut| {
+                    let _ = pressed.send(Event::Shortcut(shortcut));
+                },
+            )
+            .await;
+            // Where the desktop has no such portal, the CLI is bound.
+            if let Err(err) = served {
+                eprintln!("skydive: global shortcuts: {err:#}");
+            }
+        });
+        let watched = self.sender.clone();
+        tokio::task::spawn_local(lock::serve(bus.connection().clone(), move |what| {
+            let _ = watched.send(Event::Watched(what));
+        }));
+    }
+
     /// Look at the desktop, now. What is found is what the surfaces are
     /// made of and what the user is told; a session looks again for itself.
     async fn look(&mut self) -> Survey {
@@ -234,7 +337,46 @@ impl Core {
                     let _ = bus.register().await;
                 }
             }
+            Event::Shortcut(shortcut) => match shortcut {
+                Shortcut::Open => self.toggle(None).await,
+                Shortcut::Stop => self.stop(StopReason::Shortcut),
+                Shortcut::Continue => self.continue_review(),
+            },
+            Event::Shortcuts(bound) => {
+                self.state.shortcuts = shortcuts::describe(&bound);
+                self.state.continue_keys = bound
+                    .iter()
+                    .find(|(shortcut, keys)| *shortcut == Shortcut::Continue && !keys.is_empty())
+                    .map(|(_, keys)| keys.clone());
+                self.settings.shortcuts = self.state.shortcuts.clone();
+            }
+            Event::Watched(Watched::Sleep(true)) => {
+                self.state
+                    .log
+                    .add(DebugKind::Session, "the system goes to sleep");
+                self.stop(StopReason::Sleep);
+            }
+            Event::Watched(Watched::Sleep(false)) => {}
+            Event::Watched(Watched::Locked(locker, locked)) => {
+                self.lockers.retain(|other| *other != locker);
+                if locked {
+                    self.lockers.push(locker);
+                }
+                self.state.locked = !self.lockers.is_empty();
+                if let Some(session) = &mut self.session {
+                    session.set_locked(self.state.locked, &mut self.state);
+                }
+            }
             Event::Quit => self.leave(),
+        }
+    }
+
+    /// The continue shortcut: the review under way goes on now.
+    fn continue_review(&mut self) {
+        if self.state.review.is_some()
+            && let Some(session) = &mut self.session
+        {
+            session.continue_review();
         }
     }
 
@@ -258,7 +400,7 @@ impl Core {
             if !self.state.open
                 && self.state.phase == Phase::Ready
                 && !self.state.voice
-                && let Some(outcome) = session.stop()
+                && let Some(outcome) = session.stop(StopReason::Hidden.words(), &mut self.state)
             {
                 self.ended(outcome);
             }
@@ -325,7 +467,7 @@ impl Core {
         if sequence <= 0 {
             let asked = |verb: &str| request[verb].as_bool() == Some(true);
             if asked("stop") {
-                self.stop();
+                self.stop(StopReason::ChatGpt);
             } else if asked("open") {
                 self.open(None).await;
             } else if asked("toggle") {
@@ -360,7 +502,10 @@ impl Core {
                 Err(err) => return Some(failed(err)),
             }
         } else if request["refresh"].as_bool() == Some(true) {
-            self.settings = Settings::load();
+            self.settings = Settings {
+                shortcuts: self.state.shortcuts.clone(),
+                ..Settings::load()
+            };
             self.state.debug = self.settings.debug_overlay;
         }
         Some(json!({ "sequence": sequence, "sections": self.settings.sections() }))
@@ -375,7 +520,8 @@ impl Core {
             "open" => self.open(token).await,
             "hide" => self.hide(),
             "voice" => self.set_voice(!self.state.voice).await,
-            "stop" => self.stop(),
+            "stop" => self.stop(StopReason::Shortcut),
+            "continue" => self.continue_review(),
             "submit" => self.submit(rest).await,
             "settings" => {
                 if !self.tell_chatgpt("open-settings") {
@@ -431,9 +577,35 @@ impl Core {
             UiAction::Escape => self.escape(),
             UiAction::ToggleVoice => self.set_voice(!self.state.voice).await,
             UiAction::VoiceOff => self.set_voice(false).await,
-            UiAction::Stop => self.stop(),
+            UiAction::Stop => self.stop(StopReason::Composer),
             UiAction::Hide => self.hide(),
-            UiAction::ClearDrawings => self.clear_drawings(),
+            UiAction::ClearDrawings => {
+                let had = !self.state.ink.is_empty();
+                self.clear_drawings();
+                if had && let Some(session) = &mut self.session {
+                    session.drawings_cleared(&mut self.state);
+                }
+            }
+            UiAction::ToggleMute => {
+                let muted = !self.state.muted;
+                match &mut self.session {
+                    Some(session) => session.set_muted(muted, &mut self.state),
+                    None => self.state.muted = muted,
+                }
+            }
+            UiAction::Dismiss(what) => match what {
+                Dismiss::Guardian => self.state.guardian = None,
+                Dismiss::SlowConnection => self.state.slow_dismissed = true,
+                Dismiss::Usage => {
+                    if let Some(usage) = &mut self.state.usage {
+                        usage.dismissed = true;
+                    }
+                }
+                Dismiss::Welcome => {
+                    self.state.welcome = false;
+                    kept::keep_welcomed();
+                }
+            },
             UiAction::Placed(pills) => {
                 if let Some(outcome) = self
                     .session
@@ -498,17 +670,20 @@ impl Core {
         }
     }
 
-    /// Esc in the composer: twice in a row stops a task, once without a
-    /// task gives the keyboard back.
+    /// Esc in the composer: it cancels a reconnect; twice in a row it
+    /// stops a task; once without a task it gives the keyboard back.
     fn escape(&mut self) {
         let again = self
             .last_escape
             .take()
             .is_some_and(|at| at.elapsed() < ESCAPE_AGAIN);
-        if !self.state.busy() {
+        if self.state.reconnect.is_some() {
+            self.stop(StopReason::ReconnectCancelled);
+            self.state.notify("Reconnect cancelled");
+        } else if !self.state.busy() {
             self.unfocus();
         } else if again {
-            self.stop();
+            self.stop(StopReason::EscapeTwice);
         } else {
             self.last_escape = Some(Instant::now());
             self.state.notify("Press Esc again to stop");
@@ -554,6 +729,13 @@ impl Core {
         if self.state.unsupported.is_some() {
             return;
         }
+        let history = &mut self.state.history;
+        history.retain(|earlier| earlier != text);
+        history.push(text.to_string());
+        if history.len() > HISTORY_KEPT {
+            history.remove(0);
+        }
+        kept::keep_history(history);
         match &mut self.session {
             Some(session) => session.submit(text.to_string(), &mut self.state),
             None => self.begin(Some(text.to_string())),
@@ -582,8 +764,12 @@ impl Core {
         ));
     }
 
-    fn stop(&mut self) {
-        if let Some(outcome) = self.session.as_mut().and_then(Session::stop) {
+    fn stop(&mut self, why: StopReason) {
+        if let Some(outcome) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.stop(why.words(), &mut self.state))
+        {
             self.ended(outcome);
         }
         if matches!(self.state.phase, Phase::Error(_)) {
@@ -611,8 +797,15 @@ impl Core {
             }
         };
         state.voice = false;
+        state.muted = false;
         state.mic_level = 0.0;
         state.link.clear();
+        state.keys = None;
+        state.paused = None;
+        state.resting = false;
+        state.reconnect = None;
+        state.slow_connection = false;
+        state.slow_dismissed = false;
         state.title.clear();
         state.review = None;
         state.safety_check = false;
@@ -636,6 +829,6 @@ impl Core {
     /// Stop what runs and go.
     fn leave(&mut self) {
         self.leaving = true;
-        self.stop();
+        self.stop(StopReason::Quit);
     }
 }

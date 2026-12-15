@@ -10,14 +10,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use skydive::desktop::outputs::shared_output;
 use skydive::desktop::{Bus, Route, ScreenShare, SharedOutput, survey};
-use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Setup, Status, ToHands};
-use skydive::input::{Button, keysym_for_key};
+use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Scope, Setup, Status, ToHands};
+use skydive::input::{Button, KeyboardState, keysym_for_key};
 use skydive::session::protocol::Command;
-use skydive::state::{Phase, Review, State};
+use skydive::state::{DebugKind, Guardian, GuardianOutcome, Phase, Review, State};
 use skydive::ui;
 
 const USAGE: &str = "usage:
-  skydive-stand ui-demo SCENE [SECS] [OUTPUT]  surfaces with canned state: composer, working, voice, review;
+  skydive-stand ui-demo SCENE [SECS] [OUTPUT]  surfaces with canned state: composer, working, voice,
+                                            review, guardian, welcome, paused, debug;
                                             with OUTPUT, as a session that shares that monitor has them
   skydive-stand check [STEP]...             what this desktop offers; share a screen and play the steps on it
   skydive-stand picture FILE [STEP]...      share a screen, play the steps on it in the picture's pixels,
@@ -360,7 +361,7 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
         ));
         state.shared = Some(shared);
     }
-    if scene != "composer" {
+    if !matches!(scene, "composer" | "welcome") {
         state.phase = Phase::Working;
         state.title = "Marking up the flyer".into();
         state.pointer = Some(((610.0, 372.0), now));
@@ -407,6 +408,26 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
                 action: "send the message".into(),
                 until: now + lifetime,
             });
+            state.continue_keys = Some("Ctrl+Shift+Return".into());
+        }
+        "guardian" => {
+            state.guardian = Some(Guardian {
+                outcome: GuardianOutcome::Blocked,
+                explanation: "Sending money from your account needs your own approval. \
+                              Review the transfer and confirm it yourself."
+                    .into(),
+            });
+        }
+        "welcome" => state.welcome = true,
+        "paused" => state.paused = Some((Scope::Pointer, now + lifetime)),
+        "debug" => {
+            state.debug = true;
+            state.keys = Some(KeyboardState {
+                held: vec!["ctrl".into()],
+                told: "mods Control, layout English (US); keymap: the user's + 3 spare keys".into(),
+            });
+            state.log.add(DebugKind::User, "you moved the pointer (seen at 412, 300): the reply stopped, everything held let go");
+            state.log.add(DebugKind::Session, "to the model: Blocked or interrupted by user input. The rest of the affected reply was skipped.");
         }
         _ => {}
     }

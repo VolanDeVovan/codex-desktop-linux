@@ -61,6 +61,10 @@ const ECHO_RESUME: Duration = Duration::from_millis(150);
 /// kind before the input is somebody else's: the idle timeout and the time
 /// an event takes through the compositor.
 const ECHO: Duration = Duration::from_millis(450);
+/// How long input during a review waits to be judged: the shortcut that
+/// continues the review is input on the seat too, and its word comes the
+/// long way round (portal, core, session).
+const REVIEW_GRACE: Duration = Duration::from_millis(300);
 /// How long a first event of a kind on an idle seat has to wake the
 /// notifier.
 const PROBE: Duration = Duration::from_millis(300);
@@ -477,6 +481,8 @@ struct Thread<'a> {
     interrupt: Option<Why>,
     /// The running command is a review.
     reviewing: bool,
+    /// Input the notifier saw during a review, not judged yet.
+    review_input: Option<Instant>,
     /// When the hands last gave the desktop input of each kind.
     injected: [Option<Instant>; 2],
     echo: [Echo; 2],
@@ -584,6 +590,7 @@ impl<'a> Thread<'a> {
             running: None,
             interrupt: None,
             reviewing: false,
+            review_input: None,
             injected: [None, None],
             echo: [Echo::Unknown, Echo::Unknown],
             probe: None,
@@ -630,6 +637,8 @@ impl<'a> Thread<'a> {
             self.check_at.map(|at| at.saturating_duration_since(now)),
             self.probe
                 .map(|(_, at)| (at + PROBE).saturating_duration_since(now)),
+            self.review_input
+                .map(|at| (at + REVIEW_GRACE).saturating_duration_since(now)),
         ]
         .into_iter()
         .flatten()
@@ -709,7 +718,11 @@ impl<'a> Thread<'a> {
             .last_echo()
             .is_none_or(|at| now.duration_since(at) > ECHO_RESUME)
         {
-            self.user(Scope::Input, None)?;
+            if self.reviewing {
+                self.review_input.get_or_insert(now);
+            } else {
+                self.user(Scope::Input, None)?;
+            }
         }
         // Input that began under the hands' own may go on after it.
         self.check_at = Some(self.last_echo().map_or(now, |at| at.max(now)) + ECHO);
@@ -721,6 +734,12 @@ impl<'a> Thread<'a> {
     /// for as long as that lasts.
     fn check(&mut self) -> Result<()> {
         let now = Instant::now();
+        if let Some(at) = self.review_input
+            && now.duration_since(at) >= REVIEW_GRACE
+        {
+            self.review_input = None;
+            self.user(Scope::Input, None)?;
+        }
         if let Some((kind, at)) = self.probe
             && now.duration_since(at) > PROBE
         {
@@ -773,6 +792,8 @@ impl<'a> Thread<'a> {
             ToHands::ContinueReview => {
                 if self.reviewing {
                     self.interrupt = Some(Why::Continued);
+                    // The shortcut's own keys.
+                    self.review_input = None;
                 }
             }
             ToHands::Guard(rects) => self.guard = Some(rects),
@@ -1396,7 +1417,7 @@ mod tests {
                 Status::Succeeded
             );
 
-            // Tab lets it go on.
+            // The continue shortcut lets it go on.
             bench.sender.send(ToHands::ContinueReview).unwrap();
             let report = thread.perform("r4".into(), review(5000), None).unwrap();
             assert_eq!(report.review, Some(ReviewEnd::Continued));

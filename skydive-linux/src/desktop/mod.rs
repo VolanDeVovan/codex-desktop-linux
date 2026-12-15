@@ -1,10 +1,14 @@
 //! The desktop Skydive runs on: what it offers (`survey`), which of its
 //! monitors a session shares (`outputs`), the portal session that shares it
-//! (`portal`), and what the model is told about it (`describe`).
+//! (`portal`), what the model is told about it (`describe`), Skydive's
+//! global shortcuts on it (`shortcuts`), and whether it is locked or about
+//! to sleep (`lock`).
 
 pub mod describe;
+pub mod lock;
 pub mod outputs;
 pub mod portal;
+pub mod shortcuts;
 pub mod survey;
 
 pub use outputs::{Output, Rect, SharedOutput, Transform};

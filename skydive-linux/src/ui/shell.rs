@@ -19,9 +19,9 @@ use gpui::{
 use uuid::Uuid;
 
 use super::views::{
-    BLOSSOM_SIZE, BUTTON_TEXT, CLEAR, COMPACT_HEIGHT, COMPOSER_HEIGHT, Composer, Overlay,
-    STATUS_GAP, STATUS_HEIGHT, STATUS_PADDING, STATUS_TEXT, STOP_DIAMETER, Status, TOP_OFFSET,
-    button_width,
+    BLOSSOM_SIZE, BUTTON_TEXT, CARD_DETAIL_TEXT, CARD_LINE, CARD_PADDING, CARD_WIDTH,
+    COMPACT_HEIGHT, COMPOSER_HEIGHT, Composer, Overlay, STATUS_GAP, STATUS_HEIGHT, STATUS_PADDING,
+    STATUS_TEXT, STOP_DIAMETER, Status, TOP_OFFSET, button_width,
 };
 use super::{Act, Shown, UiAction};
 use crate::desktop::{Rect, SharedOutput};
@@ -62,11 +62,11 @@ impl Spot {
         }
     }
 
-    /// The status pill sits under whatever the composer is.
-    fn status(width: f32, composer: Option<ComposerKind>) -> Self {
+    /// The status pill, or card, sits under whatever the composer is.
+    fn status((width, height): (f32, f32), composer: Option<ComposerKind>) -> Self {
         Spot {
             width,
-            height: STATUS_HEIGHT,
+            height,
             top: TOP_OFFSET
                 + match composer {
                     Some(ComposerKind::Focused) => COMPOSER_HEIGHT + 8.0,
@@ -180,17 +180,40 @@ fn text_width(text: &str, text_size: f32, cx: &App) -> f32 {
     f32::from(line.width)
 }
 
-/// How wide the status pill has to be for its line.
-fn status_width(line: &StatusLine, cx: &App) -> f32 {
-    let mut width = text_width(&line.text, STATUS_TEXT, cx).ceil() + 1.0;
-    if line.clear {
-        width += STATUS_GAP + button_width(text_width(CLEAR, BUTTON_TEXT, cx).ceil());
+/// How big the status pill has to be for its line: as wide as its words
+/// and buttons; a card is of a fixed width, as tall as its words wrap.
+fn status_size(line: &StatusLine, cx: &App) -> (f32, f32) {
+    let mut beside = 0.0;
+    for button in &line.buttons {
+        beside += STATUS_GAP + button_width(text_width(button.label(), BUTTON_TEXT, cx).ceil());
     }
     if line.stop {
-        width += STATUS_GAP + STOP_DIAMETER;
+        beside += STATUS_GAP + STOP_DIAMETER;
     }
+    if let Some(detail) = &line.detail {
+        let room = CARD_WIDTH - CARD_PADDING * 2.0 - 2.0;
+        // Wrapped word by word, as the card will.
+        let mut lines = 1;
+        let mut taken = 0.0;
+        let space = text_width(" ", CARD_DETAIL_TEXT, cx);
+        for word in detail.split_whitespace() {
+            let width = text_width(word, CARD_DETAIL_TEXT, cx);
+            if taken > 0.0 && taken + space + width > room {
+                lines += 1;
+                taken = width;
+            } else {
+                taken += if taken > 0.0 { space + width } else { width };
+            }
+        }
+        let height = CARD_PADDING * 2.0 + 22.0 + 6.0 + lines as f32 * CARD_LINE + 2.0;
+        return (CARD_WIDTH, height.ceil());
+    }
+    let width = text_width(&line.text, STATUS_TEXT, cx).ceil() + 1.0 + beside;
     // The border is inside the pill.
-    (width + STATUS_PADDING * 2.0 + 2.0).clamp(96.0, 760.0)
+    (
+        (width + STATUS_PADDING * 2.0 + 2.0).clamp(96.0, 760.0),
+        STATUS_HEIGHT,
+    )
 }
 
 /// GPUI's display for an output of the compositor. The two are the same
@@ -554,8 +577,8 @@ impl Windows {
 
         // Status pill.
         let wanted = snapshot.status.as_ref().map(|line| {
-            let width = cx.update(|cx| status_width(line, cx));
-            Spot::status(width, self.composer.as_ref().map(|(kind, _)| *kind))
+            let size = cx.update(|cx| status_size(line, cx));
+            Spot::status(size, self.composer.as_ref().map(|(kind, _)| *kind))
         });
         match (wanted, self.status.take()) {
             (None, None) => {}
@@ -680,7 +703,7 @@ mod tests {
             }
         );
         assert_eq!(
-            Spot::status(200.0, Some(ComposerKind::Blossom)).top,
+            Spot::status((200.0, STATUS_HEIGHT), Some(ComposerKind::Blossom)).top,
             TOP_OFFSET + BLOSSOM_SIZE - 6.0
         );
     }

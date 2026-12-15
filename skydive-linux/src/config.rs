@@ -96,6 +96,9 @@ pub struct Settings {
     /// A panel on the overlay that lists what the model sends and what
     /// came of it, for looking into a task while it runs.
     pub debug_overlay: bool,
+    /// Skydive's global shortcuts as the desktop bound them, in words
+    /// (not stored: the desktop keeps them).
+    pub shortcuts: Option<String>,
 }
 
 /// What a change from the settings page asks of the helper.
@@ -116,6 +119,7 @@ impl Default for Settings {
             start_with_chatgpt: true,
             save_task_recordings: false,
             debug_overlay: false,
+            shortcuts: None,
         }
     }
 }
@@ -151,6 +155,7 @@ impl Settings {
             debug_overlay: stored["debug_overlay"]
                 .as_bool()
                 .unwrap_or(default.debug_overlay),
+            shortcuts: None,
         }
     }
 
@@ -177,6 +182,16 @@ impl Settings {
     /// socket's `sections` of `controls`.
     pub fn sections(&self) -> Value {
         let toggle = |on: bool| if on { "true" } else { "false" };
+        let (shortcuts, shortcuts_hint) = match &self.shortcuts {
+            Some(keys) => (
+                keys.as_str(),
+                "Your desktop keeps these: change them in its keyboard shortcut settings.",
+            ),
+            None => (
+                "codex-skydive-linux toggle · stop · continue",
+                "This desktop has no global shortcuts portal: bind these commands to keys in its settings (macOS uses Ctrl+Space to open and Ctrl+Shift+Period to stop).",
+            ),
+        };
         json!([
             {
                 "title": "Skydive",
@@ -218,8 +233,8 @@ impl Settings {
                     },
                     {
                         "id": "shortcuts", "label": "Shortcuts", "kind": "info",
-                        "value": "codex-skydive-linux toggle · codex-skydive-linux stop", "enabled": true,
-                        "hint": "Bind these commands to keys in your desktop's settings.",
+                        "value": shortcuts, "enabled": true,
+                        "hint": shortcuts_hint,
                     },
                     {
                         "id": "forgetScreenShare", "label": "Screen sharing choice", "kind": "action",
