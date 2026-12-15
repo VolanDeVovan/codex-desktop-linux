@@ -1288,7 +1288,7 @@ mod tests {
             assert_eq!(status(thread, to(500.0, 300.0)), Status::Succeeded);
             assert_eq!(
                 status(thread, Action::Click(Button::Left)),
-                Status::Failed("input_failed")
+                Status::Failed("execution_failed")
             );
             thread.guard = Some(vec![Rect {
                 x: 400.0,

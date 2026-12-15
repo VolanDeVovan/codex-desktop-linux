@@ -102,10 +102,11 @@ pub fn refused(code: &'static str, detail: impl std::fmt::Display) -> anyhow::Er
     anyhow::Error::new(Refusal(code)).context(detail.to_string())
 }
 
-/// The code of a failure: the one it was refused with, or the backend's.
+/// The code of a failure: the one it was refused with, or macOS's
+/// `execution_failed` for the backend's own.
 pub fn code_of(err: &anyhow::Error) -> &'static str {
     err.downcast_ref::<Refusal>()
-        .map_or("input_failed", |refusal| refusal.0)
+        .map_or("execution_failed", |refusal| refusal.0)
 }
 
 /// Keysym for a key name from the model ("ctrl", "f5", "a").
