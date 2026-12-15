@@ -259,7 +259,7 @@ pub const TAKEN_EFFECT: &str = "Earlier commands may already have taken effect. 
 pub enum ReviewEnd {
     /// It ran its whole time.
     Elapsed,
-    /// The user pressed Tab to go on.
+    /// The user let it go on: the continue shortcut (Tab on macOS).
     Continued,
 }
 
