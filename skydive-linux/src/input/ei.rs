@@ -1,298 +1,181 @@
 //! Input through libei, on the socket a RemoteDesktop portal session hands
 //! out.
 //!
-//! The compositor owns the keymap and the layout it is in: characters are
-//! typed by key where the current layout has them. The rest goes through
-//! `ei_text` where the compositor offers it (KDE Plasma 6.8, COSMIC 1.7),
-//! and through the portal session's clipboard and Ctrl+V where it does not
-//! (GNOME).
+//! The compositor owns the keymap, the layout it is in and the locks:
+//! characters are typed by key where the current layout has them. The rest
+//! goes through `ei_text` where the compositor offers it (KDE Plasma,
+//! COSMIC), and through the portal session's clipboard and Ctrl+V where it
+//! does not (GNOME). Seats, devices, regions and keymaps are kept by
+//! `reis::event`; this file only chooses among them.
 
-use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
+use reis::handshake::EiHandshaker;
 use reis::{PendingRequestResult, ei};
+use xkbcommon::xkb;
 
-use super::keymap::{KeyPos, Keymap};
-use super::{BorrowedShift, Button, Input, Keysym, keysym_for_char};
-use crate::desktop::{Clipboard, Monitor};
+use super::keymap::Keymap;
+use super::typing::{self, Board, Means, Step};
+use super::{Button, Down, Input, Keysym};
+use crate::desktop::describe::{Keyboard, Typing};
+use crate::desktop::outputs::SharedOutput;
+use crate::desktop::portal::Clipboard;
 
-const INTERFACES: &[(&str, u32)] = &[
-    ("ei_callback", 1),
-    ("ei_connection", 1),
-    ("ei_seat", 1),
-    // Version 2 names the monitor each region belongs to.
-    ("ei_device", 2),
-    ("ei_pingpong", 1),
-    ("ei_keyboard", 1),
-    ("ei_pointer_absolute", 1),
-    ("ei_button", 1),
-    ("ei_scroll", 1),
-    ("ei_text", 1),
-];
-
-/// A rectangle of the compositor's space an absolute pointer can reach.
-#[derive(Clone)]
-struct Region {
-    /// The portal stream it is the input side of.
-    mapping_id: Option<String>,
-    origin: (f32, f32),
-    size: (f32, f32),
-}
-
-#[derive(Default)]
-struct DeviceData {
-    interfaces: HashMap<String, reis::Object>,
-    regions: Vec<Region>,
-    /// The mapping id announced for the region that follows.
-    next_mapping_id: Option<String>,
-    done: bool,
-    resumed: bool,
+/// One device of the seat, in the order the compositor announced it.
+struct Device {
+    device: reis::event::Device,
+    /// Resumed, and told that this client emulates on it.
     emulating: bool,
 }
 
-impl DeviceData {
-    fn interface<T: reis::Interface>(&self) -> Option<T> {
-        self.interfaces.get(T::NAME)?.clone().downcast()
-    }
+enum Link {
+    /// Versions and the connection object are being agreed.
+    Handshake(EiHandshaker<'static>),
+    Up(Box<EiEventConverter>),
 }
 
-pub struct EiInput {
+pub struct Ei {
     context: ei::Context,
     socket: UnixStream,
-    serial: u32,
+    link: Link,
+    devices: Vec<Device>,
     sequence: u32,
     start: Instant,
-    seats: HashMap<ei::Seat, HashMap<String, u64>>,
-    devices: HashMap<ei::Device, DeviceData>,
     keymap: Option<Keymap>,
-    /// The layout the compositor's keyboard is in.
-    layout: u32,
-    shift: BorrowedShift,
-    /// Keys that are down, by the keysym they were pressed for.
-    down: HashMap<u32, KeyPos>,
+    /// The layout and the locked modifiers of the compositor's keyboard.
+    group: u32,
+    locked: u32,
+    down: Down,
     clipboard: Option<Clipboard>,
-    /// The portal stream whose monitor the pointer moves on.
-    mapping_id: Option<String>,
-    /// Size of the video the model's coordinates are in.
+    shared: SharedOutput,
     video: (u32, u32),
+    /// The pointer's region for the shared output was found.
+    placed: bool,
 }
 
-impl EiInput {
-    /// Connect and wait, up to `deadline`, until pointer, buttons and
-    /// keyboard can be emulated.
-    pub fn connect(
-        fd: OwnedFd,
+impl Ei {
+    /// Start talking on the socket. The devices come later, through
+    /// `dispatch`; `ready` tells when.
+    pub fn open(
+        socket: OwnedFd,
         clipboard: Option<Clipboard>,
-        monitor: &Monitor,
+        shared: &SharedOutput,
         video: (u32, u32),
-        deadline: Duration,
     ) -> Result<Self> {
-        let socket = UnixStream::from(fd);
+        let socket = UnixStream::from(socket);
+        socket.set_nonblocking(true)?;
         let context = ei::Context::new(socket.try_clone()?)?;
-        let _ = context.handshake();
-        context.flush()?;
-        let mut input = Self {
+        Ok(Self {
             context,
             socket,
-            serial: 0,
+            link: Link::Handshake(EiHandshaker::new(
+                "Skydive",
+                ei::handshake::ContextType::Sender,
+            )),
+            devices: Vec::new(),
             sequence: 0,
             start: Instant::now(),
-            seats: HashMap::new(),
-            devices: HashMap::new(),
             keymap: None,
-            layout: 0,
-            shift: BorrowedShift::default(),
-            down: HashMap::new(),
+            group: 0,
+            locked: 0,
+            down: Down::default(),
             clipboard,
-            mapping_id: monitor.mapping_id.clone(),
+            shared: shared.clone(),
             video,
-        };
-        let deadline = Instant::now() + deadline;
-        while !input.ready() {
-            if Instant::now() > deadline {
-                bail!("libei devices did not become ready");
-            }
-            input.pump(Duration::from_millis(50))?;
-        }
-        Ok(input)
-    }
-
-    fn ready(&self) -> bool {
-        self.find::<ei::PointerAbsolute>().is_some()
-            && self.find::<ei::Button>().is_some()
-            && self.find::<ei::Keyboard>().is_some()
-            && self.keymap.is_some()
-    }
-
-    /// The emulating device that offers interface `T`.
-    fn find<T: reis::Interface>(&self) -> Option<(ei::Device, T)> {
-        self.devices.iter().find_map(|(device, data)| {
-            if !data.emulating {
-                return None;
-            }
-            data.interface::<T>().map(|i| (device.clone(), i))
+            placed: false,
         })
     }
 
-    /// Read and handle server events for up to `timeout`.
-    fn pump(&mut self, timeout: Duration) -> Result<()> {
-        let mut fds = [rustix::event::PollFd::new(
-            &self.socket,
-            rustix::event::PollFlags::IN,
-        )];
-        let ts = rustix::event::Timespec {
-            tv_sec: timeout.as_secs() as i64,
-            tv_nsec: timeout.subsec_nanos() as i64,
-        };
-        let ready = rustix::event::poll(&mut fds, Some(&ts))?;
-        if ready > 0 && self.context.read()? == 0 {
-            bail!("libei connection closed");
+    /// The first emulating device, in the compositor's order, that offers
+    /// interface `T`.
+    fn find<T: ei::Interface>(&self) -> Option<(&reis::event::Device, T)> {
+        self.devices
+            .iter()
+            .filter(|device| device.emulating)
+            .find_map(|device| device.device.interface::<T>().map(|i| (&device.device, i)))
+    }
+
+    fn serial(&self) -> u32 {
+        match &self.link {
+            Link::Up(converter) => converter.connection().serial(),
+            Link::Handshake(_) => 0,
         }
-        while let Some(result) = self.context.pending_event() {
-            match result {
-                PendingRequestResult::Request(event) => self.handle(event),
-                PendingRequestResult::ParseError(msg) => bail!("libei parse error: {msg}"),
-                PendingRequestResult::InvalidObject(_) => {}
+    }
+
+    fn event(&mut self, event: EiEvent) -> Result<()> {
+        match event {
+            EiEvent::SeatAdded(added) => added.seat.bind_capabilities(
+                DeviceCapability::PointerAbsolute
+                    | DeviceCapability::Button
+                    | DeviceCapability::Scroll
+                    | DeviceCapability::Keyboard
+                    | DeviceCapability::Text,
+            ),
+            EiEvent::DeviceAdded(added) => {
+                if self.keymap.is_none()
+                    && let Some(keymap) = added.device.keymap()
+                {
+                    let fd = keymap.fd.try_clone().context("the compositor's keymap")?;
+                    self.keymap = Some(Keymap::from_fd(fd, keymap.size as usize)?);
+                }
+                self.devices.push(Device {
+                    device: added.device,
+                    emulating: false,
+                });
             }
+            EiEvent::DeviceRemoved(removed) => self
+                .devices
+                .retain(|device| device.device != removed.device),
+            EiEvent::DeviceResumed(resumed) => {
+                resumed
+                    .device
+                    .device()
+                    .start_emulating(resumed.serial, self.sequence);
+                self.sequence += 1;
+                if let Some(device) = self
+                    .devices
+                    .iter_mut()
+                    .find(|device| device.device == resumed.device)
+                {
+                    device.emulating = true;
+                }
+            }
+            EiEvent::DevicePaused(paused) => {
+                if let Some(device) = self
+                    .devices
+                    .iter_mut()
+                    .find(|device| device.device == paused.device)
+                {
+                    device.emulating = false;
+                }
+            }
+            EiEvent::KeyboardModifiers(modifiers) => {
+                self.group = modifiers.group;
+                self.locked = modifiers.locked;
+            }
+            EiEvent::Disconnected(gone) => bail!(
+                "the desktop took the devices back: {:?} {}",
+                gone.reason,
+                gone.explanation.unwrap_or_default()
+            ),
+            _ => {}
         }
-        self.context.flush()?;
         Ok(())
     }
 
-    fn handle(&mut self, event: ei::Event) {
-        match event {
-            ei::Event::Handshake(handshake, request) => match request {
-                ei::handshake::Event::HandshakeVersion { .. } => {
-                    handshake.handshake_version(1);
-                    handshake.name("Skydive");
-                    handshake.context_type(ei::handshake::ContextType::Sender);
-                    for (interface, version) in INTERFACES {
-                        handshake.interface_version(interface, *version);
-                    }
-                    handshake.finish();
-                }
-                ei::handshake::Event::Connection { serial, .. } => self.serial = serial,
-                _ => {}
-            },
-            ei::Event::Connection(_, request) => match request {
-                ei::connection::Event::Seat { seat } => {
-                    self.seats.insert(seat, HashMap::new());
-                }
-                ei::connection::Event::Ping { ping } => ping.done(0),
-                _ => {}
-            },
-            ei::Event::Seat(seat, request) => match request {
-                ei::seat::Event::Capability { mask, interface } => {
-                    self.seats.entry(seat).or_default().insert(interface, mask);
-                }
-                ei::seat::Event::Done => {
-                    let caps = self.seats.get(&seat).cloned().unwrap_or_default();
-                    let mask = [
-                        "ei_keyboard",
-                        "ei_pointer_absolute",
-                        "ei_button",
-                        "ei_scroll",
-                        "ei_text",
-                    ]
-                    .iter()
-                    .filter_map(|i| caps.get(*i))
-                    .fold(0, |acc, m| acc | m);
-                    seat.bind(mask);
-                }
-                ei::seat::Event::Device { device } => {
-                    self.devices.insert(device, DeviceData::default());
-                }
-                _ => {}
-            },
-            ei::Event::Device(device, request) => {
-                let serial = self.serial;
-                let Some(data) = self.devices.get_mut(&device) else {
-                    return;
-                };
-                match request {
-                    ei::device::Event::Interface { object } => {
-                        data.interfaces
-                            .insert(object.interface().to_owned(), object);
-                    }
-                    ei::device::Event::RegionMappingId { mapping_id } => {
-                        data.next_mapping_id = Some(mapping_id);
-                    }
-                    ei::device::Event::Region {
-                        offset_x,
-                        offset_y,
-                        width,
-                        hight,
-                        ..
-                    } => {
-                        let mapping_id = data.next_mapping_id.take();
-                        data.regions.push(Region {
-                            mapping_id,
-                            origin: (offset_x as f32, offset_y as f32),
-                            size: (width as f32, hight as f32),
-                        });
-                    }
-                    ei::device::Event::Done => data.done = true,
-                    ei::device::Event::Resumed { serial: s } => {
-                        self.serial = s;
-                        data.resumed = true;
-                    }
-                    ei::device::Event::Paused { serial: s } => {
-                        self.serial = s;
-                        data.resumed = false;
-                        data.emulating = false;
-                    }
-                    ei::device::Event::Destroyed { .. } => {
-                        self.devices.remove(&device);
-                        return;
-                    }
-                    _ => {}
-                }
-                let serial = self.serial.max(serial);
-                if let Some(data) = self.devices.get_mut(&device)
-                    && data.done
-                    && data.resumed
-                    && !data.emulating
-                {
-                    device.start_emulating(serial, self.sequence);
-                    self.sequence += 1;
-                    data.emulating = true;
-                }
-            }
-            ei::Event::Keyboard(_, request) => match request {
-                ei::keyboard::Event::Keymap {
-                    size, keymap: fd, ..
-                } => match Keymap::from_fd(fd, size as usize) {
-                    Ok(keymap) => self.keymap = Some(keymap),
-                    Err(err) => eprintln!("skydive: {err:#}"),
-                },
-                ei::keyboard::Event::Modifiers { group, .. } => self.layout = group,
-                _ => {}
-            },
-            _ => {}
-        }
+    fn frame(&self, device: &reis::event::Device) -> Result<()> {
+        device
+            .device()
+            .frame(self.serial(), self.start.elapsed().as_micros() as u64);
+        self.context.flush().context("the libei connection broke")?;
+        Ok(())
     }
 
-    fn timestamp(&self) -> u64 {
-        self.start.elapsed().as_micros() as u64
-    }
-
-    fn frame(&mut self, device: &ei::Device) -> Result<()> {
-        device.frame(self.serial, self.timestamp());
-        self.context.flush()?;
-        // Keep up with pings and pauses between events.
-        self.pump(Duration::ZERO)
-    }
-
-    fn keymap(&self) -> Result<&Keymap> {
-        self.keymap
-            .as_ref()
-            .ok_or_else(|| anyhow!("the compositor sent no keymap"))
-    }
-
-    fn send_key(&mut self, code: u32, pressed: bool) -> Result<()> {
+    fn send_key(&self, code: u32, pressed: bool) -> Result<()> {
         let (device, keyboard) = self
             .find::<ei::Keyboard>()
             .ok_or_else(|| anyhow!("no keyboard device"))?;
@@ -304,41 +187,17 @@ impl EiInput {
                 ei::keyboard::KeyState::Released
             },
         );
-        self.frame(&device)
+        self.frame(device)
     }
 
-    /// The point of the video on the shared monitor's region.
-    fn to_region(&self, x: f64, y: f64) -> Result<(ei::Device, ei::PointerAbsolute, f32, f32)> {
-        let (device, pointer) = self
-            .find::<ei::PointerAbsolute>()
-            .ok_or_else(|| anyhow!("no absolute pointer"))?;
-        let regions = &self.devices[&device].regions;
-        let region = self
-            .mapping_id
-            .as_ref()
-            .and_then(|id| {
-                regions
-                    .iter()
-                    .find(|region| region.mapping_id.as_ref() == Some(id))
-            })
-            .or(regions.first())
-            .ok_or_else(|| anyhow!("absolute pointer without a region"))?;
-        let x = (x / self.video.0 as f64).clamp(0.0, 1.0) as f32;
-        let y = (y / self.video.1 as f64).clamp(0.0, 1.0) as f32;
-        Ok((
-            device,
-            pointer,
-            region.origin.0 + x * (region.size.0 - 1.0).max(0.0),
-            region.origin.1 + y * (region.size.1 - 1.0).max(0.0),
-        ))
-    }
-
-    /// A character the current layout cannot type, where the compositor
-    /// has `ei_text`: sent by keysym, so it travels with the keys and
-    /// arrives in order. (`ei_text.utf8` does not: KWin hands it to the
+    /// A character by keysym, so that it travels with the keys and arrives
+    /// in order. (`ei_text.utf8` does not: KWin hands it to the
     /// application's input method, and Qt applies committed text ahead of
     /// key events still in its queue.)
-    fn send_keysym(&mut self, device: &ei::Device, text: &ei::Text, keysym: Keysym) -> Result<()> {
+    fn send_keysym(&self, keysym: Keysym) -> Result<()> {
+        let (device, text) = self
+            .find::<ei::Text>()
+            .ok_or_else(|| anyhow!("no text device"))?;
         for state in [
             ei::keyboard::KeyState::Press,
             ei::keyboard::KeyState::Released,
@@ -349,34 +208,114 @@ impl EiInput {
         Ok(())
     }
 
-    /// Text for a desktop without `ei_text`: the portal session's
-    /// clipboard and Ctrl+V.
-    fn paste(&mut self, text: &str) -> Result<()> {
-        let clipboard = self.clipboard.as_ref().ok_or_else(|| {
-            anyhow!(
-                "this desktop offers neither ei_text nor a clipboard: only text the keyboard \
-                 layout has can be typed"
-            )
-        })?;
-        clipboard.offer(text)?;
-        self.pump(Duration::from_millis(50))?;
-        for (keysym, pressed) in [
-            (Keysym::Control_L, true),
-            (Keysym::v, true),
-            (Keysym::v, false),
-            (Keysym::Control_L, false),
-        ] {
-            self.key(keysym, pressed)?;
+    fn plan<T>(
+        &self,
+        chord: bool,
+        make: impl FnOnce(&Board, &mut Means) -> Result<T>,
+    ) -> Result<T> {
+        let keymap = self
+            .keymap
+            .as_ref()
+            .ok_or_else(|| anyhow!("the compositor sent no keymap"))?;
+        let board = Board {
+            keymap,
+            group: self.group,
+            shift: self.down.shift(),
+            caps: self.locked & keymap.modifier_mask(xkb::MOD_NAME_CAPS) != 0,
+            chord,
+        };
+        let mut means = Means {
+            groups: false,
+            spares: None,
+            keysyms: self.find::<ei::Text>().is_some(),
+            paste: self.clipboard.is_some(),
+        };
+        make(&board, &mut means)
+    }
+
+    fn run(&self, steps: Vec<Step>) -> Result<()> {
+        for step in steps {
+            match step {
+                Step::Key(code, pressed) => self.send_key(code, pressed)?,
+                Step::Keysym(keysym) => self.send_keysym(keysym)?,
+                Step::Paste(text) => self
+                    .clipboard
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("no clipboard in this session"))?
+                    .offer(&text)?,
+                Step::Group(_) | Step::Upload(_) => {
+                    bail!("libei was planned a step it cannot do")
+                }
+            }
         }
         Ok(())
     }
+
+    /// The region of the absolute pointer that is the shared output: the
+    /// one the portal's stream names, else the one at the output's place.
+    fn region(&self, device: &reis::event::Device) -> Result<(f64, f64, f64, f64)> {
+        let regions = device.regions();
+        let named = self.shared.mapping_id.as_ref().and_then(|id| {
+            regions
+                .iter()
+                .find(|region| region.mapping_id.as_ref() == Some(id))
+        });
+        let logical = &self.shared.logical;
+        let placed = || {
+            regions.iter().find(|region| {
+                (
+                    region.x as f64,
+                    region.y as f64,
+                    region.width as f64,
+                    region.height as f64,
+                ) == (logical.x, logical.y, logical.width, logical.height)
+            })
+        };
+        let region = named
+            .or_else(placed)
+            .ok_or_else(|| anyhow!("no libei region is the shared screen"))?;
+        Ok((
+            region.x as f64,
+            region.y as f64,
+            region.width as f64,
+            region.height as f64,
+        ))
+    }
 }
 
-impl Input for EiInput {
-    fn move_to(&mut self, x: f64, y: f64) -> Result<()> {
-        let (device, pointer, x, y) = self.to_region(x, y)?;
-        pointer.motion_absolute(x, y);
-        self.frame(&device)
+impl Input for Ei {
+    fn ready(&self) -> bool {
+        self.find::<ei::PointerAbsolute>().is_some()
+            && self.find::<ei::Button>().is_some()
+            && self.find::<ei::Keyboard>().is_some()
+            && self.keymap.is_some()
+    }
+
+    fn keyboard(&self) -> Keyboard {
+        Keyboard {
+            layouts: self.keymap.as_ref().map(Keymap::layout_names),
+            typing: if self.find::<ei::Text>().is_some() {
+                Typing::Keysyms
+            } else if self.clipboard.is_some() {
+                Typing::Paste
+            } else {
+                Typing::Layouts
+            },
+        }
+    }
+
+    fn pointer_to(&mut self, x: f64, y: f64) -> Result<()> {
+        let (device, pointer) = self
+            .find::<ei::PointerAbsolute>()
+            .ok_or_else(|| anyhow!("no absolute pointer"))?;
+        let (left, top, width, height) = self.region(device)?;
+        let u = (x / self.video.0.max(1) as f64).clamp(0.0, 1.0);
+        let v = (y / self.video.1.max(1) as f64).clamp(0.0, 1.0);
+        pointer.motion_absolute(
+            (left + u * (width - 1.0).max(0.0)) as f32,
+            (top + v * (height - 1.0).max(0.0)) as f32,
+        );
+        self.frame(device)
     }
 
     fn button(&mut self, button: Button, pressed: bool) -> Result<()> {
@@ -391,80 +330,96 @@ impl Input for EiInput {
                 ei::button::ButtonState::Released
             },
         );
-        self.frame(&device)
+        self.frame(device)
     }
 
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
         let (device, scroll) = self
             .find::<ei::Scroll>()
             .ok_or_else(|| anyhow!("no scroll device"))?;
-        scroll.scroll(dx as f32, dy as f32);
-        self.frame(&device)
+        // libei scrolls in logical pixels.
+        let scale = self.shared.logical.width / self.video.0.max(1) as f64;
+        scroll.scroll((dx * scale) as f32, (dy * scale) as f32);
+        self.frame(device)
     }
 
     fn key(&mut self, keysym: Keysym, pressed: bool) -> Result<()> {
-        let keymap = self.keymap()?;
-        let pos = if pressed {
-            // A key of another layout still works as a shortcut: desktops
-            // match those by key, not by what the current layout prints.
-            let pos = keymap
-                .locate_in(keysym, self.layout)
-                .or_else(|| keymap.locate(keysym))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "{} is not in the keyboard layout",
-                        xkbcommon::xkb::keysym_get_name(keysym)
-                    )
-                })?;
-            self.down.insert(keysym.raw(), pos);
-            pos
+        let steps = if pressed {
+            if self.down.holds(keysym) {
+                return Ok(());
+            }
+            let (down, up) = self.plan(self.down.chord(), |board, means| {
+                typing::press(board, means, keysym)
+            })?;
+            self.down.press(keysym, up);
+            down
         } else {
-            match self.down.remove(&keysym.raw()) {
-                Some(pos) => pos,
+            match self.down.release(keysym) {
+                Some(steps) => steps,
                 None => return Ok(()),
             }
         };
-        let shift = self.keymap()?.locate(Keysym::Shift_L).map(|pos| pos.code);
-        for (code, pressed) in self.shift.events(pos, shift, pressed) {
-            self.send_key(code, pressed)?;
-        }
-        Ok(())
+        self.run(steps)
     }
 
     fn text(&mut self, text: &str) -> Result<()> {
-        let typeable = |input: &Self, character: char| {
-            input.keymap.as_ref().is_some_and(|keymap| {
-                keymap
-                    .locate_in(keysym_for_char(character), input.layout)
-                    .is_some()
-            })
-        };
-        if text.chars().all(|character| typeable(self, character)) {
-            for character in text.chars() {
-                let keysym = keysym_for_char(character);
-                self.key(keysym, true)?;
-                self.key(keysym, false)?;
-            }
-            return Ok(());
-        }
-        let Some((device, by_keysym)) = self.find::<ei::Text>() else {
-            // One paste for the whole text: a paste is answered later than
-            // keys typed after it, so the two cannot be mixed in order.
-            return self.paste(text);
-        };
-        for character in text.chars() {
-            let keysym = keysym_for_char(character);
-            if typeable(self, character) {
-                self.key(keysym, true)?;
-                self.key(keysym, false)?;
-            } else {
-                self.send_keysym(&device, &by_keysym, keysym)?;
-            }
-        }
-        Ok(())
+        let steps = self.plan(false, |board, means| typing::text(board, means, text))?;
+        self.run(steps)
     }
 
-    fn pump(&mut self, timeout: Duration) -> Result<()> {
-        EiInput::pump(self, timeout)
+    fn source(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.socket.as_fd())
+    }
+
+    fn dispatch(&mut self) -> Result<()> {
+        // Nothing to read is no error here: reis reports it as zero bytes.
+        match self.context.read() {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                bail!("the desktop closed the libei connection")
+            }
+            Err(err) => return Err(err).context("the libei connection broke"),
+        }
+        while let Some(pending) = self.context.pending_event() {
+            let event = match pending {
+                PendingRequestResult::Request(event) => event,
+                PendingRequestResult::ParseError(err) => bail!("libei parse error: {err}"),
+                PendingRequestResult::InvalidObject(_) => continue,
+            };
+            match &mut self.link {
+                Link::Handshake(handshaker) => {
+                    if let Some(answer) = handshaker
+                        .handle_event(event)
+                        .map_err(|err| anyhow!("libei handshake: {err}"))?
+                    {
+                        self.link =
+                            Link::Up(Box::new(EiEventConverter::new(&self.context, answer)));
+                    }
+                }
+                Link::Up(converter) => {
+                    converter
+                        .handle_event(event)
+                        .map_err(|err| anyhow!("libei: {err}"))?;
+                    let mut events = Vec::new();
+                    while let Some(event) = converter.next_event() {
+                        events.push(event);
+                    }
+                    for event in events {
+                        self.event(event)?;
+                    }
+                }
+            }
+        }
+        self.context.flush().context("the libei connection broke")?;
+        // Devices that cannot reach the shared screen are no devices: say so
+        // once, when they have all arrived, and not on every move.
+        if !self.placed
+            && self.ready()
+            && let Some((device, _)) = self.find::<ei::PointerAbsolute>()
+        {
+            self.region(device)?;
+            self.placed = true;
+        }
+        Ok(())
     }
 }

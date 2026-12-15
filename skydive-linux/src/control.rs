@@ -1,330 +1,124 @@
-//! What the user can do with Skydive, and the two sockets that reach it:
-//! the control socket of the `codex-skydive-linux` CLI, and the settings
-//! socket ChatGPT serves (the macOS protocol: a token line, then JSON lines).
+//! The two sockets that reach the helper, as wire protocols only: the
+//! control socket of the `codex-skydive-linux` CLI (one line in, one line
+//! out), and the settings socket ChatGPT serves (the macOS protocol: a
+//! token line, then JSON lines). What the lines mean is the core's.
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::config::{self, Settings};
-use crate::desktop;
-use crate::model::{Cmd, Phase, Shared, Step};
+use crate::config;
 
-pub struct Hub {
-    pub shared: Shared,
-    pub settings: Arc<Mutex<Settings>>,
-    cmds: Sender<Cmd>,
-    chatgpt: Mutex<Option<UnixStream>>,
+/// How long a caller waits for the helper's answer. Opening may wait for
+/// the desktop's portals to come up.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Being the helper of this desktop: the lock on the runtime directory and
+/// the control socket in it. Held for the life of the process.
+pub struct Seat {
+    _lock: File,
+    listener: StdListener,
 }
 
-impl Hub {
-    pub fn new(shared: Shared, settings: Arc<Mutex<Settings>>, cmds: Sender<Cmd>) -> Arc<Self> {
-        Arc::new(Self {
-            shared,
-            settings,
-            cmds,
-            chatgpt: Mutex::new(None),
-        })
-    }
-
-    pub fn send(&self, cmd: Cmd) {
-        let _ = self.cmds.send(cmd);
-    }
-
-    /// Why Skydive cannot work on this desktop, if it cannot. Looks again
-    /// first: a portal may have come up since the helper started.
-    fn unsupported(&self) -> Option<String> {
-        if self.shared.lock().unwrap().desktop.is_ok() {
-            return None;
+impl Seat {
+    /// None when another helper has the desktop.
+    pub fn take() -> Result<Option<Self>> {
+        let dir = config::runtime_dir();
+        std::fs::create_dir_all(&dir)?;
+        let lock = File::create(dir.join("lock")).context("the helper's lock file")?;
+        if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+            return Ok(None);
         }
-        let desktop = desktop::probe();
-        let mut model = self.shared.lock().unwrap();
-        model.desktop = desktop;
-        model.touch();
-        model.unsupported().map(str::to_string)
-    }
-
-    /// Show the composer and give it the keyboard; on a desktop Skydive
-    /// cannot work on, show the reason instead.
-    pub fn open(&self) {
-        if self.unsupported().is_some() {
-            let mut model = self.shared.lock().unwrap();
-            model.open = true;
-            model.focused = false;
-            model.touch();
-            return;
-        }
-        let with_voice = self.settings.lock().unwrap().open_with_voice;
-        let mut model = self.shared.lock().unwrap();
-        let was_open = model.open;
-        model.open = true;
-        if matches!(model.phase, Phase::Error(_)) {
-            model.phase = Phase::Idle;
-        }
-        if with_voice && !was_open && !model.voice {
-            model.voice = true;
-            model.focused = false;
-            model.touch();
-            drop(model);
-            self.send(Cmd::Voice(true));
-            return;
-        }
-        model.focused = !model.voice;
-        model.touch();
-    }
-
-    pub fn hide(&self) {
-        let mut model = self.shared.lock().unwrap();
-        model.open = false;
-        model.focused = false;
-        if !model.live() {
-            model.shapes.clear();
-        }
-        let voice = std::mem::take(&mut model.voice);
-        model.touch();
-        drop(model);
-        if voice {
-            self.send(Cmd::Voice(false));
-        }
-    }
-
-    /// The `Open Skydive` shortcut: open, focus, or hide.
-    pub fn toggle(&self) {
-        let (open, focused, voice, unsupported) = {
-            let model = self.shared.lock().unwrap();
-            (
-                model.open,
-                model.focused,
-                model.voice,
-                model.desktop.is_err(),
-            )
-        };
-        if open && (focused || voice || unsupported) {
-            self.hide();
-        } else {
-            self.open();
-        }
-    }
-
-    /// Leave the keyboard to the applications; the composer stays visible
-    /// while a session runs.
-    pub fn unfocus(&self) {
-        let mut model = self.shared.lock().unwrap();
-        model.focused = false;
-        if !model.live() {
-            model.open = false;
-        }
-        model.touch();
-    }
-
-    pub fn set_voice(&self, on: bool) {
-        if on && self.unsupported().is_some() {
-            return self.open();
-        }
-        let mut model = self.shared.lock().unwrap();
-        if model.voice == on {
-            return;
-        }
-        model.voice = on;
-        model.open = true;
-        model.focused = !on;
-        model.touch();
-        drop(model);
-        self.send(Cmd::Voice(on));
-    }
-
-    pub fn toggle_voice(&self) {
-        let on = !self.shared.lock().unwrap().voice;
-        self.set_voice(on);
-    }
-
-    pub fn submit(&self, text: &str) {
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        if self.unsupported().is_some() {
-            return self.open();
-        }
-        {
-            let mut model = self.shared.lock().unwrap();
-            model.open = true;
-            model.focused = false;
-            if !model.live() {
-                model.phase = Phase::Starting(Step::Permission);
-            }
-            model.touch();
-        }
-        self.send(Cmd::Submit(text.to_string()));
-    }
-
-    pub fn stop(&self) {
-        self.send(Cmd::Stop);
-        let mut model = self.shared.lock().unwrap();
-        if matches!(model.phase, Phase::Error(_)) {
-            model.phase = Phase::Idle;
-        }
-        model.touch();
-    }
-
-    pub fn open_settings(&self) -> bool {
-        self.tell_chatgpt("open-settings")
-    }
-
-    fn tell_chatgpt(&self, line: &str) -> bool {
-        match self.chatgpt.lock().unwrap().as_mut() {
-            Some(stream) => writeln!(stream, "{line}").is_ok(),
-            None => false,
-        }
-    }
-
-    fn status(&self) -> Value {
-        let model = self.shared.lock().unwrap();
-        json!({
-            "open": model.open,
-            "focused": model.focused,
-            "voice": model.voice,
-            "phase": format!("{:?}", model.phase),
-            "status": model.status(),
-            "unsupported": model.unsupported(),
-            "desktop": model.desktop.as_ref().ok().map(|desktop| format!("{desktop:?}")),
-            "monitor": model.monitor.as_ref().map(|monitor| format!("{monitor:?}")),
-            "pills": model.pills.iter().map(|pill| json!([pill.x, pill.y, pill.width, pill.height])).collect::<Vec<_>>(),
-            "drawings": model.shapes.len(),
-            "video": [model.video.0, model.video.1],
-            "chatgpt": self.chatgpt.lock().unwrap().is_some(),
-        })
-    }
-
-    /// One line from the CLI.
-    fn command(&self, line: &str) -> String {
-        let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
-        match verb {
-            "toggle" => self.toggle(),
-            "open" => self.open(),
-            "hide" => self.hide(),
-            "voice" => self.toggle_voice(),
-            "stop" => self.stop(),
-            "submit" => self.submit(rest),
-            "clear" => self.send(Cmd::ClearDrawings),
-            "approve" => self.send(Cmd::Confirm(true)),
-            "cancel" => self.send(Cmd::Confirm(false)),
-            "nack" => self.send(Cmd::UserActivity),
-            "settings" => {
-                if !self.open_settings() {
-                    return format!(
-                        "ChatGPT Community is not running; the settings file is {}",
-                        config::config_dir().join("settings.json").display()
-                    );
-                }
-            }
-            "status" => return self.status().to_string(),
-            "quit" => {
-                self.stop();
-                let mut model = self.shared.lock().unwrap();
-                model.quit = true;
-                model.touch();
-            }
-            _ => return format!("unknown command {verb}"),
-        }
-        match self.shared.lock().unwrap().unsupported() {
-            Some(reason) => format!("unsupported: {reason}"),
-            None => "ok".into(),
-        }
+        // Nobody holds the lock, so a socket file is a dead helper's.
+        let path = config::control_socket();
+        let _ = std::fs::remove_file(&path);
+        let listener = StdListener::bind(&path).context("binding the control socket")?;
+        listener.set_nonblocking(true)?;
+        Ok(Some(Self {
+            _lock: lock,
+            listener,
+        }))
     }
 }
 
-/// Serve the CLI. Fails when another helper already owns the socket.
-pub fn serve(hub: Arc<Hub>) -> Result<()> {
-    let path = config::control_socket();
-    std::fs::create_dir_all(config::runtime_dir())?;
-    if UnixStream::connect(&path).is_ok() {
-        anyhow::bail!("Skydive is already running");
+impl Seat {
+    /// The control socket, for the runtime that serves it.
+    pub fn listener(&self) -> Result<UnixListener> {
+        Ok(UnixListener::from_std(self.listener.try_clone()?)?)
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).context("binding the control socket")?;
-    std::thread::Builder::new()
-        .name("skydive-control".into())
-        .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut line = String::new();
-                if BufReader::new(&stream).read_line(&mut line).is_ok() {
-                    // ChatGPT started while this helper was already up.
-                    if let Some(rest) = line.trim().strip_prefix("attach ") {
-                        if let Some((path, token)) = rest.rsplit_once(' ') {
-                            connect_chatgpt(hub.clone(), path, token, false);
-                        }
-                        let _ = writeln!(&stream, "ok");
-                        continue;
-                    }
-                    let reply = hub.command(line.trim());
-                    let _ = writeln!(&stream, "{reply}");
-                }
-            }
-        })?;
-    Ok(())
 }
 
-/// Send one command to the running helper.
-pub fn request(line: &str) -> Result<String> {
-    let mut stream = UnixStream::connect(config::control_socket())?;
-    // Opening may wait for the desktop's portals to answer.
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(config::control_socket());
+    }
+}
+
+/// One line from the CLI and where its answer goes.
+pub struct Request {
+    pub line: String,
+    pub reply: Reply,
+}
+
+/// The way back to the CLI that asked. Written by whoever answers, so the
+/// answer is out before the helper goes on (or goes away, on `quit`).
+pub struct Reply(tokio::net::unix::OwnedWriteHalf);
+
+impl Reply {
+    pub async fn send(mut self, answer: &str) {
+        let _ = self.0.write_all(format!("{answer}\n").as_bytes()).await;
+    }
+}
+
+/// Serve the CLI: every connection is one request.
+pub async fn serve(listener: UnixListener, requests: impl Fn(Request) + Clone + 'static) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let requests = requests.clone();
+        tokio::task::spawn_local(async move {
+            let (reader, writer) = stream.into_split();
+            if let Ok(Some(line)) = AsyncBufReader::new(reader).lines().next_line().await {
+                requests(Request {
+                    line: line.trim().to_string(),
+                    reply: Reply(writer),
+                });
+            }
+        });
+    }
+}
+
+fn exchange(mut stream: StdStream, line: &str) -> Result<String> {
+    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
     writeln!(stream, "{line}")?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply)?;
     Ok(reply.trim().to_string())
 }
 
-/// The launcher state line of the macOS protocol.
-fn launcher_state(hub: &Hub) -> String {
-    let model = hub.shared.lock().unwrap();
-    json!({
-        "sequence": -1,
-        "visible": model.open,
-        "working": model.busy(),
-        "settingsReady": true,
-        "canReopen": true,
-    })
-    .to_string()
+/// Send one line to the running helper. An error means there is none.
+pub fn request(line: &str) -> Result<String> {
+    exchange(StdStream::connect(config::control_socket())?, line)
 }
 
-/// Answer one settings request from ChatGPT.
-pub fn settings_reply(hub: &Hub, request: &Value) -> Option<Value> {
-    let sequence = request["sequence"].as_i64()?;
-    if sequence <= 0 {
-        if request["stop"].as_bool() == Some(true) {
-            hub.stop();
-        } else if request["open"].as_bool() == Some(true) {
-            hub.open();
-        } else if request["toggle"].as_bool() == Some(true) {
-            hub.toggle();
-        } else if request["hide"].as_bool() == Some(true) {
-            hub.hide();
+/// Send one line to a helper that holds the lock and may still be binding
+/// its socket.
+pub fn request_starting(line: &str) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match StdStream::connect(config::control_socket()) {
+            Ok(stream) => return exchange(stream, line),
+            Err(err) if Instant::now() > deadline => {
+                bail!("the running helper does not answer: {err}")
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
-        return None;
     }
-    let mut settings = hub.settings.lock().unwrap();
-    if let Some(id) = request["id"].as_str() {
-        let value = match &request["value"] {
-            Value::String(text) => text.clone(),
-            Value::Bool(flag) => flag.to_string(),
-            Value::Null => String::new(),
-            other => other.to_string(),
-        };
-        if let Err(err) = settings.apply(id, &value) {
-            return Some(json!({ "sequence": sequence, "error": err.to_string() }));
-        }
-        hub.send(Cmd::SettingsChanged);
-    } else if request["refresh"].as_bool() == Some(true) {
-        *settings = Settings::load();
-    }
-    Some(json!({ "sequence": sequence, "sections": settings.sections() }))
 }
 
 /// The settings socket ChatGPT passed to this process, if it started it.
@@ -335,54 +129,54 @@ pub fn chatgpt_socket() -> Option<(String, String)> {
     ))
 }
 
-/// Connect to ChatGPT's settings socket. A helper ChatGPT started (`owned`)
-/// goes away with it.
-pub fn connect_chatgpt(hub: Arc<Hub>, path: &str, token: &str, owned: bool) {
-    let Ok(mut stream) = UnixStream::connect(path) else {
+/// What the connection to ChatGPT's settings socket tells the core.
+pub enum FromChatGpt {
+    /// A JSON line; an answer, if any, goes back on the socket.
+    Line(Value, oneshot::Sender<Option<Value>>),
+    /// The socket closed or could not be opened; `connected` tells which.
+    Gone { connected: bool },
+}
+
+/// Talk to ChatGPT's settings socket until it closes: the token first, then
+/// its requests in and their answers out, and the core's own lines
+/// (`lines`: launcher state, `open-settings`) in between.
+pub async fn chatgpt(
+    path: String,
+    token: String,
+    mut lines: mpsc::UnboundedReceiver<String>,
+    tell: impl Fn(FromChatGpt),
+) {
+    let Ok(stream) = UnixStream::connect(&path).await else {
         eprintln!("skydive: no settings socket at {path}");
-        return;
+        return tell(FromChatGpt::Gone { connected: false });
     };
-    if writeln!(stream, "{token}").is_err() {
-        return;
-    }
-    let Ok(reader) = stream.try_clone() else {
-        return;
-    };
-    *hub.chatgpt.lock().unwrap() = stream.try_clone().ok();
-    // Launcher state, whenever it changes.
-    {
-        let hub = hub.clone();
-        std::thread::spawn(move || {
-            let mut last = String::new();
-            loop {
-                let state = launcher_state(&hub);
-                if state != last {
-                    if !hub.tell_chatgpt(&state) {
-                        return;
+    let (reader, mut writer) = stream.into_split();
+    let mut requests = AsyncBufReader::new(reader).lines();
+    let mut write = async |line: String| writer.write_all(format!("{line}\n").as_bytes()).await;
+    if write(token).await.is_ok() {
+        loop {
+            tokio::select! {
+                line = lines.recv() => {
+                    let Some(line) = line else { break };
+                    if write(line).await.is_err() {
+                        break;
                     }
-                    last = state;
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                request = requests.next_line() => {
+                    let Ok(Some(request)) = request else { break };
+                    let Ok(request) = serde_json::from_str::<Value>(&request) else {
+                        continue;
+                    };
+                    let (reply, answer) = oneshot::channel();
+                    tell(FromChatGpt::Line(request, reply));
+                    if let Ok(Some(answer)) = answer.await
+                        && write(answer.to_string()).await.is_err()
+                    {
+                        break;
+                    }
+                }
             }
-        });
+        }
     }
-    std::thread::spawn(move || {
-        for line in BufReader::new(reader).lines() {
-            let Ok(line) = line else { break };
-            let Ok(request) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if let Some(reply) = settings_reply(&hub, &request)
-                && writeln!(stream, "{reply}").is_err()
-            {
-                break;
-            }
-        }
-        *hub.chatgpt.lock().unwrap() = None;
-        if owned {
-            let mut model = hub.shared.lock().unwrap();
-            model.quit = true;
-            model.touch();
-        }
-    });
+    tell(FromChatGpt::Gone { connected: true });
 }

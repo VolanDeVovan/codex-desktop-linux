@@ -103,6 +103,35 @@ impl Keymap {
         &self.xkb
     }
 
+    /// The names of the layouts, in group order ("English (US)").
+    pub fn layout_names(&self) -> Vec<String> {
+        self.xkb.layouts().map(str::to_string).collect()
+    }
+
+    /// The bit of a modifier in the masks compositors send (`xkb::MOD_NAME_CAPS`).
+    pub fn modifier_mask(&self, name: &str) -> u32 {
+        match self.xkb.mod_get_index(name) {
+            xkb::MOD_INVALID => 0,
+            index => 1 << index,
+        }
+    }
+
+    /// A keymap by layout names ("us,ru"), for tests.
+    #[cfg(test)]
+    pub fn named(layouts: &str) -> Self {
+        xkb::Keymap::new_from_names(
+            &context(),
+            "evdev",
+            "pc105",
+            layouts,
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .map(Self::index)
+        .expect("xkb data for the test layouts")
+    }
+
     /// The key for `keysym` in one layout.
     pub fn locate_in(&self, keysym: xkb::Keysym, group: u32) -> Option<KeyPos> {
         self.layouts
@@ -180,6 +209,12 @@ pub struct Spares {
     slots: Vec<(u32, Option<char>)>,
 }
 
+impl Default for Spares {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Spares {
     pub fn new() -> Self {
         Self {
@@ -228,17 +263,7 @@ mod tests {
     use super::*;
 
     fn layouts(names: &str) -> Keymap {
-        xkb::Keymap::new_from_names(
-            &context(),
-            "evdev",
-            "pc105",
-            names,
-            "",
-            None,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .map(Keymap::index)
-        .expect("xkb data for the test layouts")
+        Keymap::named(names)
     }
 
     fn sym(character: char) -> xkb::Keysym {

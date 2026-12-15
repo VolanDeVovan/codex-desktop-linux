@@ -13,7 +13,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::desktop::Monitor;
+use crate::desktop::Rect;
 
 /// A rectangle of the X screen, in its pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,6 +37,8 @@ pub struct X11 {
     net_wm_state_above: xproto::Atom,
     net_wm_state_skip_taskbar: xproto::Atom,
     net_wm_state_skip_pager: xproto::Atom,
+    net_startup_id: xproto::Atom,
+    utf8_string: xproto::Atom,
 }
 
 impl X11 {
@@ -54,6 +56,8 @@ impl X11 {
             net_wm_state_above: atom("_NET_WM_STATE_ABOVE")?,
             net_wm_state_skip_taskbar: atom("_NET_WM_STATE_SKIP_TASKBAR")?,
             net_wm_state_skip_pager: atom("_NET_WM_STATE_SKIP_PAGER")?,
+            net_startup_id: atom("_NET_STARTUP_ID")?,
+            utf8_string: atom("UTF8_STRING")?,
             connection,
             root,
         })
@@ -81,20 +85,33 @@ impl X11 {
             .collect()
     }
 
-    /// Where the surfaces go on the X screen, and whether that is the
-    /// monitor a session shares: that monitor, else the primary one.
-    pub fn monitor(&self, shared: Option<&Monitor>) -> Option<(Area, bool)> {
+    /// The monitor of the X screen that is this output of the compositor,
+    /// and how many X pixels make one of its logical pixels.
+    pub fn monitor_at(&self, logical: &Rect) -> Option<(Area, f64)> {
+        self.monitors()
+            .into_iter()
+            .find_map(|area| Some((area, factor(&area, logical)?)))
+    }
+
+    /// The monitor the pointer is on, else the primary one: where the
+    /// surfaces go while no screen is shared.
+    pub fn pointer_monitor(&self) -> Option<Area> {
         let monitors = self.monitors();
-        let found = shared.and_then(|shared| {
-            monitors
-                .iter()
-                .copied()
-                .find(|area| same_monitor(area, shared))
+        let pointer = self
+            .connection
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| (reply.root_x as i32, reply.root_y as i32));
+        let under = pointer.and_then(|(x, y)| {
+            monitors.iter().copied().find(|area| {
+                x >= area.x
+                    && x < area.x + area.width as i32
+                    && y >= area.y
+                    && y < area.y + area.height as i32
+            })
         });
-        match found {
-            Some(area) => Some((area, true)),
-            None => Some((*monitors.first()?, shared.is_some() && monitors.len() == 1)),
-        }
+        under.or_else(|| monitors.first().copied())
     }
 
     /// Move and size a window.
@@ -121,6 +138,21 @@ impl X11 {
             0,
             0,
             &[],
+        );
+        let _ = self.connection.flush();
+    }
+
+    /// Hand a mapped window the activation token of whoever asked for it,
+    /// so that the window manager gives it the keyboard instead of marking
+    /// it as wanting attention. (Mutter activates a window whose startup ID
+    /// is set to a sequence it knows.)
+    pub fn activate(&self, window: xproto::Window, token: &str) {
+        let _ = self.connection.change_property8(
+            PropMode::REPLACE,
+            window,
+            self.net_startup_id,
+            self.utf8_string,
+            token.as_bytes(),
         );
         let _ = self.connection.flush();
     }
@@ -155,16 +187,19 @@ impl X11 {
     }
 }
 
-/// XWayland may scale the X screen against the compositor's logical space,
-/// so compare shapes, not numbers: same aspect, same relative position.
-fn same_monitor(area: &Area, shared: &Monitor) -> bool {
-    let (width, height) = (shared.size.0 as i64, shared.size.1 as i64);
-    let same_shape = area.width as i64 * height == area.height as i64 * width;
-    let same_place = shared.position.is_none_or(|(x, y)| {
-        area.x as i64 * width == x as i64 * area.width as i64
-            && area.y as i64 * height == y as i64 * area.height as i64
-    });
-    same_shape && same_place
+/// XWayland shows the compositor's outputs either in their logical pixels
+/// or scaled up by a whole factor, the same for every output. An X monitor
+/// is an output when all four of its numbers are the output's times one such
+/// factor.
+fn factor(area: &Area, logical: &Rect) -> Option<f64> {
+    let factor = (area.width as f64 / logical.width).round();
+    let same = |x: i32, logical: f64| x as f64 == (logical * factor).round();
+    (factor >= 1.0
+        && same(area.x, logical.x)
+        && same(area.y, logical.y)
+        && same(area.width as i32, logical.width)
+        && same(area.height as i32, logical.height))
+    .then_some(factor)
 }
 
 #[cfg(test)]
@@ -172,11 +207,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_shared_monitor_is_matched_by_shape_and_place() {
-        let shared = Monitor {
-            size: (1920, 1080),
-            position: Some((1920, 0)),
-            mapping_id: None,
+    fn an_output_is_found_on_the_x_screen_at_any_whole_scale() {
+        let shared = Rect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
         };
         let area = |x, y, width, height| Area {
             x,
@@ -184,10 +220,13 @@ mod tests {
             width,
             height,
         };
-        assert!(same_monitor(&area(1920, 0, 1920, 1080), &shared));
+        assert_eq!(factor(&area(1920, 0, 1920, 1080), &shared), Some(1.0));
         // XWayland at scale 2.
-        assert!(same_monitor(&area(3840, 0, 3840, 2160), &shared));
-        assert!(!same_monitor(&area(0, 0, 1920, 1080), &shared));
-        assert!(!same_monitor(&area(1920, 0, 1920, 1200), &shared));
+        assert_eq!(factor(&area(3840, 0, 3840, 2160), &shared), Some(2.0));
+        // Another output of the same size, and one of the same place.
+        assert_eq!(factor(&area(0, 0, 1920, 1080), &shared), None);
+        assert_eq!(factor(&area(1920, 0, 1920, 1200), &shared), None);
+        // A same-shaped monitor that is not this one scaled.
+        assert_eq!(factor(&area(3840, 0, 2880, 1620), &shared), None);
     }
 }

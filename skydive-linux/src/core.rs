@@ -1,0 +1,626 @@
+//! The core: the one place where the helper's state changes.
+//!
+//! One thread with a single-threaded runtime. Everything that happens
+//! arrives as an `Event` on one channel: a line from the CLI, a line from
+//! ChatGPT, something the user did on a surface, something a session's
+//! pipeline, hands or tasks have to say. The core handles one at a time,
+//! and then publishes what the surfaces should show. Between events it
+//! sleeps: until the next one, or until the nearest deadline.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+
+use crate::config::{self, Change, Settings};
+use crate::control::{self, FromChatGpt, Request, Seat};
+use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
+use crate::session::{Outcome, Post, Session, SessionEvent, Start, media};
+use crate::state::{Phase, Snapshot, State};
+use crate::ui::UiAction;
+
+/// A second Esc within this long stops the task.
+const ESCAPE_AGAIN: Duration = Duration::from_secs(1);
+
+pub enum Event {
+    Request(Request),
+    /// From the connection to ChatGPT with this number.
+    ChatGpt(u64, FromChatGpt),
+    Ui(UiAction),
+    /// From the session with this number.
+    Session(u64, SessionEvent),
+    /// xdg-desktop-portal appeared on the bus (true) or left it.
+    PortalOwner(bool),
+    /// The surfaces are gone: the display connection died.
+    Quit,
+}
+
+/// The connection to ChatGPT's settings socket.
+struct ChatGpt {
+    id: u64,
+    lines: mpsc::UnboundedSender<String>,
+    /// ChatGPT started this helper, and the helper goes away with it.
+    owner: bool,
+}
+
+/// What the main thread holds of the core.
+pub struct Handle {
+    pub events: mpsc::UnboundedSender<Event>,
+    pub snapshots: watch::Receiver<Arc<Snapshot>>,
+    /// What to make the surfaces of, once the desktop has been looked at
+    /// and has something; closed if the helper leaves before that.
+    pub surfaces: std::sync::mpsc::Receiver<Surfaces>,
+    pub thread: std::thread::JoinHandle<()>,
+}
+
+struct Core {
+    events: mpsc::UnboundedReceiver<Event>,
+    sender: mpsc::UnboundedSender<Event>,
+    snapshots: watch::Sender<Arc<Snapshot>>,
+    surfaces: Option<std::sync::mpsc::Sender<Surfaces>>,
+    bus: Option<Bus>,
+    settings: Settings,
+    state: State,
+    session: Option<Session>,
+    sessions: u64,
+    chatgpt: Option<ChatGpt>,
+    connections: u64,
+    /// The launcher state ChatGPT was last told.
+    launcher: String,
+    last_escape: Option<Instant>,
+    leaving: bool,
+}
+
+/// Start the core on its own thread. `first` is the CLI line this process
+/// was started for, `chatgpt` the settings socket it was started with.
+pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)>) -> Handle {
+    let (sender, events) = mpsc::unbounded_channel();
+    let state = State::default();
+    let (snapshots, shown) = watch::channel(Arc::new(state.snapshot(Instant::now())));
+    let (surfaces, wanted) = std::sync::mpsc::channel();
+    let core = Core {
+        events,
+        sender: sender.clone(),
+        snapshots,
+        surfaces: Some(surfaces),
+        bus: None,
+        settings: Settings::load(),
+        state,
+        session: None,
+        sessions: 0,
+        chatgpt: None,
+        connections: 0,
+        launcher: String::new(),
+        last_escape: None,
+        leaving: false,
+    };
+    let thread = std::thread::Builder::new()
+        .name("skydive-core".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the core");
+            tokio::task::LocalSet::new().block_on(&runtime, core.run(seat, first, chatgpt));
+        })
+        .expect("the core's thread");
+    Handle {
+        events: sender,
+        snapshots: shown,
+        surfaces: wanted,
+        thread,
+    }
+}
+
+impl Core {
+    async fn run(mut self, seat: Seat, first: Option<String>, chatgpt: Option<(String, String)>) {
+        if let Err(err) = media::init() {
+            eprintln!("skydive: {err:#}");
+        }
+        match seat.listener() {
+            Ok(listener) => {
+                let sender = self.sender.clone();
+                tokio::task::spawn_local(control::serve(listener, move |request| {
+                    let _ = sender.send(Event::Request(request));
+                }));
+            }
+            Err(err) => eprintln!("skydive: the control socket: {err:#}"),
+        }
+        if let Some((path, token)) = chatgpt {
+            self.attach(path, token, true);
+        }
+        self.look().await;
+        if let Some(line) = first {
+            self.request(&line).await;
+        }
+        self.settle();
+
+        while !(self.leaving && self.session.is_none()) {
+            let now = Instant::now();
+            let deadline = [
+                self.session.as_ref().and_then(Session::deadline),
+                self.state.next_change(now),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let event = tokio::select! {
+                event = self.events.recv() => event,
+                _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => None,
+            };
+            match event {
+                Some(event) => self.handle(event).await,
+                None => self.clock(),
+            }
+            self.settle();
+        }
+        drop(seat);
+    }
+
+    /// The session bus, and on it: who Skydive is to the portal, and a
+    /// watch on the portal's comings and goings.
+    async fn connect_bus(&mut self) {
+        let bus = match Bus::session().await {
+            Ok(bus) => bus,
+            Err(err) => return eprintln!("skydive: {err:#}"),
+        };
+        if let Err(err) = bus.register().await {
+            eprintln!("skydive: the portal does not know this application by name: {err:#}");
+        }
+        let (watched, sender) = (bus.clone(), self.sender.clone());
+        tokio::task::spawn_local(async move {
+            let Ok(owners) = watched.portal_owners().await else {
+                return;
+            };
+            let mut owners = std::pin::pin!(owners);
+            while let Some(up) = owners.next().await {
+                if sender.send(Event::PortalOwner(up)).is_err() {
+                    return;
+                }
+            }
+        });
+        self.bus = Some(bus);
+    }
+
+    /// Look at the desktop, now. What is found is what the surfaces are
+    /// made of and what the user is told; a session looks again for itself.
+    async fn look(&mut self) -> Survey {
+        if self.bus.is_none() {
+            self.connect_bus().await;
+        }
+        let survey = survey(self.bus.as_ref()).await;
+        self.state.surfaces = survey.surfaces();
+        self.state.unsupported = survey.plan().err().map(|unsupported| unsupported.reason);
+        if let Some(surfaces) = self.state.surfaces
+            && let Some(wanted) = self.surfaces.take()
+        {
+            let _ = wanted.send(surfaces);
+        }
+        survey
+    }
+
+    async fn handle(&mut self, event: Event) {
+        match event {
+            Event::Request(request) => {
+                let answer = self.request(&request.line).await;
+                request.reply.send(&answer).await;
+            }
+            Event::ChatGpt(id, message) => {
+                if self.chatgpt.as_ref().is_some_and(|link| link.id == id) {
+                    self.chatgpt_says(message).await;
+                }
+            }
+            Event::Ui(action) => self.ui(action).await,
+            Event::Session(id, event) => {
+                if self.sessions == id
+                    && let Some(session) = &mut self.session
+                    && let Some(outcome) = session.handle(event, &mut self.state)
+                {
+                    self.ended(outcome);
+                }
+            }
+            Event::PortalOwner(up) => {
+                if let Some(outcome) = self.session.as_mut().and_then(Session::portal_changed) {
+                    self.ended(outcome);
+                }
+                // A new portal has not heard of this connection.
+                if up && let Some(bus) = &self.bus {
+                    let _ = bus.register().await;
+                }
+            }
+            Event::Quit => self.leave(),
+        }
+    }
+
+    /// A deadline passed.
+    fn clock(&mut self) {
+        let now = Instant::now();
+        if let Some(session) = &mut self.session
+            && session.deadline().is_some_and(|deadline| deadline <= now)
+            && let Some(outcome) = session.timeout(&mut self.state)
+        {
+            self.ended(outcome);
+        }
+    }
+
+    /// After every event: what follows from the new state, and telling the
+    /// surfaces and ChatGPT about it.
+    fn settle(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.composer_focus(self.state.focused);
+            // Nothing to do and nobody watching.
+            if !self.state.open
+                && self.state.phase == Phase::Ready
+                && !self.state.voice
+                && let Some(outcome) = session.stop()
+            {
+                self.ended(outcome);
+            }
+        }
+        let snapshot = self.state.snapshot(Instant::now());
+        self.snapshots.send_if_modified(|shown| {
+            let changed = **shown != snapshot;
+            if changed {
+                *shown = Arc::new(snapshot);
+            }
+            changed
+        });
+        let launcher = json!({
+            "sequence": -1,
+            "visible": self.state.open,
+            "working": self.state.busy(),
+            "settingsReady": true,
+            "canReopen": true,
+        })
+        .to_string();
+        if launcher != self.launcher && self.tell_chatgpt(&launcher) {
+            self.launcher = launcher;
+        }
+    }
+
+    fn tell_chatgpt(&self, line: &str) -> bool {
+        self.chatgpt
+            .as_ref()
+            .is_some_and(|link| link.lines.send(line.to_string()).is_ok())
+    }
+
+    /// Connect to ChatGPT's settings socket.
+    fn attach(&mut self, path: String, token: String, owner: bool) {
+        self.connections += 1;
+        let id = self.connections;
+        let (lines, outgoing) = mpsc::unbounded_channel();
+        let sender = self.sender.clone();
+        tokio::task::spawn_local(control::chatgpt(path, token, outgoing, move |message| {
+            let _ = sender.send(Event::ChatGpt(id, message));
+        }));
+        self.chatgpt = Some(ChatGpt { id, lines, owner });
+        self.launcher.clear();
+    }
+
+    async fn chatgpt_says(&mut self, message: FromChatGpt) {
+        match message {
+            FromChatGpt::Line(request, reply) => {
+                let _ = reply.send(self.settings_request(&request).await);
+            }
+            FromChatGpt::Gone { connected } => {
+                let owner = self.chatgpt.take().is_some_and(|link| link.owner);
+                if owner && connected {
+                    self.leave();
+                }
+            }
+        }
+    }
+
+    /// One line of the settings protocol. Lines with a sequence above zero
+    /// are requests and get the settings back; the others are the
+    /// launcher's verbs and get nothing.
+    async fn settings_request(&mut self, request: &Value) -> Option<Value> {
+        let sequence = request["sequence"].as_i64()?;
+        if sequence <= 0 {
+            let asked = |verb: &str| request[verb].as_bool() == Some(true);
+            if asked("stop") {
+                self.stop();
+            } else if asked("open") {
+                self.open(None).await;
+            } else if asked("toggle") {
+                self.toggle(None).await;
+            } else if asked("hide") {
+                self.hide();
+            }
+            return None;
+        }
+        let failed = |err: anyhow::Error| json!({ "sequence": sequence, "error": err.to_string() });
+        if let Some(id) = request["id"].as_str() {
+            let value = match &request["value"] {
+                Value::String(text) => text.clone(),
+                Value::Bool(flag) => flag.to_string(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            match self.settings.apply(id, &value) {
+                Ok(Change::Setting) => {
+                    if let Err(err) = self.settings.save() {
+                        return Some(failed(err));
+                    }
+                    if let Some(session) = &mut self.session {
+                        session.set_speed(self.settings.pointer_speed());
+                    }
+                }
+                Ok(Change::ForgetScreenShare) => {
+                    config::restore::forget(Route::Portal);
+                    config::restore::forget(Route::Wlr);
+                }
+                Err(err) => return Some(failed(err)),
+            }
+        } else if request["refresh"].as_bool() == Some(true) {
+            self.settings = Settings::load();
+        }
+        Some(json!({ "sequence": sequence, "sections": self.settings.sections() }))
+    }
+
+    /// One line from the CLI.
+    async fn request(&mut self, line: &str) -> String {
+        let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let token = Some(rest).filter(|token| !token.is_empty());
+        match verb {
+            "toggle" => self.toggle(token).await,
+            "open" => self.open(token).await,
+            "hide" => self.hide(),
+            "voice" => self.set_voice(!self.state.voice).await,
+            "stop" => self.stop(),
+            "submit" => self.submit(rest).await,
+            "settings" => {
+                if !self.tell_chatgpt("open-settings") {
+                    return format!(
+                        "ChatGPT Community is not running; the settings file is {}",
+                        config::config_dir().join("settings.json").display()
+                    );
+                }
+            }
+            "status" => {
+                let survey = self.look().await;
+                return self.status(&survey).to_string();
+            }
+            "quit" => self.leave(),
+            // ChatGPT started while this helper was already up.
+            "attach" => {
+                if let Some((path, token)) = rest.rsplit_once(' ') {
+                    self.attach(path.to_string(), token.to_string(), false);
+                }
+            }
+            _ => return format!("unknown command {verb}"),
+        }
+        // What asked for Skydive is told when this desktop cannot have it.
+        match self.state.unsupported {
+            Some(reason) if matches!(verb, "toggle" | "open" | "voice" | "submit") => {
+                format!("unsupported: {reason}")
+            }
+            _ => "ok".into(),
+        }
+    }
+
+    fn status(&self, survey: &Survey) -> Value {
+        let mut status = survey.report();
+        status["helper"] = json!({
+            "open": self.state.open,
+            "focused": self.state.focused,
+            "voice": self.state.voice,
+            "phase": format!("{:?}", self.state.phase),
+            "status": self.state.status(Instant::now()),
+            "drawings": self.state.shapes.len(),
+            "video": [self.state.video.0, self.state.video.1],
+            "chatgpt": self.chatgpt.is_some(),
+            "session": self.session.as_ref().map(Session::report),
+        });
+        status
+    }
+
+    async fn ui(&mut self, action: UiAction) {
+        match action {
+            UiAction::Submit(text) => self.submit(&text).await,
+            UiAction::Focus => self.open(None).await,
+            UiAction::Unfocus => self.unfocus(),
+            UiAction::Escape => self.escape(),
+            UiAction::ToggleVoice => self.set_voice(!self.state.voice).await,
+            UiAction::VoiceOff => self.set_voice(false).await,
+            UiAction::Stop => self.stop(),
+            UiAction::Hide => self.hide(),
+            UiAction::ClearDrawings => self.clear_drawings(),
+            UiAction::Placed(pills) => {
+                if let Some(outcome) = self
+                    .session
+                    .as_mut()
+                    .and_then(|session| session.placed(pills))
+                {
+                    self.ended(outcome);
+                }
+            }
+        }
+    }
+
+    /// Show the composer and give it the keyboard; on a desktop Skydive
+    /// cannot work on, show the reason instead.
+    async fn open(&mut self, activation: Option<&str>) {
+        self.look().await;
+        self.state.activation = activation.map(Arc::from);
+        let was_open = std::mem::replace(&mut self.state.open, true);
+        if self.state.unsupported.is_some() {
+            self.state.focused = false;
+            return;
+        }
+        if matches!(self.state.phase, Phase::Error(_)) {
+            self.state.phase = Phase::Idle;
+        }
+        if self.settings.open_with_voice && !was_open && !self.state.voice {
+            return self.voice(true);
+        }
+        self.state.focused = !self.state.voice;
+    }
+
+    fn hide(&mut self) {
+        self.state.open = false;
+        self.state.focused = false;
+        if matches!(self.state.phase, Phase::Error(_)) {
+            self.state.phase = Phase::Idle;
+        }
+        if !self.state.live() {
+            self.clear_drawings();
+        }
+        if self.state.voice {
+            self.voice(false);
+        }
+    }
+
+    /// The `Open Skydive` shortcut: open, focus, or hide.
+    async fn toggle(&mut self, activation: Option<&str>) {
+        let state = &self.state;
+        if state.open && (state.focused || state.voice || state.unsupported.is_some()) {
+            self.hide();
+        } else {
+            self.open(activation).await;
+        }
+    }
+
+    /// Leave the keyboard to the applications; the composer stays visible
+    /// while a session runs.
+    fn unfocus(&mut self) {
+        self.state.focused = false;
+        if !self.state.live() {
+            self.state.open = false;
+        }
+    }
+
+    /// Esc in the composer: twice in a row stops a task, once without a
+    /// task gives the keyboard back.
+    fn escape(&mut self) {
+        let again = self
+            .last_escape
+            .take()
+            .is_some_and(|at| at.elapsed() < ESCAPE_AGAIN);
+        if !self.state.busy() {
+            self.unfocus();
+        } else if again {
+            self.stop();
+        } else {
+            self.last_escape = Some(Instant::now());
+            self.state.notify("Press Esc again to stop");
+        }
+    }
+
+    async fn set_voice(&mut self, on: bool) {
+        if on {
+            self.look().await;
+            if self.state.unsupported.is_some() {
+                self.state.open = true;
+                self.state.focused = false;
+                return;
+            }
+        }
+        if self.state.voice != on {
+            self.voice(on);
+        }
+    }
+
+    /// Voice on brings the blossom and, if there is none, a session.
+    fn voice(&mut self, on: bool) {
+        self.state.voice = on;
+        if on {
+            self.state.open = true;
+        }
+        self.state.focused = self.state.open && !on;
+        match &mut self.session {
+            Some(session) => session.set_voice(on, &mut self.state),
+            None if on => self.begin(None),
+            None => {}
+        }
+    }
+
+    async fn submit(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.look().await;
+        self.state.open = true;
+        self.state.focused = false;
+        if self.state.unsupported.is_some() {
+            return;
+        }
+        match &mut self.session {
+            Some(session) => session.submit(text.to_string(), &mut self.state),
+            None => self.begin(Some(text.to_string())),
+        }
+    }
+
+    fn begin(&mut self, request: Option<String>) {
+        self.sessions += 1;
+        let (id, sender) = (self.sessions, self.sender.clone());
+        let post: Post = Arc::new(move |event| {
+            let _ = sender.send(Event::Session(id, event));
+        });
+        self.session = Some(Session::start(
+            Start {
+                id,
+                bus: self.bus.clone(),
+                request,
+                voice: self.state.voice,
+                instructions: self.settings.instructions.clone(),
+                speed: self.settings.pointer_speed(),
+                record: self.settings.save_task_recordings,
+                post,
+            },
+            &mut self.state,
+        ));
+    }
+
+    fn stop(&mut self) {
+        if let Some(outcome) = self.session.as_mut().and_then(Session::stop) {
+            self.ended(outcome);
+        }
+        if matches!(self.state.phase, Phase::Error(_)) {
+            self.state.phase = Phase::Idle;
+        }
+    }
+
+    /// The session is over: drop it, which closes everything it had open,
+    /// and show how it went.
+    fn ended(&mut self, outcome: Outcome) {
+        self.session = None;
+        let state = &mut self.state;
+        state.phase = match outcome {
+            Ok(()) => Phase::Idle,
+            Err(failure) => {
+                eprintln!("skydive: {}: {:#}", failure.words, failure.cause);
+                Phase::Error(failure.words.to_string())
+            }
+        };
+        state.voice = false;
+        state.mic_level = 0.0;
+        state.title.clear();
+        state.review = None;
+        state.safety_check = false;
+        state.pointer = None;
+        state.clicked = None;
+        state.focused = state.focused && state.open;
+        // Drawings stay where they are until the user clears them or hides
+        // Skydive.
+        if state.shapes.is_empty() {
+            state.shared = None;
+        }
+    }
+
+    fn clear_drawings(&mut self) {
+        self.state.shapes.clear();
+        if self.session.is_none() {
+            self.state.shared = None;
+        }
+    }
+
+    /// Stop what runs and go.
+    fn leave(&mut self) {
+        self.leaving = true;
+        self.stop();
+    }
+}

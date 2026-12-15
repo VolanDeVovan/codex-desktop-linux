@@ -1,0 +1,213 @@
+//! The compositor's outputs, and the one a session shares.
+//!
+//! Which monitor the portal shared is answered once per session, here, and
+//! the answer is the only description of that monitor anywhere: the input
+//! backends, the surfaces and the click guard all work from it.
+
+pub use wayland_client::protocol::wl_output::Transform;
+
+use super::portal::Stream;
+
+/// A rectangle: of the compositor's logical space, or of the video.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    pub fn scaled(&self, by: f64) -> Rect {
+        Rect {
+            x: self.x * by,
+            y: self.y * by,
+            width: self.width * by,
+            height: self.height * by,
+        }
+    }
+}
+
+/// One output of the compositor, as `wl_output` and `xdg_output` describe
+/// it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// The connector name; None from a compositor older than `wl_output` 4.
+    pub name: Option<String>,
+    /// Its place in the compositor's logical space.
+    pub logical: Rect,
+    pub transform: Transform,
+}
+
+/// The output a session shares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedOutput {
+    pub name: Option<String>,
+    pub logical: Rect,
+    pub transform: Transform,
+    /// The portal's name for the stream; a libei region carries the same.
+    pub mapping_id: Option<String>,
+}
+
+/// The output behind a portal stream: the one the stream names, else the one
+/// at the stream's place with its size, else the only one there is. Anything
+/// less certain is no answer.
+pub fn shared_output(stream: &Stream, outputs: &[Output]) -> Option<SharedOutput> {
+    let named = stream.mapping_id.as_ref().and_then(|id| {
+        outputs
+            .iter()
+            .find(|output| output.name.as_ref() == Some(id))
+    });
+    let placed = || {
+        let (x, y) = stream.position?;
+        let (width, height) = stream.size;
+        let wanted = Rect {
+            x: x as f64,
+            y: y as f64,
+            width: width as f64,
+            height: height as f64,
+        };
+        outputs.iter().find(|output| output.logical == wanted)
+    };
+    let only = || match outputs {
+        [output] => Some(output),
+        _ => None,
+    };
+    let output = named.or_else(placed).or_else(only)?;
+    Some(SharedOutput {
+        name: output.name.clone(),
+        logical: output.logical,
+        transform: output.transform,
+        mapping_id: stream.mapping_id.clone(),
+    })
+}
+
+/// Whether a transform swaps width and height.
+pub fn turns(transform: Transform) -> bool {
+    matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    )
+}
+
+/// A point of the picture, as fractions of its width and height, in the
+/// output's own untransformed space. Compositors take the absolute motion
+/// of a pointer bound to an output there, the way they take a touchscreen's,
+/// and apply the output's transform themselves (wlroots `wlr_cursor`, niri
+/// `compute_absolute_location`).
+pub fn to_panel(transform: Transform, (u, v): (f64, f64)) -> (f64, f64) {
+    match transform {
+        Transform::_90 => (v, 1.0 - u),
+        Transform::_180 => (1.0 - u, 1.0 - v),
+        Transform::_270 => (1.0 - v, u),
+        Transform::Flipped => (1.0 - u, v),
+        Transform::Flipped90 => (v, u),
+        Transform::Flipped180 => (u, 1.0 - v),
+        Transform::Flipped270 => (1.0 - v, 1.0 - u),
+        _ => (u, v),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(name: &str, x: f64, y: f64, width: f64, height: f64) -> Output {
+        Output {
+            name: Some(name.into()),
+            logical: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            transform: Transform::Normal,
+        }
+    }
+
+    fn stream(mapping_id: Option<&str>, position: Option<(i32, i32)>, size: (u32, u32)) -> Stream {
+        Stream {
+            node: 1,
+            size,
+            position,
+            mapping_id: mapping_id.map(str::to_string),
+            cursor_metadata: false,
+        }
+    }
+
+    #[test]
+    fn the_shared_output_is_named_or_placed_or_the_only_one() {
+        let outputs = [
+            output("DP-1", 0.0, 0.0, 2560.0, 1440.0),
+            output("DP-2", 2560.0, 0.0, 2560.0, 1440.0),
+            output("HDMI-A-1", 5120.0, 0.0, 1920.0, 1080.0),
+        ];
+        let found = |stream: &Stream, outputs: &[Output]| {
+            shared_output(stream, outputs).and_then(|shared| shared.name)
+        };
+        // KWin and COSMIC name the output.
+        assert_eq!(
+            found(&stream(Some("DP-2"), None, (2560, 1440)), &outputs).as_deref(),
+            Some("DP-2")
+        );
+        // niri and Mutter give the place; Mutter's mapping id is its own.
+        assert_eq!(
+            found(
+                &stream(Some("stream-7"), Some((2560, 0)), (2560, 1440)),
+                &outputs
+            )
+            .as_deref(),
+            Some("DP-2")
+        );
+        // The right place with another size is another monitor layout.
+        assert_eq!(
+            found(&stream(None, Some((2560, 0)), (1920, 1080)), &outputs),
+            None
+        );
+        // A size alone does not tell two monitors apart, and is not asked to.
+        assert_eq!(found(&stream(None, None, (1920, 1080)), &outputs), None);
+        assert_eq!(
+            found(&stream(None, None, (1280, 720)), &outputs[..1]).as_deref(),
+            Some("DP-1")
+        );
+        assert_eq!(found(&stream(None, None, (1280, 720)), &[]), None);
+    }
+
+    #[test]
+    fn the_shared_output_keeps_the_streams_mapping_id() {
+        let outputs = [output("Virtual-1", 0.0, 0.0, 1920.0, 1200.0)];
+        let shared =
+            shared_output(&stream(Some("abc"), Some((0, 0)), (1920, 1200)), &outputs).unwrap();
+        assert_eq!(shared.mapping_id.as_deref(), Some("abc"));
+        assert_eq!(shared.logical.width, 1920.0);
+    }
+
+    #[test]
+    fn a_turned_output_takes_the_pointer_in_its_own_space() {
+        // The top left of the picture, on a panel turned a quarter: its
+        // bottom left corner.
+        assert_eq!(to_panel(Transform::_90, (0.0, 0.0)), (0.0, 1.0));
+        assert_eq!(to_panel(Transform::_270, (0.0, 0.0)), (1.0, 0.0));
+        assert_eq!(to_panel(Transform::Flipped180, (0.25, 0.1)), (0.25, 0.9));
+        assert_eq!(to_panel(Transform::Normal, (0.25, 0.1)), (0.25, 0.1));
+        assert!(turns(Transform::_90));
+        assert!(!turns(Transform::_180));
+    }
+
+    #[test]
+    fn rectangles_scale_and_contain() {
+        let pill = Rect {
+            x: 680.0,
+            y: 12.0,
+            width: 560.0,
+            height: 52.0,
+        };
+        assert!(pill.contains(700.0, 30.0));
+        assert!(!pill.contains(679.0, 30.0));
+        assert_eq!(pill.scaled(0.5).width, 280.0);
+    }
+}

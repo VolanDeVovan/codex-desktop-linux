@@ -1,22 +1,24 @@
 //! Pointer and keyboard input: one trait, two backends.
 //!
-//! `wlr` drives the compositor's virtual pointer and virtual keyboard
-//! (niri, sway, Hyprland, river, Wayfire, labwc); `ei` talks libei on the
-//! socket of a RemoteDesktop portal session (GNOME, KDE, COSMIC). Which one
-//! a desktop gets is decided once, in `desktop::probe`. Clicks, chords,
-//! holds and glides are composed from these calls in the executor.
+//! `ei` talks libei on the socket of a RemoteDesktop portal session; `wlr`
+//! drives the compositor's virtual pointer and virtual keyboard. Which one a
+//! session gets is the route it opened. Everything is in video pixels: the
+//! backend knows the shared output and does the rest. What a click, a glide
+//! or a held key is, is decided by the hands.
 
-mod ei;
-mod keymap;
-mod wlr;
+pub mod ei;
+pub mod keymap;
+pub mod typing;
+pub mod wlr;
 
-use std::time::Duration;
+use std::os::fd::BorrowedFd;
 
 use anyhow::Result;
 use xkbcommon::xkb;
 pub use xkbcommon::xkb::Keysym;
 
-use crate::desktop::{Access, Monitor};
+use crate::desktop::describe::Keyboard;
+use typing::Step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -26,11 +28,12 @@ pub enum Button {
 }
 
 impl Button {
-    pub fn named(name: &str) -> Self {
+    pub fn named(name: &str) -> Option<Self> {
         match name {
-            "right" => Self::Right,
-            "middle" => Self::Middle,
-            _ => Self::Left,
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "middle" => Some(Self::Middle),
+            _ => None,
         }
     }
 
@@ -45,34 +48,51 @@ impl Button {
 }
 
 pub trait Input {
-    /// Pointer to a point of the shared monitor, in video pixels.
-    fn move_to(&mut self, x: f64, y: f64) -> Result<()>;
+    /// The devices are there and take input. A backend may need a moment
+    /// after it is opened; `dispatch` moves it along.
+    fn ready(&self) -> bool;
+    /// The keymap in use and how text gets in. Meaningful once ready.
+    fn keyboard(&self) -> Keyboard;
+    /// Pointer to a point of the shared output, in video pixels.
+    fn pointer_to(&mut self, x: f64, y: f64) -> Result<()>;
     fn button(&mut self, button: Button, pressed: bool) -> Result<()>;
+    /// Scroll by video pixels, positive down and right; the backend scales
+    /// to the desktop's.
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()>;
-    /// One key by what it produces. Shift is added and taken back when the
-    /// keysym sits on a shifted level.
+    /// One key by what it produces.
     fn key(&mut self, keysym: Keysym, pressed: bool) -> Result<()>;
-    /// Any text. The backend types what its keymap has and uses its own
-    /// route for the rest.
+    /// Any text, by the typing plan.
     fn text(&mut self, text: &str) -> Result<()>;
-    /// Service the connection between commands.
-    fn pump(&mut self, timeout: Duration) -> Result<()>;
+    /// The descriptor of the backend's own connection, for the hands' loop.
+    /// None when it lives on the hands' Wayland connection.
+    fn source(&self) -> Option<BorrowedFd<'_>>;
+    /// Take in what arrived. An error means the devices are gone.
+    fn dispatch(&mut self) -> Result<()>;
 }
 
-/// Open the backend for what the desktop gave this session and wait, up to
-/// `deadline`, until it can move the pointer and press keys.
-pub fn open(
-    access: Access,
-    monitor: &Monitor,
-    video: (u32, u32),
-    deadline: Duration,
-) -> Result<Box<dyn Input>> {
-    Ok(match access {
-        Access::Wlr => Box::new(wlr::WlrInput::connect(monitor, video)?),
-        Access::Ei { socket, clipboard } => Box::new(ei::EiInput::connect(
-            socket, clipboard, monitor, video, deadline,
-        )?),
-    })
+/// Why a command cannot be done, as the server takes it: a `failed` result
+/// carries a code word and nothing else (free text in any field is rejected
+/// as an invalid event). The word tells the model what went wrong; the
+/// detail stays in the helper's log.
+#[derive(Debug)]
+pub struct Refusal(pub &'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+pub fn refused(code: &'static str, detail: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(Refusal(code)).context(detail.to_string())
+}
+
+/// The code of a failure: the one it was refused with, or the backend's.
+pub fn code_of(err: &anyhow::Error) -> &'static str {
+    err.downcast_ref::<Refusal>()
+        .map_or("input_failed", |refusal| refusal.0)
 }
 
 /// Keysym for a key name from the model ("ctrl", "f5", "a").
@@ -113,16 +133,8 @@ pub fn keysym_for_key(name: &str) -> Option<Keysym> {
     }
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None) => Some(keysym_for_char(c)),
+        (Some(c), None) => Some(typing::keysym_for_char(c)),
         _ => None,
-    }
-}
-
-pub fn keysym_for_char(c: char) -> Keysym {
-    match c {
-        '\n' => Keysym::Return,
-        '\t' => Keysym::Tab,
-        c => Keysym::from_char(c),
     }
 }
 
@@ -139,37 +151,36 @@ pub fn modifier_name(keysym: Keysym) -> Option<&'static str> {
     }
 }
 
-/// Shift pressed on behalf of a key whose keysym sits on the shifted
-/// level, so that it is released with that key.
+/// The keys a backend holds down for the model, by the keysym each was
+/// pressed for, with the steps that let go of it.
 #[derive(Default)]
-struct BorrowedShift {
-    /// The key that borrowed Shift.
-    for_key: Option<u32>,
-}
+struct Down(Vec<(Keysym, Vec<Step>)>);
 
-impl BorrowedShift {
-    /// The raw key events for one `Input::key` call: (evdev code, pressed).
-    fn events(
-        &mut self,
-        pos: keymap::KeyPos,
-        shift_code: Option<u32>,
-        pressed: bool,
-    ) -> Vec<(u32, bool)> {
-        let mut events = Vec::with_capacity(2);
-        match (pressed, shift_code) {
-            (true, Some(shift)) if pos.shift && self.for_key.is_none() => {
-                self.for_key = Some(pos.code);
-                events.push((shift, true));
-                events.push((pos.code, true));
-            }
-            (false, Some(shift)) if self.for_key == Some(pos.code) => {
-                self.for_key = None;
-                events.push((pos.code, false));
-                events.push((shift, false));
-            }
-            _ => events.push((pos.code, pressed)),
-        }
-        events
+impl Down {
+    fn holds(&self, keysym: Keysym) -> bool {
+        self.0.iter().any(|(held, _)| *held == keysym)
+    }
+
+    fn shift(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(keysym, _)| matches!(*keysym, Keysym::Shift_L | Keysym::Shift_R))
+    }
+
+    /// Ctrl, Alt or Super is down.
+    fn chord(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(keysym, _)| modifier_name(*keysym).is_some_and(|name| name != "shift"))
+    }
+
+    fn press(&mut self, keysym: Keysym, release: Vec<Step>) {
+        self.0.push((keysym, release));
+    }
+
+    fn release(&mut self, keysym: Keysym) -> Option<Vec<Step>> {
+        let index = self.0.iter().rposition(|(held, _)| *held == keysym)?;
+        Some(self.0.remove(index).1)
     }
 }
 
@@ -190,26 +201,17 @@ mod tests {
     }
 
     #[test]
-    fn shift_is_borrowed_for_the_length_of_the_key() {
-        let mut shift = BorrowedShift::default();
-        let upper = keymap::KeyPos {
-            code: 30,
-            shift: true,
-            group: 0,
-        };
+    fn what_is_down_knows_a_chord_from_a_shifted_key() {
+        let mut down = Down::default();
+        down.press(Keysym::Shift_L, vec![Step::Key(42, false)]);
+        assert!(down.shift() && !down.chord());
+        down.press(Keysym::Control_L, vec![Step::Key(29, false)]);
+        assert!(down.chord());
         assert_eq!(
-            shift.events(upper, Some(42), true),
-            vec![(42, true), (30, true)]
+            down.release(Keysym::Control_L),
+            Some(vec![Step::Key(29, false)])
         );
-        assert_eq!(
-            shift.events(upper, Some(42), false),
-            vec![(30, false), (42, false)]
-        );
-        let lower = keymap::KeyPos {
-            code: 31,
-            shift: false,
-            group: 0,
-        };
-        assert_eq!(shift.events(lower, Some(42), true), vec![(31, true)]);
+        assert_eq!(down.release(Keysym::Control_L), None);
+        assert!(down.holds(Keysym::Shift_L));
     }
 }

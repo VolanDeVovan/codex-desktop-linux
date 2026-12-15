@@ -2,38 +2,55 @@
 name = "codex-skydive-linux"
 version = "0.1.0"
 edition = "2024"
+default-run = "codex-skydive-linux"
 
 [workspace]
+
+[lib]
+name = "skydive"
+path = "src/lib.rs"
 
 [[bin]]
 name = "codex-skydive-linux"
 path = "src/main.rs"
 
+# The stand tools: canned surfaces, and test hands for the headless stands in
+# dev/. Built with `--features stand`; the package does not ship it.
+[[bin]]
+name = "skydive-stand"
+path = "src/bin/skydive-stand.rs"
+required-features = ["stand"]
+
+[features]
+stand = []
+
 [dependencies]
 anyhow = "1"
+# GPUI brings ashpd with async-io, and the two runtimes exclude each other
+# there. Its futures run on any executor, the core's included.
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard"] }
 reis = "0.7"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+calloop = "0.14"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util", "process"] }
 futures-util = "0.3"
 base64 = "0.22"
 gstreamer = { version = "0.24", features = ["v1_24"] }
 gstreamer-sdp = { version = "0.24", features = ["v1_24"] }
 gstreamer-webrtc = { version = "0.24", features = ["v1_24"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+gstreamer-rtp = { version = "0.24", features = ["v1_24"] }
+gstreamer-video = { version = "0.24", features = ["v1_24"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json = "1"
-rustix = { version = "1", features = ["event", "fs", "process"] }
+rustix = { version = "1", features = ["event", "fs"] }
 xkbcommon = "0.8"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
-uuid = { version = "1", features = ["v5"] }
 raw-window-handle = "0.6"
 x11rb = { version = "0.13", features = ["shape", "randr"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
-gstreamer-rtp = { version = "0.24", features = ["v1_24"] }
-gstreamer-video = { version = "0.24", features = ["v1_24"] }
 
 [patch.crates-io]
 # Recommended by the GPUI README: bounded idle callbacks on Linux, and an EGL

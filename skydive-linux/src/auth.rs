@@ -1,14 +1,16 @@
 //! ChatGPT credentials from `codex app-server`, as the macOS client gets them.
 //!
 //! The app-server owns the login (`~/.codex/auth.json`) and its refresh; we
-//! only ask it for the current access token with `getAuthStatus`.
+//! only ask it for the current access token with `getAuthStatus`. The asking
+//! is one future: dropping it stops the app-server.
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 pub struct Credentials {
     pub access_token: String,
@@ -22,9 +24,10 @@ fn codex_binary() -> String {
 }
 
 struct AppServer {
-    child: Child,
+    /// Killed when dropped.
+    _child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
 }
 
@@ -35,40 +38,38 @@ impl AppServer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .context("starting codex app-server")?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stdin = child.stdin.take().context("the app-server's stdin")?;
+        let stdout = child.stdout.take().context("the app-server's stdout")?;
         Ok(Self {
-            child,
+            _child: child,
             stdin,
-            stdout,
+            stdout: BufReader::new(stdout).lines(),
             next_id: 1,
         })
     }
 
-    fn notify(&mut self, method: &str) -> Result<()> {
-        writeln!(self.stdin, "{}", json!({ "method": method }))?;
+    async fn send(&mut self, message: Value) -> Result<()> {
+        self.stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await?;
+        self.stdin.flush().await?;
         Ok(())
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(
-            self.stdin,
-            "{}",
-            json!({ "id": id, "method": method, "params": params })
-        )?;
-        self.stdin.flush()?;
-        let mut line = String::new();
+        self.send(json!({ "id": id, "method": method, "params": params }))
+            .await?;
         loop {
-            line.clear();
-            if self.stdout.read_line(&mut line)? == 0 {
+            let Some(line) = self.stdout.next_line().await? else {
                 bail!("codex app-server exited before answering {method}");
-            }
-            let message: Value = serde_json::from_str(&line)
-                .with_context(|| format!("invalid app-server line: {line}"))?;
+            };
+            let message: Value =
+                serde_json::from_str(&line).context("an invalid app-server line")?;
             if message.get("id").and_then(Value::as_u64) != Some(id) {
                 continue; // notifications and other traffic
             }
@@ -83,26 +84,23 @@ impl AppServer {
     }
 }
 
-impl Drop for AppServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// The signed-in ChatGPT account; None when Codex is not signed in with
 /// ChatGPT.
-pub fn credentials() -> Result<Option<Credentials>> {
+pub async fn credentials() -> Result<Option<Credentials>> {
     let mut server = AppServer::spawn()?;
-    server.request(
-        "initialize",
-        json!({ "clientInfo": { "name": "codex-skydive-linux", "version": env!("CARGO_PKG_VERSION") } }),
-    )?;
-    server.notify("initialized")?;
-    let status = server.request(
-        "getAuthStatus",
-        json!({ "includeToken": true, "refreshToken": true }),
-    )?;
+    server
+        .request(
+            "initialize",
+            json!({ "clientInfo": { "name": "codex-skydive-linux", "version": env!("CARGO_PKG_VERSION") } }),
+        )
+        .await?;
+    server.send(json!({ "method": "initialized" })).await?;
+    let status = server
+        .request(
+            "getAuthStatus",
+            json!({ "includeToken": true, "refreshToken": true }),
+        )
+        .await?;
     let token = status.get("authToken").and_then(Value::as_str);
     let (Some("chatgpt"), Some(access_token)) =
         (status.get("authMethod").and_then(Value::as_str), token)
@@ -129,4 +127,17 @@ fn account_id(token: &str) -> Result<String> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("access token has no chatgpt_account_id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_account_is_read_from_the_token() {
+        let claims = json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "acct" } });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        assert_eq!(account_id(&format!("h.{payload}.s")).unwrap(), "acct");
+        assert!(account_id("not a token").is_err());
+    }
 }
