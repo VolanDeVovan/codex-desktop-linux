@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::config::{self, Change, Settings};
 use crate::control::{self, FromChatGpt, Request, Seat};
+use crate::desktop::exclude;
 use crate::desktop::lock::{self, Locker, Watched};
 use crate::desktop::shortcuts::{self, Shortcut};
 use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
@@ -140,6 +141,8 @@ struct Core {
     last_escape: Option<Instant>,
     /// Who says the desktop is locked.
     lockers: Vec<Locker>,
+    /// The desktop leaves Skydive's surfaces out of captures.
+    own_hidden: bool,
     leaving: bool,
 }
 
@@ -171,6 +174,7 @@ pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)
         launcher: String::new(),
         last_escape: None,
         lockers: Vec::new(),
+        own_hidden: false,
         leaving: false,
     };
     let thread = std::thread::Builder::new()
@@ -210,6 +214,12 @@ impl Core {
         }
         self.look().await;
         self.watch_desktop();
+        if let Some(bus) = &self.bus {
+            match exclude::hide_from_capture(bus).await {
+                Ok(hidden) => self.own_hidden = hidden,
+                Err(err) => eprintln!("skydive: hiding Skydive from captures: {err:#}"),
+            }
+        }
         if let Some(line) = first {
             self.request(&line).await;
         }
@@ -758,6 +768,7 @@ impl Core {
                 pace: self.settings.pace(),
                 record: self.settings.save_task_recordings,
                 debug: self.settings.debug_overlay,
+                own_hidden: self.own_hidden,
                 post,
             },
             &mut self.state,

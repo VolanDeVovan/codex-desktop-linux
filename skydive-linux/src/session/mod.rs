@@ -151,6 +151,8 @@ pub struct Start {
     pub record: bool,
     /// The debug panel is on: the model is told about it.
     pub debug: bool,
+    /// The desktop leaves Skydive's surfaces out of the picture.
+    pub own_hidden: bool,
     pub post: Post,
 }
 
@@ -174,6 +176,7 @@ pub struct Session {
     pace: Pace,
     record: Record,
     debug: bool,
+    own_hidden: bool,
     /// How the connection does, for the debug panel.
     link: Link,
     /// A request typed before the server was there to take it.
@@ -331,6 +334,7 @@ impl Session {
             pace: start.pace,
             record: Record::start(start.record),
             debug: start.debug,
+            own_hidden: start.own_hidden,
             link: Link::new((VIDEO_WIDTH, 640)),
             request: start.request,
             voice: start.voice,
@@ -869,6 +873,7 @@ impl Session {
             sees_pointer: self.sees_pointer,
             instructions: &self.instructions,
             debug_panel: self.debug,
+            own_hidden: self.own_hidden,
         });
         self.record.write("context", &json!(context));
         let body = signalling::offer(&sdp, &context);

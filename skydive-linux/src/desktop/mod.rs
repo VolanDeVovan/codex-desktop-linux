@@ -1,10 +1,12 @@
 //! The desktop Skydive runs on: what it offers (`survey`), which of its
 //! monitors a session shares (`outputs`), the portal session that shares it
 //! (`portal`), what the model is told about it (`describe`), Skydive's
-//! global shortcuts on it (`shortcuts`), and whether it is locked or about
-//! to sleep (`lock`).
+//! global shortcuts on it (`shortcuts`), whether it is locked or about to
+//! sleep (`lock`), and keeping Skydive's surfaces out of captures
+//! (`exclude`).
 
 pub mod describe;
+pub mod exclude;
 pub mod lock;
 pub mod outputs;
 pub mod portal;

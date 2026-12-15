@@ -42,6 +42,8 @@ pub struct Facts<'a> {
     pub instructions: &'a str,
     /// The debug panel is on the overlay.
     pub debug_panel: bool,
+    /// The desktop leaves Skydive's own surfaces out of the picture.
+    pub own_hidden: bool,
 }
 
 /// The text the model gets at the start of a session.
@@ -55,13 +57,22 @@ pub fn context(facts: &Facts) -> String {
             .filter(|name| !name.is_empty())
             .unwrap_or("Wayland")
     ));
-    lines.push(format!(
-        "Skydive's own surfaces are in the picture. The pills at the top centre of the screen \
-         are its controls for the user, not part of the desktop: a click on them fails with the \
-         code `{OWN_CONTROLS}`. Your drawings and the halo around the pointer are in the picture \
-         too; they do not take clicks."
-    ));
-    if facts.debug_panel {
+    lines.push(if facts.own_hidden {
+        format!(
+            "Skydive's own surfaces are left out of the picture. Its pills at the top centre of \
+             the screen are there for the user though: a click there fails with the code \
+             `{OWN_CONTROLS}`. Your drawings and the halo around the pointer are hidden from you \
+             too."
+        )
+    } else {
+        format!(
+            "Skydive's own surfaces are in the picture. The pills at the top centre of the \
+             screen are its controls for the user, not part of the desktop: a click on them \
+             fails with the code `{OWN_CONTROLS}`. Your drawings and the halo around the pointer \
+             are in the picture too; they do not take clicks."
+        )
+    });
+    if facts.debug_panel && !facts.own_hidden {
         lines.push(
             "A debug panel of Skydive's sits in the bottom-right corner of the screen and lists \
              your commands for the user. It is not part of the desktop and not for you: ignore \
@@ -123,6 +134,7 @@ mod tests {
             sees_pointer: true,
             instructions,
             debug_panel: false,
+            own_hidden: false,
         }
     }
 
@@ -161,5 +173,11 @@ mod tests {
         assert!(text.contains(POINTER_UNKNOWN));
         facts.debug_panel = true;
         assert!(context(&facts).contains("debug panel"));
+        // KWin leaves the surfaces out: the panel is not the model's to see.
+        facts.own_hidden = true;
+        let text = context(&facts);
+        assert!(text.contains("left out of the picture"));
+        assert!(text.contains(OWN_CONTROLS));
+        assert!(!text.contains("debug panel"));
     }
 }

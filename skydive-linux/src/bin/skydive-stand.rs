@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
+use skydive::desktop::exclude::hide_from_capture;
 use skydive::desktop::outputs::shared_output;
 use skydive::desktop::{Bus, Route, ScreenShare, SharedOutput, survey};
 use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Scope, Setup, Status, ToHands};
@@ -430,6 +431,11 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             state.log.add(DebugKind::Session, "to the model: Blocked or interrupted by user input. The rest of the affected reply was skipped.");
         }
         _ => {}
+    }
+    // As the helper does: out of captures where the desktop allows it.
+    match runtime()?.block_on(async { hide_from_capture(&Bus::session().await?).await }) {
+        Ok(hidden) => println!("hidden from captures: {hidden}"),
+        Err(err) => println!("hidden from captures: no: {err:#}"),
     }
     let (publish, snapshots) = tokio::sync::watch::channel(Arc::new(state.snapshot(now)));
     // A review counts down by the clock; the others stand still.
