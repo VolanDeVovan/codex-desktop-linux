@@ -93,6 +93,9 @@ pub struct Settings {
     /// Keep a record of each session's messages for looking into a task
     /// afterwards.
     pub save_task_recordings: bool,
+    /// A panel on the overlay that lists what the model sends and what
+    /// came of it, for looking into a task while it runs.
+    pub debug_overlay: bool,
 }
 
 /// What a change from the settings page asks of the helper.
@@ -112,6 +115,7 @@ impl Default for Settings {
             mouse_speed: "balanced".into(),
             start_with_chatgpt: true,
             save_task_recordings: false,
+            debug_overlay: false,
         }
     }
 }
@@ -144,6 +148,9 @@ impl Settings {
             save_task_recordings: stored["save_task_recordings"]
                 .as_bool()
                 .unwrap_or(default.save_task_recordings),
+            debug_overlay: stored["debug_overlay"]
+                .as_bool()
+                .unwrap_or(default.debug_overlay),
         }
     }
 
@@ -155,6 +162,7 @@ impl Settings {
             "mouse_speed": self.mouse_speed,
             "start_with_chatgpt": self.start_with_chatgpt,
             "save_task_recordings": self.save_task_recordings,
+            "debug_overlay": self.debug_overlay,
         });
         std::fs::write(Self::path(), serde_json::to_string_pretty(&value)? + "\n")?;
         Ok(())
@@ -208,6 +216,11 @@ impl Settings {
                         "hint": "Keep a record of the last 20 sessions on this computer: what the model was told and what it did.",
                     },
                     {
+                        "id": "debugOverlay", "label": "Debug overlay", "kind": "toggle",
+                        "value": toggle(self.debug_overlay), "enabled": true,
+                        "hint": "Show on screen what the model sends: every move, click, key and text, what came of it, and what the server says. The model sees the panel too.",
+                    },
+                    {
                         "id": "shortcuts", "label": "Shortcuts", "kind": "info",
                         "value": "codex-skydive-linux toggle · codex-skydive-linux stop", "enabled": true,
                         "hint": "Bind these commands to keys in your desktop's settings.",
@@ -235,6 +248,7 @@ impl Settings {
             "openWithVoice" => self.open_with_voice = value == "true",
             "startWithChatGPT" => self.start_with_chatgpt = value == "true",
             "saveTaskRecordings" => self.save_task_recordings = value == "true",
+            "debugOverlay" => self.debug_overlay = value == "true",
             "mouseSpeed" => {
                 if !SPEEDS.contains(&value) {
                     bail!("This setting does not accept that value.");
@@ -272,6 +286,7 @@ mod tests {
         let settings = Settings::default();
         assert!(settings.instructions.is_empty());
         assert!(!settings.save_task_recordings);
+        assert!(!settings.debug_overlay);
         let ids: Vec<_> = settings.sections()[0]["controls"]
             .as_array()
             .unwrap()
@@ -286,6 +301,7 @@ mod tests {
                 "mouseSpeed",
                 "startWithChatGPT",
                 "saveTaskRecordings",
+                "debugOverlay",
                 "shortcuts",
                 "forgetScreenShare",
             ]

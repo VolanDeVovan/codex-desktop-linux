@@ -40,6 +40,8 @@ pub struct Facts<'a> {
     pub sees_pointer: bool,
     /// The user's custom instructions.
     pub instructions: &'a str,
+    /// The debug panel is on the overlay.
+    pub debug_panel: bool,
 }
 
 /// The text the model gets at the start of a session.
@@ -59,6 +61,14 @@ pub fn context(facts: &Facts) -> String {
          code `{OWN_CONTROLS}`. Your drawings and the halo around the pointer are in the picture \
          too; they do not take clicks."
     ));
+    if facts.debug_panel {
+        lines.push(
+            "A debug panel of Skydive's sits in the bottom-right corner of the screen and lists \
+             your commands for the user. It is not part of the desktop and not for you: ignore \
+             it; clicks go through it to whatever is under it."
+                .to_string(),
+        );
+    }
     if !facts.sees_pointer {
         lines.push(format!(
             "After the user has touched the mouse or the keyboard the pointer may be anywhere: \
@@ -112,6 +122,7 @@ mod tests {
             keyboard,
             sees_pointer: true,
             instructions,
+            debug_panel: false,
         }
     }
 
@@ -129,6 +140,7 @@ mod tests {
         assert!(text.contains("virtual keyboard"));
         assert!(text.ends_with("User's custom instructions:\nMod+T opens a terminal."));
         assert!(!text.contains(POINTER_UNKNOWN));
+        assert!(!text.contains("debug panel"));
     }
 
     #[test]
@@ -147,5 +159,7 @@ mod tests {
         assert!(!text.contains("custom instructions"));
         assert!(text.contains("pasted with ctrl+v"));
         assert!(text.contains(POINTER_UNKNOWN));
+        facts.debug_panel = true;
+        assert!(context(&facts).contains("debug panel"));
     }
 }

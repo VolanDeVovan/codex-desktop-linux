@@ -5,6 +5,7 @@
 //! change it publishes a `Snapshot`: a value the surfaces can draw without
 //! asking anybody anything.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,9 @@ use crate::session::protocol::Shape;
 
 /// How long a notice stays on the status pill.
 const NOTICE: Duration = Duration::from_secs(6);
+/// How many lines the debug log keeps, and how many of them the panel shows.
+const DEBUG_KEPT: usize = 200;
+const DEBUG_SHOWN: usize = 18;
 
 /// How far the start of a session has come.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +49,127 @@ pub struct Review {
     pub until: Instant,
 }
 
+/// Who a line of the debug log is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugKind {
+    /// The user: a request, a hand on the machine.
+    User,
+    /// A command of the model's.
+    Model,
+    /// Something else the server said.
+    Server,
+    /// The session's own progress.
+    Session,
+}
+
+/// What became of a command of the model's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugMark {
+    /// Given to the hands, or carried out by the session.
+    Running,
+    /// Waits for the server's safety check.
+    Held,
+    Succeeded,
+    Failed(&'static str),
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugLine {
+    /// Since the session began.
+    pub seconds: f32,
+    pub kind: DebugKind,
+    pub text: String,
+    /// The model's id of the command this line is.
+    pub id: Option<String>,
+    pub mark: Option<DebugMark>,
+    /// The same line again, straight after itself.
+    pub repeats: u32,
+}
+
+/// What the debug panel lists: the last session's messages, in words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugLog {
+    lines: VecDeque<DebugLine>,
+    since: Instant,
+}
+
+impl Default for DebugLog {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            since: Instant::now(),
+        }
+    }
+}
+
+impl DebugLog {
+    /// A new session: the last one's lines go.
+    pub fn restart(&mut self) {
+        self.lines.clear();
+        self.since = Instant::now();
+    }
+
+    pub fn add(&mut self, kind: DebugKind, text: impl Into<String>) {
+        self.push(kind, text.into(), None, None);
+    }
+
+    /// A command of the model's, on its way.
+    pub fn command(&mut self, id: &str, text: impl Into<String>) {
+        self.push(
+            DebugKind::Model,
+            text.into(),
+            Some(id.to_string()),
+            Some(DebugMark::Running),
+        );
+    }
+
+    /// What became of the command with this id.
+    pub fn mark(&mut self, id: &str, mark: DebugMark) {
+        if let Some(line) = self
+            .lines
+            .iter_mut()
+            .rev()
+            .find(|line| line.id.as_deref() == Some(id))
+        {
+            line.mark = Some(mark);
+        }
+    }
+
+    fn push(&mut self, kind: DebugKind, text: String, id: Option<String>, mark: Option<DebugMark>) {
+        if id.is_none()
+            && let Some(last) = self.lines.back_mut()
+            && last.id.is_none()
+            && last.kind == kind
+            && last.text == text
+        {
+            last.repeats += 1;
+            return;
+        }
+        if self.lines.len() == DEBUG_KEPT {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(DebugLine {
+            seconds: self.since.elapsed().as_secs_f32(),
+            kind,
+            text,
+            id,
+            mark,
+            repeats: 1,
+        });
+    }
+
+    /// The lines the panel has room for, the newest last.
+    pub fn shown(&self) -> Vec<DebugLine> {
+        let skip = self.lines.len().saturating_sub(DEBUG_SHOWN);
+        self.lines.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn lines(&self) -> impl Iterator<Item = &DebugLine> {
+        self.lines.iter()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     /// What the last look at the desktop found to draw with, and why
@@ -73,6 +198,9 @@ pub struct State {
     pub shared: Option<SharedOutput>,
     /// The activation token of the last `toggle` or `open`.
     pub activation: Option<Arc<str>>,
+    /// The "Debug overlay" setting is on.
+    pub debug: bool,
+    pub log: DebugLog,
 }
 
 impl Default for State {
@@ -95,6 +223,8 @@ impl Default for State {
             video: (1024, 640),
             shared: None,
             activation: None,
+            debug: false,
+            log: DebugLog::default(),
         }
     }
 }
@@ -136,6 +266,8 @@ pub struct Overlay {
     pub clicked: Option<Instant>,
     /// The halo stays while the model works and fades when it rests.
     pub working: bool,
+    /// The debug panel's lines, when it is on.
+    pub debug: Option<Vec<DebugLine>>,
 }
 
 /// Everything the surfaces show.
@@ -241,14 +373,18 @@ impl State {
                 clear,
             }),
         };
+        // The panel shows while Skydive is open or a session runs.
+        let debug = (self.debug && (self.open || self.live())).then(|| self.log.shown());
         let overlay =
-            (self.live() || !self.shapes.is_empty() || self.pointer.is_some()).then(|| Overlay {
-                shapes: self.shapes.clone(),
-                video: self.video,
-                pointer: self.pointer,
-                clicked: self.clicked,
-                working: self.phase == Phase::Working,
-            });
+            (self.live() || !self.shapes.is_empty() || self.pointer.is_some() || debug.is_some())
+                .then(|| Overlay {
+                    shapes: self.shapes.clone(),
+                    video: self.video,
+                    pointer: self.pointer,
+                    clicked: self.clicked,
+                    working: self.phase == Phase::Working,
+                    debug,
+                });
         Snapshot {
             blur: matches!(self.surfaces, Some(Surfaces::LayerShell { blur: true })),
             shared: self.shared.clone(),
@@ -346,6 +482,48 @@ mod tests {
         );
         state.phase = Phase::Working;
         assert!(!state.snapshot(now).status.unwrap().clear);
+    }
+
+    #[test]
+    fn the_debug_log_marks_commands_and_folds_repeats() {
+        let mut log = DebugLog::default();
+        log.add(DebugKind::User, "open the browser");
+        log.command("a", "move to 10, 20");
+        log.command("b", "click left");
+        log.add(DebugKind::User, "your hand on the machine");
+        log.add(DebugKind::User, "your hand on the machine");
+        log.mark("a", DebugMark::Succeeded);
+        log.mark("b", DebugMark::Failed("skydive_own_controls"));
+        let lines: Vec<_> = log.lines().cloned().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1].mark, Some(DebugMark::Succeeded));
+        assert_eq!(
+            lines[2].mark,
+            Some(DebugMark::Failed("skydive_own_controls"))
+        );
+        assert_eq!(lines[3].repeats, 2);
+        for i in 0..DEBUG_KEPT {
+            log.command(&i.to_string(), "wait");
+        }
+        assert_eq!(log.lines().count(), DEBUG_KEPT);
+        assert_eq!(log.shown().len(), DEBUG_SHOWN);
+        assert_eq!(log.shown().last().unwrap().id.as_deref(), Some("199"));
+        log.restart();
+        assert_eq!(log.lines().count(), 0);
+    }
+
+    #[test]
+    fn the_debug_panel_shows_only_when_on_and_open() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.log.add(DebugKind::Session, "Starting");
+        state.open = true;
+        assert_eq!(state.snapshot(now).overlay, None);
+        state.debug = true;
+        let overlay = state.snapshot(now).overlay.unwrap();
+        assert_eq!(overlay.debug.unwrap()[0].text, "Starting");
+        state.open = false;
+        assert_eq!(state.snapshot(now).overlay, None);
     }
 
     #[test]

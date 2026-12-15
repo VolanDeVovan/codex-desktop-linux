@@ -124,6 +124,16 @@ sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
 - **Save task recordings**, off by default: keeps the last 20 sessions under
   `$XDG_STATE_HOME/codex-skydive-linux/sessions/` (what the model was told,
   what you typed and what it did).
+- **Debug overlay**, off by default: a panel in the bottom-right corner of
+  the overlay that lists, while Skydive is open or a task runs, every
+  command the model sends in words (`move to 512, 300`, `click left`,
+  `type “…”`, `press enter`, `scroll dy -600`, a review, a drawing, or an
+  unknown command as it came), what became of it (`✓`, `✗` with the code the
+  model got, `✋ interrupted`, `safety…` while a check holds it), your
+  requests and hands on the machine, and the session's steps and the
+  server's messages. Coordinates are in the model's picture (1024 wide).
+  Takes effect at once; the model is told about the panel in sessions
+  started while it is on, since the panel is in its picture too.
 
 The settings live in `~/.config/codex-skydive-linux/settings.json`.
 

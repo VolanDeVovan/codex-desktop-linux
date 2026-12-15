@@ -18,7 +18,7 @@ use crate::config::{self, Change, Settings};
 use crate::control::{self, FromChatGpt, Request, Seat};
 use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
 use crate::session::{Outcome, Post, Session, SessionEvent, Start, media};
-use crate::state::{Phase, Snapshot, State};
+use crate::state::{DebugKind, Phase, Snapshot, State};
 use crate::ui::UiAction;
 
 /// A second Esc within this long stops the task.
@@ -77,7 +77,11 @@ struct Core {
 /// was started for, `chatgpt` the settings socket it was started with.
 pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)>) -> Handle {
     let (sender, events) = mpsc::unbounded_channel();
-    let state = State::default();
+    let settings = Settings::load();
+    let state = State {
+        debug: settings.debug_overlay,
+        ..State::default()
+    };
     let (snapshots, shown) = watch::channel(Arc::new(state.snapshot(Instant::now())));
     let (surfaces, wanted) = std::sync::mpsc::channel();
     let core = Core {
@@ -86,7 +90,7 @@ pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)
         snapshots,
         surfaces: Some(surfaces),
         bus: None,
-        settings: Settings::load(),
+        settings,
         state,
         session: None,
         sessions: 0,
@@ -347,6 +351,7 @@ impl Core {
                     if let Some(session) = &mut self.session {
                         session.set_speed(self.settings.pointer_speed());
                     }
+                    self.state.debug = self.settings.debug_overlay;
                 }
                 Ok(Change::ForgetScreenShare) => {
                     config::restore::forget(Route::Portal);
@@ -356,6 +361,7 @@ impl Core {
             }
         } else if request["refresh"].as_bool() == Some(true) {
             self.settings = Settings::load();
+            self.state.debug = self.settings.debug_overlay;
         }
         Some(json!({ "sequence": sequence, "sections": self.settings.sections() }))
     }
@@ -569,6 +575,7 @@ impl Core {
                 instructions: self.settings.instructions.clone(),
                 speed: self.settings.pointer_speed(),
                 record: self.settings.save_task_recordings,
+                debug: self.settings.debug_overlay,
                 post,
             },
             &mut self.state,
@@ -590,9 +597,16 @@ impl Core {
         self.session = None;
         let state = &mut self.state;
         state.phase = match outcome {
-            Ok(()) => Phase::Idle,
+            Ok(()) => {
+                state.log.add(DebugKind::Session, "session ended");
+                Phase::Idle
+            }
             Err(failure) => {
                 eprintln!("skydive: {}: {:#}", failure.words, failure.cause);
+                state.log.add(
+                    DebugKind::Session,
+                    format!("session ended: {} ({:#})", failure.words, failure.cause),
+                );
                 Phase::Error(failure.words.to_string())
             }
         };

@@ -11,6 +11,7 @@
 //! dropped when the session is: account, permission, picture, hands, offer,
 //! connection. A stop at any of them ends the session there and then.
 
+pub mod debug;
 pub mod media;
 pub mod protocol;
 pub mod record;
@@ -30,7 +31,7 @@ use crate::desktop::describe::{self, Facts, Keyboard};
 use crate::desktop::outputs::shared_output;
 use crate::desktop::{Bus, Plan, Rect, Refused, Route, ScreenShare, SharedOutput, survey};
 use crate::hands::{Action, FromHands, Hands, Id, Report, Setup, Status, ToHands, now_ms};
-use crate::state::{Phase, Review, State, Step};
+use crate::state::{DebugKind, DebugMark, Phase, Review, State, Step};
 use media::{Media, MediaEvent, NoMedia, Part};
 use protocol::{Command, Incoming};
 use record::Record;
@@ -138,6 +139,8 @@ pub struct Start {
     /// Pointer speed, video pixels per second.
     pub speed: f64,
     pub record: bool,
+    /// The debug panel is on: the model is told about it.
+    pub debug: bool,
     pub post: Post,
 }
 
@@ -160,6 +163,7 @@ pub struct Session {
     instructions: String,
     speed: f64,
     record: Record,
+    debug: bool,
     /// A request typed before the server was there to take it.
     request: Option<String>,
     voice: bool,
@@ -244,6 +248,43 @@ async fn permission(bus: Option<Bus>) -> Result<Box<Opened>, Failure> {
     }))
 }
 
+/// What the server said, in the debug log. A command is logged as it was
+/// sent, before it runs; its result marks it later.
+fn log_incoming(message: &Value, incoming: &Incoming, state: &mut State) {
+    let log = &mut state.log;
+    let kind = message["type"].as_str().unwrap_or("?");
+    match incoming {
+        Incoming::Created => log.add(DebugKind::Server, "session created"),
+        Incoming::Closed => log.add(DebugKind::Server, "the server closed the session"),
+        Incoming::Label(title) => log.add(DebugKind::Server, format!("title: {title}")),
+        Incoming::SafetyStarted => log.add(DebugKind::Server, "safety check…"),
+        Incoming::SafetyFinished { allowed } => log.add(
+            DebugKind::Server,
+            if *allowed {
+                "safety check: allowed"
+            } else {
+                "safety check: blocked"
+            },
+        ),
+        Incoming::Accepted => log.add(DebugKind::Server, "request accepted"),
+        Incoming::Error(error) => log.add(DebugKind::Server, format!("error {error}")),
+        Incoming::Commands(_) => {
+            for update in message["updates"].as_array().into_iter().flatten() {
+                let id = update["command_id"].as_str().unwrap_or("?");
+                match update["op"].as_str() {
+                    Some("ready") => log.command(id, debug::describe(&update["command"])),
+                    Some("cancelled") => log.add(
+                        DebugKind::Model,
+                        "a command was taken back before it was whole",
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        Incoming::Other => log.add(DebugKind::Server, kind),
+    }
+}
+
 impl Session {
     pub fn start(start: Start, state: &mut State) -> Self {
         let post = start.post.clone();
@@ -253,6 +294,8 @@ impl Session {
         state.phase = Phase::Starting(Step::Account);
         state.title.clear();
         state.notice = None;
+        state.log.restart();
+        state.log.add(DebugKind::Session, "session starting");
         Self {
             hands: None,
             media: None,
@@ -267,6 +310,7 @@ impl Session {
             instructions: start.instructions,
             speed: start.speed,
             record: Record::start(start.record),
+            debug: start.debug,
             request: start.request,
             voice: start.voice,
             credentials: None,
@@ -366,6 +410,7 @@ impl Session {
 
     /// A typed request.
     pub fn submit(&mut self, text: String, state: &mut State) {
+        state.log.add(DebugKind::User, debug::quote(&text));
         if !self.created {
             self.request = Some(text);
             return;
@@ -458,6 +503,14 @@ impl Session {
 
     /// One command's result goes to the model.
     fn result(&mut self, report: Report, state: &mut State) {
+        state.log.mark(
+            &report.id,
+            match report.status {
+                Status::Succeeded => DebugMark::Succeeded,
+                Status::Failed(code) => DebugMark::Failed(code),
+                Status::Interrupted => DebugMark::Interrupted,
+            },
+        );
         if self.turn_end.as_ref() == Some(&report.id) {
             self.turn_end = None;
             if state.phase == Phase::Working {
@@ -556,6 +609,15 @@ impl Session {
         } = opened;
         self.video = video_size(share.stream.size);
         self.sees_pointer = share.stream.cursor_metadata;
+        state.log.add(
+            DebugKind::Session,
+            format!(
+                "sharing {} as a {}×{} picture",
+                shared.name.as_deref().unwrap_or("the screen"),
+                self.video.0,
+                self.video.1
+            ),
+        );
         state.video = self.video;
         state.shared = Some(shared.clone());
         state.phase = Phase::Starting(Step::Screen);
@@ -601,6 +663,10 @@ impl Session {
     fn take_hands(&mut self, route: Route, state: &mut State) -> Flow {
         self.route = Some(route);
         self.enter(Stage::Hands, Some(HANDS_DEADLINE));
+        state.log.add(
+            DebugKind::Session,
+            format!("taking pointer and keyboard ({})", route.name()),
+        );
         state.phase = Phase::Starting(Step::Input);
         let (Some(share), Some(shared)) = (&mut self.share, &self.shared) else {
             return Err(failed(NO_HANDS)(anyhow!("no screen share")));
@@ -667,6 +733,7 @@ impl Session {
             keyboard,
             sees_pointer: self.sees_pointer,
             instructions: &self.instructions,
+            debug_panel: self.debug,
         });
         self.record.write("context", &json!(context));
         let body = signalling::offer(&sdp, &context);
@@ -678,6 +745,7 @@ impl Session {
         }));
         self.enter(Stage::Connecting, Some(CONNECTION_DEADLINE));
         state.phase = Phase::Starting(Step::Connection);
+        state.log.add(DebugKind::Session, "connecting");
         Ok(false)
     }
 
@@ -704,6 +772,7 @@ impl Session {
             }
             MediaEvent::ChannelOpen => {
                 self.channel_open = true;
+                state.log.add(DebugKind::Session, "connected");
                 if self.stage == Stage::Connecting {
                     self.step = None;
                     self.enter(Stage::Running, None);
@@ -753,6 +822,10 @@ impl Session {
     fn hands_event(&mut self, event: FromHands, state: &mut State) -> Flow {
         match event {
             FromHands::Ready(keyboard) if self.stage == Stage::Hands => {
+                state.log.add(
+                    DebugKind::Session,
+                    format!("pointer and keyboard ready, typing: {:?}", keyboard.typing),
+                );
                 self.keyboard = Some(keyboard);
                 self.enter(Stage::Offer, Some(OFFER_DEADLINE));
                 if self.offer.is_some() {
@@ -777,6 +850,9 @@ impl Session {
                 }
             }
             FromHands::UserActivity => {
+                state
+                    .log
+                    .add(DebugKind::User, "your hand on the mouse or keyboard");
                 self.user_activity();
                 for (id, _) in std::mem::take(&mut self.held) {
                     self.answer(id, Status::Interrupted, state);
@@ -799,7 +875,9 @@ impl Session {
     fn message(&mut self, text: &str, state: &mut State) -> Flow {
         let parsed: Value = serde_json::from_str(text).unwrap_or_default();
         self.record.write("in", &parsed);
-        match Incoming::parse(&parsed) {
+        let incoming = Incoming::parse(&parsed);
+        log_incoming(&parsed, &incoming, state);
+        match incoming {
             Incoming::Created => {
                 self.created = true;
                 state.phase = Phase::Ready;
@@ -894,6 +972,7 @@ impl Session {
         if self.quiet() {
             self.answer(id, Status::Interrupted, state);
         } else if state.safety_check {
+            state.log.mark(&id, DebugMark::Held);
             self.held.push_back((id, action));
         } else if let Some(hands) = &self.hands {
             hands.send(ToHands::Run(id, action));
