@@ -62,16 +62,19 @@ pub fn shared_output(stream: &Stream, outputs: &[Output]) -> Option<SharedOutput
             .iter()
             .find(|output| output.name.as_ref() == Some(id))
     });
+    // A fractional scale leaves the logical size between pixels, and the
+    // portal's number and the output's own are two roundings of it: niri
+    // cuts the one off and rounds the other. A pixel apart is the same size.
+    let same = |ours: f64, theirs: u32| (ours - theirs as f64).abs() <= 1.0;
     let placed = || {
         let (x, y) = stream.position?;
         let (width, height) = stream.size;
-        let wanted = Rect {
-            x: x as f64,
-            y: y as f64,
-            width: width as f64,
-            height: height as f64,
-        };
-        outputs.iter().find(|output| output.logical == wanted)
+        outputs.iter().find(|output| {
+            let logical = &output.logical;
+            (logical.x, logical.y) == (x as f64, y as f64)
+                && same(logical.width, width)
+                && same(logical.height, height)
+        })
     };
     let only = || match outputs {
         [output] => Some(output),
@@ -168,6 +171,10 @@ mod tests {
             found(&stream(None, Some((2560, 0)), (1920, 1080)), &outputs),
             None
         );
+        assert_eq!(
+            found(&stream(None, Some((2560, 0)), (2558, 1440)), &outputs),
+            None
+        );
         // A size alone does not tell two monitors apart, and is not asked to.
         assert_eq!(found(&stream(None, None, (1920, 1080)), &outputs), None);
         assert_eq!(
@@ -175,6 +182,33 @@ mod tests {
             Some("DP-1")
         );
         assert_eq!(found(&stream(None, None, (1280, 720)), &[]), None);
+    }
+
+    #[test]
+    fn the_shared_output_is_found_at_a_fractional_scale_and_turned() {
+        // A desk: a monitor turned a quarter at the origin, and a 3840x2160
+        // one at scale 1.5 beside it and lower.
+        let turned = Output {
+            transform: Transform::_90,
+            ..output("DP-2", 0.0, 0.0, 1080.0, 1920.0)
+        };
+        let outputs = [turned, output("DP-3", 1080.0, 350.0, 2560.0, 1440.0)];
+        // niri: the place and the logical size, no name.
+        let shared = shared_output(&stream(None, Some((1080, 350)), (2560, 1440)), &outputs);
+        assert_eq!(shared.unwrap().name.as_deref(), Some("DP-3"));
+        let shared = shared_output(&stream(None, Some((0, 0)), (1080, 1920)), &outputs).unwrap();
+        assert_eq!(
+            (shared.name.as_deref(), shared.transform),
+            (Some("DP-2"), Transform::_90)
+        );
+        // 1920x1200 at 1.75 is 1097.14x685.71: xdg-output says 1097x686,
+        // niri's portal 1097x685.
+        let outputs = [
+            output("DP-1", 0.0, 0.0, 1097.0, 686.0),
+            output("DP-2", 1097.0, 0.0, 1097.0, 686.0),
+        ];
+        let shared = shared_output(&stream(None, Some((1097, 0)), (1097, 685)), &outputs);
+        assert_eq!(shared.unwrap().name.as_deref(), Some("DP-2"));
     }
 
     #[test]
