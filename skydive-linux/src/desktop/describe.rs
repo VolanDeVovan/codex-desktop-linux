@@ -31,7 +31,12 @@ pub struct Keyboard {
 }
 
 pub struct Facts<'a> {
-    pub video: (u32, u32),
+    /// The picture's size, and the sharper one `inspect` gives where the
+    /// client offers it.
+    pub picture: (u32, u32),
+    pub inspect: Option<(u32, u32)>,
+    /// The size, in picture pixels, of 20-point text on this monitor.
+    pub text_size: f64,
     /// `XDG_CURRENT_DESKTOP`.
     pub desktop: Option<&'a str>,
     pub route: Route,
@@ -46,9 +51,28 @@ pub struct Facts<'a> {
     pub own_hidden: bool,
 }
 
-/// The text the model gets at the start of a session.
+/// The longest context the server takes.
+pub const LONGEST_CONTEXT: usize = 32_768;
+
+/// A number as Swift prints a Double that holds a whole one: without the
+/// point.
+fn number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The text the model gets at the start of a session. The first lines and
+/// the last are macOS's own.
 pub fn context(facts: &Facts) -> String {
-    let mut lines = vec![format!("Screen {}×{}.", facts.video.0, facts.video.1)];
+    let (width, height) = facts.picture;
+    let mut lines = vec![match facts.inspect {
+        Some((iw, ih)) => format!("Screen {width}×{height}, inspect {iw}×{ih}."),
+        None => format!("Screen {width}×{height}."),
+    }];
+    lines.push(format!("Default text1 SIZE={}", number(facts.text_size)));
     lines.push(format!(
         "This is a Linux desktop ({}), not Windows; the keyboard profile is the Windows one: \
          `win` is the Super key. Shortcuts in applications use Ctrl (ctrl+c, ctrl+v, ctrl+t).",
@@ -114,11 +138,13 @@ pub fn context(facts: &Facts) -> String {
         );
     }
     lines.push("Default save folder: \"~/Documents/Skydive\"".to_string());
+    let mut text = lines.join("\n");
     let instructions = facts.instructions.trim();
     if !instructions.is_empty() {
-        lines.push(format!("User's custom instructions:\n{instructions}"));
+        text.push_str("\n\nUser's custom instructions:\n");
+        text.push_str(instructions);
     }
-    lines.join("\n")
+    text
 }
 
 #[cfg(test)]
@@ -127,7 +153,9 @@ mod tests {
 
     fn facts<'a>(keyboard: &'a Keyboard, route: Route, instructions: &'a str) -> Facts<'a> {
         Facts {
-            video: (1024, 640),
+            picture: (1024, 640),
+            inspect: Some((1126, 704)),
+            text_size: 14.2,
             desktop: Some("niri"),
             route,
             keyboard,
@@ -145,7 +173,9 @@ mod tests {
             typing: Typing::Any,
         };
         let text = context(&facts(&keyboard, Route::Wlr, "  Mod+T opens a terminal.\n"));
-        assert!(text.starts_with("Screen 1024×640.\n"));
+        assert!(text.starts_with(
+            "Screen 1024×640, inspect 1126×704.\nDefault text1 SIZE=14.2\n"
+        ));
         assert!(text.contains("Linux desktop (niri)"));
         assert!(text.contains("pills at the top centre"));
         assert!(text.contains("Keyboard layouts: English (US), Russian."));

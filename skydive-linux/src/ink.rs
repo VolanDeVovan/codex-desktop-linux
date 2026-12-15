@@ -9,10 +9,21 @@
 //! parser hands it [`Op`]s, [`Ink`] keeps what is on the desktop, the
 //! overlay draws it. Coordinates are video pixels, colours RGBA.
 //!
-//! What the wire looks like was never captured. [`Op::from_command`] reads
-//! the shape assumed from the macOS client's field names (`style`, `color`,
-//! `width`, `speed`, `points`, `text`, `size`), tolerantly; it is the only
-//! place that changes when a live capture says otherwise.
+//! [`Op::from_command`] reads the wire as live sessions sent it: one
+//! command type, `computer.ink`, whose `tool` is `pen` (also `pen3`, `pen5`,
+//! `pen7` in the macOS client), `eraser` or `text1`, with `points` as
+//! `"x,y"` strings, a colour name and a `size`:
+//!
+//! ```json
+//! {"type": "computer.ink", "tool": "pen", "points": ["912,579", "928,581"],
+//!  "color": "red", "size": 4.0}
+//! {"type": "computer.ink", "tool": "text1", "points": ["957,604"],
+//!  "color": "red", "size": 18.0, "text": "equals"}
+//! ```
+//!
+//! Ink streams in first as a preview: a stroke grows by `points` deltas,
+//! text (begun empty) by `text` deltas; [`Op::preview`] reads the first
+//! and [`Op::extend`] grows it.
 
 use std::time::Instant;
 
@@ -29,11 +40,10 @@ const ERASER_WIDTH: f32 = 24.0;
 /// How much of its colour a marker lays down: it highlights, the desktop
 /// shows through.
 pub const MARKER_ALPHA: f32 = 0.38;
-/// How fast ink appears when the command does not say: quick, but slow
-/// enough to be seen being drawn. Picture pixels per second.
+/// How fast a stroke that was not previewed appears (the wire gives no
+/// speed): quick, but slow enough to be seen being drawn. Picture pixels
+/// per second.
 const DEFAULT_SPEED: f32 = 1600.0;
-/// The `@1` … `@10000` range macOS allows.
-const SPEEDS: (f32, f32) = (1.0, 10_000.0);
 /// Points closer than this along a stroke are one for the eraser.
 const ERASE_STEP: f32 = 1.5;
 /// A long stroke is drawn by this much at the most, whatever its speed.
@@ -52,9 +62,10 @@ pub enum Tool {
 impl Tool {
     fn named(name: &str) -> Option<Tool> {
         Some(match name {
-            "pen" | "stroke" | "ink" => Tool::Pen,
-            "marker" | "bg" | "background" | "highlighter" => Tool::Marker,
-            "eraser" | "erase" => Tool::Eraser,
+            "pen" => Tool::Pen,
+            // Never seen on the wire; the overlay has it.
+            "marker" => Tool::Marker,
+            "eraser" => Tool::Eraser,
             _ => return None,
         })
     }
@@ -418,16 +429,9 @@ fn point(value: &Value) -> Option<Point> {
     (x.is_finite() && y.is_finite()).then_some((x as f32, y as f32))
 }
 
-/// A path as a list of points or as the DSL's `"x1,y1 x2,y2 …"`.
+/// The points of a stroke: `"x,y"` strings as seen, or `[x, y]` pairs.
 fn points(value: &Value) -> Option<Vec<Point>> {
-    match value {
-        Value::Array(list) => list.iter().map(point).collect(),
-        Value::String(text) => text
-            .split_whitespace()
-            .map(|pair| point(&Value::String(pair.into())))
-            .collect(),
-        _ => None,
-    }
+    value.as_array()?.iter().map(point).collect()
 }
 
 fn positive(value: &Value) -> Option<f32> {
@@ -437,59 +441,111 @@ fn positive(value: &Value) -> Option<f32> {
         .map(|n| n as f32)
 }
 
+const INVALID: &str = "invalid_command";
+const UNSUPPORTED: &str = "unsupported_command";
+
 impl Op {
-    /// The assumed wire shape:
-    ///
-    /// - `computer.ink {style: "pen" | "marker" | "eraser", color?, width?,
-    ///   speed?, points: [[x, y], …] | "x,y x,y …"}`;
-    /// - `computer.text1 {at | origin: [x, y], color?, size?, background?, text}`,
-    ///   or `computer.ink` with `style: "text1"` and the same fields;
-    /// - `computer.annotations.clear {}`.
-    ///
-    /// `None`: not a drawing this client can make sense of.
-    pub fn from_command(command: &Value) -> Option<Op> {
-        let kind = command["type"].as_str()?;
-        if kind == "computer.annotations.clear" {
-            return Some(Op::Clear);
+    /// An ink command, or `annotations.clear`; the error is the result
+    /// code the model gets.
+    pub fn from_command(command: &Value) -> Result<Op, &'static str> {
+        Op::read(command, false)
+    }
+
+    /// The preview a streamed command begins with: as the command, but
+    /// text may still be empty.
+    pub fn preview(command: &Value) -> Option<Op> {
+        Op::read(command, true).ok()
+    }
+
+    fn read(command: &Value, previewing: bool) -> Result<Op, &'static str> {
+        match command["type"].as_str() {
+            Some("computer.annotations.clear") => return Ok(Op::Clear),
+            Some("computer.ink") => {}
+            _ => return Err(UNSUPPORTED),
         }
-        let style = command["style"].as_str().or(command["tool"].as_str());
-        let color_of = |field: &str| command[field].as_str().and_then(color);
-        if kind == "computer.text1" || (kind == "computer.ink" && style == Some("text1")) {
-            let text = command["text"].as_str()?.to_string();
-            let at = point(&command["at"]).or_else(|| point(&command["origin"]))?;
-            return Some(Op::Text(Text {
-                at,
-                color: color_of("color").unwrap_or(0xffffffff),
-                size: positive(&command["size"]).unwrap_or(TEXT_SIZE),
-                text,
-                background: color_of("background"),
-            }));
-        }
-        if kind != "computer.ink" {
-            return None;
-        }
-        let tool = match style {
-            Some(name) => Tool::named(name)?,
-            None => Tool::Pen,
+        let color = match command["color"].as_str() {
+            Some(name) => color(name).ok_or(INVALID)?,
+            None => 0xff5148ff,
         };
-        let points = points(&command["points"])?;
-        if points.is_empty() {
-            return None;
-        }
-        let speed = match positive(&command["speed"]) {
-            Some(speed) => speed.clamp(SPEEDS.0, SPEEDS.1),
-            None => DEFAULT_SPEED,
+        let points = points(&command["points"]).ok_or(INVALID)?;
+        let first = *points.first().ok_or(INVALID)?;
+        let size = positive(&command["size"]);
+        let tool = match command["tool"].as_str().unwrap_or("pen") {
+            "text1" => {
+                let text = command["text"]
+                    .as_str()
+                    .filter(|text| previewing || !text.is_empty());
+                return Ok(Op::Text(Text {
+                    at: first,
+                    color,
+                    size: size.unwrap_or(TEXT_SIZE),
+                    text: text.ok_or(INVALID)?.to_string(),
+                    background: None,
+                }));
+            }
+            // The macOS client's fixed widths.
+            "pen3" => (Tool::Pen, 3.0),
+            "pen5" => (Tool::Pen, 5.0),
+            "pen7" => (Tool::Pen, 7.0),
+            name => {
+                let tool = Tool::named(name).ok_or(UNSUPPORTED)?;
+                (tool, tool.width())
+            }
         };
-        Some(Op::Stroke(Stroke {
-            tool,
-            color: color_of("color").unwrap_or(match tool {
-                Tool::Marker => 0xffd23cff,
-                _ => 0xff5148ff,
-            }),
-            width: positive(&command["width"]).unwrap_or(tool.width()),
+        Ok(Op::Stroke(Stroke {
+            tool: tool.0,
+            color: match tool.0 {
+                Tool::Marker if command["color"].is_null() => 0xffd23cff,
+                _ => color,
+            },
+            width: size.unwrap_or(tool.1),
             points,
-            speed,
+            speed: DEFAULT_SPEED,
         }))
+    }
+
+    /// A preview grows: more points of its stroke.
+    pub fn extend(&mut self, field: &str, more: &Value) {
+        match (self, field) {
+            (Op::Stroke(stroke), "points") => stroke.points.extend(
+                more.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(point),
+            ),
+            (Op::Text(text), "text") => text.text.push_str(more.as_str().unwrap_or_default()),
+            _ => {}
+        }
+    }
+
+    /// The same ink elsewhere: every point through `at`, widths and sizes
+    /// by `scale`.
+    pub fn placed(self, at: impl Fn(Point) -> Point, scale: f32) -> Op {
+        match self {
+            Op::Clear => Op::Clear,
+            Op::Text(text) => Op::Text(Text {
+                at: at(text.at),
+                size: text.size * scale,
+                ..text
+            }),
+            Op::Stroke(stroke) => Op::Stroke(Stroke {
+                points: stroke.points.into_iter().map(at).collect(),
+                width: stroke.width * scale,
+                speed: stroke.speed * scale,
+                ..stroke
+            }),
+        }
+    }
+
+    /// Already shown, as a preview: drawn whole at once.
+    pub fn shown(self) -> Op {
+        match self {
+            Op::Stroke(stroke) => Op::Stroke(Stroke {
+                speed: 0.0,
+                ..stroke
+            }),
+            other => other,
+        }
     }
 }
 
@@ -510,46 +566,74 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_assumed_shapes() {
-        let pen = Op::from_command(&json!({"type": "computer.ink", "style": "pen",
-            "color": "blue", "width": 4, "speed": 800, "points": [[10, 20], [30, 40]]}));
-        let Some(Op::Stroke(pen)) = pen else { panic!() };
+    fn reads_ink_as_the_server_sends_it() {
+        // Seen in a live session.
+        let pen = Op::from_command(&json!({"type": "computer.ink", "tool": "pen",
+            "points": ["912,579", "928,581", "943,587"], "color": "red", "size": 4.0}));
+        let Ok(Op::Stroke(pen)) = pen else { panic!() };
         assert_eq!(
-            (pen.tool, pen.color, pen.width, pen.speed),
-            (Tool::Pen, 0x3b8effff, 4.0, 800.0)
+            (pen.tool, pen.color, pen.width),
+            (Tool::Pen, 0xff5148ff, 4.0)
         );
-        assert_eq!(pen.points, vec![(10.0, 20.0), (30.0, 40.0)]);
+        assert_eq!(pen.points, vec![(912.0, 579.0), (928.0, 581.0), (943.0, 587.0)]);
+        let text = Op::from_command(&json!({"type": "computer.ink", "tool": "text1",
+            "points": ["957,604"], "color": "red", "size": 18.0, "text": "equals"}));
+        let Ok(Op::Text(text)) = text else { panic!() };
+        assert_eq!(
+            (text.at, text.size, text.text.as_str()),
+            ((957.0, 604.0), 18.0, "equals")
+        );
 
-        let marker = Op::from_command(
-            &json!({"type": "computer.ink", "style": "marker", "points": "1,2 3,4 5,6"}),
-        );
-        let Some(Op::Stroke(marker)) = marker else {
+        let Ok(Op::Stroke(wide)) = Op::from_command(
+            &json!({"type": "computer.ink", "tool": "pen7", "points": ["1,2", "3,4"]}),
+        ) else {
             panic!()
         };
-        assert_eq!((marker.tool, marker.width), (Tool::Marker, MARKER_WIDTH));
-        assert_eq!(marker.points.len(), 3);
-
-        let text = Op::from_command(&json!({"type": "computer.text1", "at": [5, 6],
-            "color": "#00ff00", "text": "Hi"}));
-        let Some(Op::Text(text)) = text else { panic!() };
-        assert_eq!(
-            (text.at, text.color, text.size),
-            ((5.0, 6.0), 0x00ff00ff, TEXT_SIZE)
-        );
-
+        assert_eq!(wide.width, 7.0);
         assert_eq!(
             Op::from_command(&json!({"type": "computer.annotations.clear"})),
-            Some(Op::Clear)
+            Ok(Op::Clear)
         );
         assert_eq!(
-            Op::from_command(&json!({"type": "computer.ink", "style": "chalk",
-            "points": [[1, 2]]})),
-            None
+            Op::from_command(&json!({"type": "computer.ink", "tool": "chalk",
+            "points": ["1,2"]})),
+            Err("unsupported_command")
         );
-        assert_eq!(
-            Op::from_command(&json!({"type": "computer.ink", "points": "1,x"})),
-            None
-        );
+        for invalid in [
+            json!({"type": "computer.ink", "tool": "pen", "points": ["1,x"]}),
+            json!({"type": "computer.ink", "tool": "pen", "points": []}),
+            json!({"type": "computer.ink", "tool": "text1", "points": ["1,2"]}),
+            json!({"type": "computer.ink", "tool": "pen", "points": ["1,2"], "color": "mauve"}),
+        ] {
+            assert_eq!(Op::from_command(&invalid), Err("invalid_command"), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_preview_grows_and_moves_with_the_picture() {
+        let mut preview = Op::from_command(&json!({"type": "computer.ink", "tool": "pen",
+            "points": ["912,579"], "color": "red", "size": 4.0}))
+        .unwrap();
+        preview.extend("points", &json!(["928,581"]));
+        let Op::Stroke(stroke) = preview.placed(|(x, y)| (x * 2.0, y * 2.0 - 10.0), 2.0).shown()
+        else {
+            panic!()
+        };
+        assert_eq!(stroke.points, vec![(1824.0, 1148.0), (1856.0, 1152.0)]);
+        assert_eq!((stroke.width, stroke.speed), (8.0, 0.0));
+    }
+
+    #[test]
+    fn a_text_preview_begins_empty_and_grows() {
+        // As the server streamed it.
+        let begun = json!({"type": "computer.ink", "tool": "text1", "points": ["958,602"],
+            "color": "red", "size": 15.0, "text": ""});
+        assert_eq!(Op::from_command(&begun), Err(INVALID));
+        let mut preview = Op::preview(&begun).unwrap();
+        preview.extend("text", &json!("equals"));
+        preview.extend("points", &json!(["1,1"]));
+        let Op::Text(text) = preview else { panic!() };
+        assert_eq!((text.text.as_str(), text.at, text.size), ("equals", (958.0, 602.0), 15.0));
     }
 
     #[test]

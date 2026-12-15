@@ -75,7 +75,7 @@ fn raw(command: &Value) -> String {
 /// A drawing of the ink profile, in words.
 fn ink_words(command: &Value) -> Option<String> {
     let pair = |(x, y): ink::Point| format!("{}, {}", number(x.into()), number(y.into()));
-    Some(match ink::Op::from_command(command)? {
+    Some(match ink::Op::from_command(command).ok()? {
         ink::Op::Clear => "clear the ink".into(),
         ink::Op::Text(text) => format!("write {} at {}", quote(&text.text), pair(text.at)),
         ink::Op::Stroke(stroke) => {
@@ -153,7 +153,14 @@ pub fn describe(command: &Value) -> String {
                 .map_or("?".into(), |ms| number(ms / 1000.0))
         ),
         "computer.confirm.cancel" => "take the review back".into(),
-        "computer.ink" | "computer.text1" | "computer.annotations.clear" => {
+        "computer.wait" => format!(
+            "wait until {}",
+            command["timestamp"]
+                .as_f64()
+                .map_or("?".into(), |at| format!("{} ms", number(at)))
+        ),
+        "computer.inspect" => "look closer".into(),
+        "computer.ink" | "computer.annotations.clear" => {
             ink_words(command).unwrap_or_else(|| format!("ink ? {}", raw(command)))
         }
         _ => format!(
@@ -208,13 +215,18 @@ mod tests {
                 "review “discard document” at 256, 370 for 10 s",
             ),
             (
-                json!({"type":"computer.ink","style":"marker","points":[[1,2],[3,4],[5,6]]}),
-                "marker 1, 2 → 5, 6 (3 points)",
+                json!({"type":"computer.ink","tool":"pen","points":["1,2","3,4","5,6"],"color":"red","size":4.0}),
+                "pen 1, 2 → 5, 6 (3 points)",
             ),
             (
-                json!({"type":"computer.text1","at":[10,20],"text":"total"}),
+                json!({"type":"computer.ink","tool":"text1","points":["10,20"],"color":"red","size":18.0,"text":"total"}),
                 "write “total” at 10, 20",
             ),
+            (
+                json!({"type":"computer.wait","timestamp":1765000000000_u64}),
+                "wait until 1765000000000 ms",
+            ),
+            (json!({"type":"computer.inspect"}), "look closer"),
             (
                 json!({"type":"computer.annotations.clear"}),
                 "clear the ink",
