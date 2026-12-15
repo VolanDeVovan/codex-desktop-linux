@@ -20,13 +20,15 @@ change or refuse this client at any time.
   no input (wlroots compositors, niri, Hyprland).
 - A place for its own surfaces: layer-shell, or XWayland where the
   compositor has no layer-shell (GNOME).
-- A hardware H.264 encoder in GStreamer: `nvh264enc` (NVIDIA, the tested
-  path) or `vah264enc` (VA-API, not tested). The service did not accept the
-  software `x264enc` stream.
+- An H.264 encoder in GStreamer: `nvh264enc` (NVIDIA, the tested path),
+  `vah264enc` (VA-API, not tested), or the software `x264enc` or
+  `openh264enc`; the service took all three in live sessions.
 - GStreamer with the base, good and bad plugin sets, `libnice`, and the
-  PipeWire plugin.
-- PipeWire with PulseAudio compatibility for the microphone and the voice.
-  Without it Skydive works typed.
+  PipeWire plugin. Its GL elements scale the screen on the GPU through EGL
+  without a display; without them, or without a GPU, the CPU scales.
+- PipeWire with PulseAudio compatibility for the microphone and the voice,
+  and GStreamer's `webrtcdsp` for echo cancellation. Without a sound server
+  Skydive works typed.
 
 Skydive looks at the desktop every time it is opened and every time a
 session starts, and keeps nothing about it in between. A desktop that lacks
@@ -92,9 +94,9 @@ leaves when that session ends; the next `toggle` starts a new one.
 
 In the composer: type and press Return; Up and Down bring back earlier
 requests; Esc clears the text, then leaves the keyboard to the applications,
-twice within a second stops the task, and cancels a reconnect; Control+D
-switches to voice, where the status pill has **Mute**. On niri the composer
-takes the keyboard the way a launcher does: the desktop's own focus keys and
+twice within a second stops the task; Control+D switches to voice, where
+the status pill has **Mute**. Speaking over the model, or typing a request
+while it speaks, cuts its voice short. On niri the composer takes the keyboard the way a launcher does: the desktop's own focus keys and
 a click elsewhere take it back. The first time, a card says how to open and
 stop Skydive.
 
@@ -116,8 +118,9 @@ ends. Text and a review wait until the model lets go of what it holds.
 
 The status pill says "Working" while the model acts and stops saying it a few
 seconds after the model has gone quiet. It also carries the safety check's
-verdict with its explanation, a reconnect countdown, a slow connection and
-usage notices.
+verdict with its explanation and a slow connection: lost packets, or the
+model acting on pictures more than a few seconds old. (Reconnecting and
+usage notices are not there yet.)
 
 When the screen locks (logind's `LockedHint`, KDE's and GNOME's screen
 savers) the model's input stops until it unlocks; a locker that tells
@@ -135,6 +138,14 @@ is stopped from the desktop.
 Skydive shares one screen. KDE Plasma does not ask which in a session that
 also gives the input: with more than one monitor it shares them all as one
 picture, and the session ends with "Couldn’t tell which screen is shared".
+
+The model sees the screen as macOS shows it: a 1024×640 picture with the
+monitor fitted in and black bars where its shape differs, sent when the
+screen changes (up to 30 frames a second, about one a second while it
+stands still). When the shared monitor changes its mode, scale or
+rotation mid-task, the picture follows, what the model still had to do is
+dropped, and the model is told, in macOS's words, to look again before it
+repeats anything.
 
 Before an action that cannot be taken back the model may ask for a review:
 the pointer goes to the place, the status pill counts the seconds down, and
@@ -173,12 +184,18 @@ sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
   unknown command as it came), what became of it (`✓`, `✗` with the code the
   model got, `✋ interrupted`, `safety…` while a check holds it), your
   requests and hands on the machine, and the session's steps and the
-  server's messages. Coordinates are in the model's picture (1024 wide).
-  Above the log, once a second while a session runs: the connection state,
-  the captured size and frames per second, the video, audio and microphone
-  going up, the model's voice coming down, and the data channel's message
-  counts with the time since the server last said anything; a figure that
-  would explain a slow or silent model is orange. The log also has when
+  server's messages. Coordinates are in the model's picture (1024×640).
+  Above the log, once a second while a session runs: the connection state
+  with its round trip and packet loss; the monitor's size and its size in
+  the picture, whether the GPU or the CPU scales it and which encoder
+  encodes it, and the frames captured and sent per second (a still screen
+  sends about one a second); the video's bitrate against the target the
+  connection allows, keyframes sent and asked for, packets sent again; the
+  microphone (off until you speak to Skydive, its level, echo
+  cancellation); the audio going up and the model's voice coming down; how
+  long after its picture the model's last command came; and the data
+  channel's message counts with the time since the server last said
+  anything. A figure that would explain a slow or silent model is orange. The log also has when
   you and the model start and stop speaking, and how long the model took
   to answer a request.
   Above the log: what the model's keyboard holds and what it last told the
@@ -208,8 +225,11 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   ```
 - The service knows two keyboard profiles, macOS and Windows; Linux gets the
   Windows one (`win` is Super), and the model is told what is different.
-- The service rejects the "user is active" notice on that profile, so the
-  model learns of your hand from interrupted actions only.
+- The service takes no input on that profile but typed text: it rejects the
+  "user is active" notice and every other input source. The model learns of
+  your hand from interrupted actions, and macOS's sentences about it (and
+  about cleared drawings and a changed display) reach it as typed text: at
+  once while it works, with your next request otherwise.
 - Wayland has no global key tap, so Tab cannot continue a review the way it
   does on macOS: the continue shortcut does instead.
 - On wlroots compositors, niri and Hyprland, text goes into the focused
