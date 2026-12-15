@@ -147,6 +147,20 @@ fn xid(window: &Window) -> Option<u32> {
     }
 }
 
+/// How the focused composer takes the keyboard. On demand where the
+/// compositor hands an on-demand surface the keyboard when it appears
+/// (niri, niri#641): it keeps it until the user clicks elsewhere, as on
+/// macOS, and the compositor's own focus actions can take it away.
+/// Elsewhere (wlroots gives on-demand surfaces the keyboard only on a
+/// click) exclusive, or the user could not type into it at all.
+fn composer_keyboard() -> KeyboardInteractivity {
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::Exclusive
+    }
+}
+
 /// The width of a line of the interface's text.
 fn text_width(text: &str, text_size: f32, cx: &App) -> f32 {
     let run = TextRun {
@@ -286,11 +300,9 @@ impl Shell {
                         Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
                         KeyboardInteractivity::None,
                     ),
-                    Role::Composer(ComposerKind::Focused) => (
-                        "skydive-composer",
-                        Anchor::TOP,
-                        KeyboardInteractivity::Exclusive,
-                    ),
+                    Role::Composer(ComposerKind::Focused) => {
+                        ("skydive-composer", Anchor::TOP, composer_keyboard())
+                    }
                     Role::Composer(_) => {
                         ("skydive-composer", Anchor::TOP, KeyboardInteractivity::None)
                     }
