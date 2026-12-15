@@ -124,7 +124,9 @@ impl Command {
             // `wait {timestamp}`). A time from another clock is refused
             // rather than slept on.
             "computer.wait" => match command["timestamp"].as_f64() {
-                Some(at) if at >= 0.0 && at <= (now_ms + LONGEST_WAIT.as_millis() as u64) as f64 => {
+                Some(at)
+                    if at >= 0.0 && at <= (now_ms + LONGEST_WAIT.as_millis() as u64) as f64 =>
+                {
                     let ms = (at - now_ms as f64).max(0.0);
                     Command::Act(Action::Sleep(Duration::from_secs_f64(ms / 1000.0)))
                 }
@@ -163,7 +165,11 @@ pub enum Update {
     },
     /// More of a streaming command (`delta`): the field and what is added
     /// to it.
-    Append { id: String, field: String, more: Value },
+    Append {
+        id: String,
+        field: String,
+        more: Value,
+    },
     /// A whole command. `seen_ms` is when the frame the model based it on
     /// was captured (Unix ms).
     Ready {
@@ -235,7 +241,10 @@ pub enum Incoming {
     /// The model is looking closer at the frame captured then (Unix ms).
     InspectStarted(Option<u64>),
     /// A batch of command updates, in order.
-    Commands { batch: u64, updates: Vec<Update> },
+    Commands {
+        batch: u64,
+        updates: Vec<Update>,
+    },
     /// Nothing this client acts on.
     Other,
 }
@@ -554,10 +563,7 @@ mod tests {
             }
         );
         assert_eq!(
-            Incoming::parse(
-                &json!({"type":"session.closed","reason":"expired"}),
-                NOW
-            ),
+            Incoming::parse(&json!({"type":"session.closed","reason":"expired"}), NOW),
             Incoming::Closed("expired".into())
         );
     }

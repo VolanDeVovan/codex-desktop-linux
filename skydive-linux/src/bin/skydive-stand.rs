@@ -366,8 +366,8 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
     };
     if let Some(name) = output {
         let shared = monitor(Some(name))?;
-        state.video = Picture::of((shared.logical.width as u32, shared.logical.height as u32))
-            .content;
+        state.video =
+            Picture::of((shared.logical.width as u32, shared.logical.height as u32)).content;
         state.shared = Some(shared);
     }
     if !matches!(scene, "composer" | "welcome") {
@@ -380,7 +380,11 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
         let circle: Vec<String> = (0..=48)
             .map(|i| {
                 let a = i as f64 / 48.0 * std::f64::consts::TAU;
-                format!("{:.0},{:.0}", 210.0 + 130.0 * a.cos(), 190.0 + 46.0 * a.sin())
+                format!(
+                    "{:.0},{:.0}",
+                    210.0 + 130.0 * a.cos(),
+                    190.0 + 46.0 * a.sin()
+                )
             })
             .collect();
         for command in [

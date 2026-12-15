@@ -507,12 +507,9 @@ impl Op {
     /// A preview grows: more points of its stroke.
     pub fn extend(&mut self, field: &str, more: &Value) {
         match (self, field) {
-            (Op::Stroke(stroke), "points") => stroke.points.extend(
-                more.as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(point),
-            ),
+            (Op::Stroke(stroke), "points") => stroke
+                .points
+                .extend(more.as_array().into_iter().flatten().filter_map(point)),
             (Op::Text(text), "text") => text.text.push_str(more.as_str().unwrap_or_default()),
             _ => {}
         }
@@ -575,7 +572,10 @@ mod tests {
             (pen.tool, pen.color, pen.width),
             (Tool::Pen, 0xff5148ff, 4.0)
         );
-        assert_eq!(pen.points, vec![(912.0, 579.0), (928.0, 581.0), (943.0, 587.0)]);
+        assert_eq!(
+            pen.points,
+            vec![(912.0, 579.0), (928.0, 581.0), (943.0, 587.0)]
+        );
         let text = Op::from_command(&json!({"type": "computer.ink", "tool": "text1",
             "points": ["957,604"], "color": "red", "size": 18.0, "text": "equals"}));
         let Ok(Op::Text(text)) = text else { panic!() };
@@ -605,7 +605,11 @@ mod tests {
             json!({"type": "computer.ink", "tool": "text1", "points": ["1,2"]}),
             json!({"type": "computer.ink", "tool": "pen", "points": ["1,2"], "color": "mauve"}),
         ] {
-            assert_eq!(Op::from_command(&invalid), Err("invalid_command"), "{invalid}");
+            assert_eq!(
+                Op::from_command(&invalid),
+                Err("invalid_command"),
+                "{invalid}"
+            );
         }
     }
 
@@ -615,7 +619,9 @@ mod tests {
             "points": ["912,579"], "color": "red", "size": 4.0}))
         .unwrap();
         preview.extend("points", &json!(["928,581"]));
-        let Op::Stroke(stroke) = preview.placed(|(x, y)| (x * 2.0, y * 2.0 - 10.0), 2.0).shown()
+        let Op::Stroke(stroke) = preview
+            .placed(|(x, y)| (x * 2.0, y * 2.0 - 10.0), 2.0)
+            .shown()
         else {
             panic!()
         };
@@ -633,7 +639,10 @@ mod tests {
         preview.extend("text", &json!("equals"));
         preview.extend("points", &json!(["1,1"]));
         let Op::Text(text) = preview else { panic!() };
-        assert_eq!((text.text.as_str(), text.at, text.size), ("equals", (958.0, 602.0), 15.0));
+        assert_eq!(
+            (text.text.as_str(), text.at, text.size),
+            ("equals", (958.0, 602.0), 15.0)
+        );
     }
 
     #[test]

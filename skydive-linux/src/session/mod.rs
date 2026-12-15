@@ -344,9 +344,10 @@ fn log_incoming(message: &Value, incoming: &Incoming, state: &mut State) {
     let kind = message["type"].as_str().unwrap_or("?");
     match incoming {
         Incoming::Created => log.add(DebugKind::Server, "session created"),
-        Incoming::Closed(reason) => {
-            log.add(DebugKind::Server, format!("the server closed the session ({reason})"))
-        }
+        Incoming::Closed(reason) => log.add(
+            DebugKind::Server,
+            format!("the server closed the session ({reason})"),
+        ),
         Incoming::Label(title) => log.add(DebugKind::Server, format!("title: {title}")),
         Incoming::SafetyStarted => log.add(DebugKind::Server, "safety check…"),
         Incoming::SafetyFinished {
@@ -693,7 +694,9 @@ impl Session {
             let id = self.event_id();
             self.send(json!({ "type": "audio_clear", "event_id": id }));
         }
-        state.log.add(DebugKind::User, "the model's voice is cut short");
+        state
+            .log
+            .add(DebugKind::User, "the model's voice is cut short");
     }
 
     pub fn set_voice(&mut self, on: bool, state: &mut State) {
@@ -934,10 +937,7 @@ impl Session {
         let (sx, sy) = self.hands_scale();
         match action {
             Action::Move { x, y } => {
-                let (left, top) = (
-                    self.picture.offset.0 as f64,
-                    self.picture.offset.1 as f64,
-                );
+                let (left, top) = (self.picture.offset.0 as f64, self.picture.offset.1 as f64);
                 let place = |coord, bar: f64, scale: f64| match coord {
                     Coord::Absolute(at) => Coord::Absolute((at - bar) * scale),
                     Coord::Relative(by) => Coord::Relative(by * scale),
@@ -1624,7 +1624,13 @@ impl Session {
         Ok(false)
     }
 
-    fn command(&mut self, id: Id, command: Command, seen_ms: Option<u64>, state: &mut State) -> Flow {
+    fn command(
+        &mut self,
+        id: Id,
+        command: Command,
+        seen_ms: Option<u64>,
+        state: &mut State,
+    ) -> Flow {
         match command {
             Command::Ink(op) => {
                 if op == ink::Op::Clear {
@@ -1755,7 +1761,11 @@ mod tests {
             Notice::Interrupted(Interruption::StaleContext, false).words(),
             "Skipped Skydive command: stale input context."
         );
-        assert!(Notice::DisplayChanged.words().starts_with("Continue the unfinished tasks"));
+        assert!(
+            Notice::DisplayChanged
+                .words()
+                .starts_with("Continue the unfinished tasks")
+        );
         assert_eq!(Notice::Erased.words(), "Dismissed annotation.");
     }
 

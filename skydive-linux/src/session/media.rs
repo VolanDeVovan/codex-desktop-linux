@@ -183,7 +183,9 @@ impl Counters {
 /// The share of video packets lost since the last measure, once enough
 /// have gone for one; the measure moves on then.
 fn interval_loss(sample: &Mutex<(u64, u64)>, counters: &Counters) -> Option<f64> {
-    let mut last = sample.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = sample
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let sent = counters.video_packets.saturating_sub(last.0);
     if sent < LOSS_SAMPLE {
         return None;
@@ -276,7 +278,9 @@ impl Encoder {
     pub fn find() -> Option<Encoder> {
         let wanted = std::env::var("SKYDIVE_ENCODER").ok();
         Self::ALL.into_iter().find(|encoder| {
-            wanted.as_deref().is_none_or(|name| name == encoder.element())
+            wanted
+                .as_deref()
+                .is_none_or(|name| name == encoder.element())
                 && gst::ElementFactory::find(encoder.element()).is_some()
         })
     }
@@ -961,8 +965,7 @@ mod tests {
             }
             // Every property named exists and takes its value.
             let description = encoder.description(START_KBPS);
-            gst::parse::launch(&description)
-                .unwrap_or_else(|err| panic!("{description}: {err}"));
+            gst::parse::launch(&description).unwrap_or_else(|err| panic!("{description}: {err}"));
         }
     }
 }

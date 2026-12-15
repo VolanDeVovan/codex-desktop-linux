@@ -174,7 +174,12 @@ fn bars(picture: &Picture) -> [(&'static str, i32); 4] {
     let (x, y) = (picture.offset.0 as i32, picture.offset.1 as i32);
     let right = PICTURE.0 as i32 - picture.content.0 as i32 - x;
     let bottom = PICTURE.1 as i32 - picture.content.1 as i32 - y;
-    [("left", -x), ("right", -right), ("top", -y), ("bottom", -bottom)]
+    [
+        ("left", -x),
+        ("right", -right),
+        ("top", -y),
+        ("bottom", -bottom),
+    ]
 }
 
 fn scaled_caps(memory: &str, (width, height): (u32, u32)) -> String {
@@ -403,7 +408,9 @@ pub fn watch(
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Hand frames on from the pacer at most `MOST_FPS` a second. The pacer
@@ -489,7 +496,13 @@ mod tests {
         };
         let picture = Picture::of((2, 4));
         let fd = std::fs::File::open("/dev/null").unwrap();
-        let text = branch(std::os::fd::AsFd::as_fd(&fd), &stream, &picture, None, scaler);
+        let text = branch(
+            std::os::fd::AsFd::as_fd(&fd),
+            &stream,
+            &picture,
+            None,
+            scaler,
+        );
         let (_, tail) = text.split_once("! capsfilter").unwrap();
         let pipeline = gst::parse::launch(&format!(
             "appsrc name=in format=time \

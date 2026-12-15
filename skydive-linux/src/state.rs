@@ -730,14 +730,12 @@ mod tests {
         let now = Instant::now();
         let mut state = State::default();
         assert_eq!(state.snapshot(now).overlay, None);
-        let crate::session::protocol::Command::Ink(line) =
-            crate::session::protocol::Command::parse(
-                &serde_json::json!({
-                    "type": "computer.ink", "tool": "pen", "points": ["0,0", "10,10"]
-                }),
-                0,
-            )
-        else {
+        let crate::session::protocol::Command::Ink(line) = crate::session::protocol::Command::parse(
+            &serde_json::json!({
+                "type": "computer.ink", "tool": "pen", "points": ["0,0", "10,10"]
+            }),
+            0,
+        ) else {
             panic!("a line")
         };
         state.ink.apply(line, now);

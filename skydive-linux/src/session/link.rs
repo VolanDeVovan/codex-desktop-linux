@@ -208,9 +208,10 @@ impl Link {
                 counters
                     .rtt_ms
                     .map_or(String::new(), |rtt| format!(" · rtt {rtt} ms")),
-                counters
-                    .loss
-                    .map_or(String::new(), |loss| format!(" · loss {:.1} %", loss * 100.0)),
+                counters.loss.map_or(String::new(), |loss| format!(
+                    " · loss {:.1} %",
+                    loss * 100.0
+                )),
             ),
             warn: counters.connection != "connected" || counters.loss.is_some_and(|l| l > LOSSY),
         }];
@@ -227,9 +228,9 @@ impl Link {
             }
             _ => "no picture yet".into(),
         };
-        let by = self
-            .equipment
-            .map_or(String::new(), |e| format!(" ({}, {})", e.scaler.name(), e.encoder.element()));
+        let by = self.equipment.map_or(String::new(), |e| {
+            format!(" ({}, {})", e.scaler.name(), e.encoder.element())
+        });
         lines.push(LinkLine {
             text: if first {
                 format!("screen {capture}{by}")
@@ -281,10 +282,7 @@ impl Link {
         }
         if let Some(lag) = self.command_lag {
             lines.push(LinkLine {
-                text: format!(
-                    "last command {:.1} s after its picture",
-                    lag.as_secs_f32()
-                ),
+                text: format!("last command {:.1} s after its picture", lag.as_secs_f32()),
                 warn: lag > LATE_COMMAND,
             });
         }
@@ -372,7 +370,10 @@ mod tests {
             counters(30, 5, 100_000, 4_000, 0),
             t0 + Duration::from_secs(1),
         );
-        assert_eq!(lines[0].text, "connection connected · rtt 42 ms · loss 0.0 %");
+        assert_eq!(
+            lines[0].text,
+            "connection connected · rtt 42 ms · loss 0.0 %"
+        );
         assert_eq!(
             lines[1].text,
             "screen 3840×2160 → 1024×576 in 1024×640 (GPU, nvh264enc) · 30 captured · 5 sent /s"
@@ -384,7 +385,10 @@ mod tests {
         );
         // The microphone is muted until the user speaks to Skydive.
         assert_eq!(lines[3].text, "mic off · echo cancel on");
-        assert_eq!(lines[4].text, "audio up 32 kb/s · model voice 0 kb/s, < −50 dB");
+        assert_eq!(
+            lines[4].text,
+            "audio up 32 kb/s · model voice 0 kb/s, < −50 dB"
+        );
         assert_eq!(lines[5].text, "data: 0 sent · 1 received · last 1 s ago");
         assert!(!lines[5].warn);
         link.listening(true);

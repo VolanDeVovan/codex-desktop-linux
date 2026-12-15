@@ -173,9 +173,7 @@ mod tests {
             typing: Typing::Any,
         };
         let text = context(&facts(&keyboard, Route::Wlr, "  Mod+T opens a terminal.\n"));
-        assert!(text.starts_with(
-            "Screen 1024×640, inspect 1126×704.\nDefault text1 SIZE=14.2\n"
-        ));
+        assert!(text.starts_with("Screen 1024×640, inspect 1126×704.\nDefault text1 SIZE=14.2\n"));
         assert!(text.contains("Linux desktop (niri)"));
         assert!(text.contains("pills at the top centre"));
         assert!(text.contains("Keyboard layouts: English (US), Russian."));

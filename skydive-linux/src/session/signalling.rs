@@ -64,7 +64,11 @@ pub struct Rejected {
 
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "realtime/sd rejected the offer: {}: {}", self.status, self.text)
+        write!(
+            f,
+            "realtime/sd rejected the offer: {}: {}",
+            self.status, self.text
+        )
     }
 }
 
