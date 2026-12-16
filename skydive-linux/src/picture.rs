@@ -196,20 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn a_small_display_has_no_inspect() {
-        let picture = picture((1024, 768), 1.0);
-        assert_eq!(picture.size, (1024, 768));
-        assert_eq!(picture.inspect, None);
-        assert_eq!(
-            picture.header(),
-            "Screen: 1024 x 768. Coordinates are pixels in the image."
-        );
-    }
-
-    #[test]
     fn the_header_and_text_size_are_macos_numbers() {
         let mac = picture((2880, 1800), 2.0);
         assert_eq!(mac.header(), "Screen 1024×640, inspect 1126×704.");
+        assert_eq!(
+            picture((1024, 768), 1.0).header(),
+            "Screen: 1024 x 768. Coordinates are pixels in the image."
+        );
         assert_eq!(mac.text_size(), 14.2);
         // niri at 1.5: 20 points of 1706.7 in 1024 pixels.
         assert_eq!(picture((2560, 1440), 1.5).text_size(), 12.0);
@@ -217,14 +210,28 @@ mod tests {
 
     #[test]
     fn picture_pixels_map_onto_the_display_by_its_points() {
-        let picture = picture((2560, 1440), 1.5);
-        let (x, y) = picture.to_points((512.0, 288.0));
+        let niri = picture((2560, 1440), 1.5);
+        let (x, y) = niri.to_points((512.0, 288.0));
         assert!((x - 853.333).abs() < 0.01 && (y - 480.0).abs() < 0.01);
-        let back = picture.of_points((x, y));
+        let back = niri.of_points((x, y));
         assert!((back.0 - 512.0).abs() < 1e-9 && (back.1 - 288.0).abs() < 1e-9);
         assert_eq!(
-            picture.points_of_pixels((2560.0, 1440.0)),
+            niri.points_of_pixels((2560.0, 1440.0)),
             (1706.6666666666667, 960.0)
+        );
+        // sway-two's 3840x2160 at 1.5: the picture's far corner is the
+        // output's, whatever the rounding of the picture's size.
+        let desk = picture((3840, 2160), 1.5);
+        assert_eq!(
+            desk.to_points((desk.size.0 as f64, desk.size.1 as f64)),
+            (2560.0, 1440.0)
+        );
+        // A portrait display maps each axis by its own scale.
+        let portrait = picture((1080, 1920), 1.0);
+        let (x, y) = portrait.to_points((288.0, 512.0));
+        assert!(
+            (x - 540.0).abs() < 1e-9 && (y - 960.0).abs() < 1e-9,
+            "{x}, {y}"
         );
     }
 }

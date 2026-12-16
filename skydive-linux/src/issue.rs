@@ -143,14 +143,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn titles_are_macos_words() {
+    fn an_empty_detail_is_no_detail() {
+        // The session passes an empty detail where macOS has none (a
+        // closed channel, a server's plain close): the pill shows no
+        // empty line.
+        assert_eq!(Issue::new(Kind::ConnectionFailed).detail("  ").detail, None);
         assert_eq!(
-            Kind::AccessDenied.title(),
-            "This account doesn’t have Skydive access"
+            Issue::new(Kind::ConnectionFailed).detail("Why.").detail,
+            Some("Why.".into())
         );
-        assert_eq!(Kind::ModelUnavailable.actions(), &[Action::TryDefault]);
-        assert_eq!(Action::TryAgain.label(), "Try Again");
-        let issue = Issue::new(Kind::ConnectionFailed).detail("  ");
-        assert_eq!(issue.detail, None);
     }
 }

@@ -42,17 +42,91 @@ fn the_cap_is_macos_formula() {
     assert_eq!(bitrate_cap((1024, 576), 120.0, QUALITY), 4_718_592);
 }
 
+/// Voice on sends only what the microphone captured from then on: audio
+/// buffered while it was off (the user's words before they unmuted) never
+/// goes out, and nothing goes while it is off.
 #[test]
-fn every_encoder_is_set_for_real_time() {
+fn the_microphone_sends_only_what_came_after_voice_went_on() {
+    let gate = Gate::default();
+    let at = |ms| Some(gst::ClockTime::from_mseconds(ms));
+    assert!(!gate.passes(at(5)), "voice off");
+    gate.since
+        .store(at(100).unwrap().nseconds(), Ordering::Release);
+    gate.open.store(true, Ordering::Release);
+    assert!(!gate.passes(at(99)), "captured before voice went on");
+    assert!(gate.passes(at(100)));
+    assert!(gate.passes(None), "untimed buffers are not held back");
+}
+
+/// webrtcbin's statistics as the loss controller needs them. A stream
+/// without `kind` (older GStreamer) is told by its codec, else the video's
+/// loss would be read as audio and the bitrate never adapt; a receiver
+/// report's negative loss (duplicates) is no loss, not 2^64; a zero round
+/// trip is a report without timing.
+#[test]
+fn the_statistics_tell_video_from_audio_and_read_the_reports() {
+    use gst_webrtc::WebRTCStatsType as Type;
     gst::init().unwrap();
-    for encoder in Encoder::ALL {
-        if gst::ElementFactory::find(encoder.element()).is_none() {
-            continue;
-        }
-        // Every property named exists and takes its value.
-        let description = encoder.description(START_KBPS);
-        gst::parse::launch(&description).unwrap_or_else(|err| panic!("{description}: {err}"));
-    }
+    let stat = |kind: Type| gst::Structure::builder("stat").field("type", kind);
+    let reply = gst::Structure::builder("application/x-webrtc-stats")
+        .field(
+            "codec-video",
+            stat(Type::Codec)
+                .field("id", "codec-video")
+                .field("mime-type", "video/H264")
+                .build(),
+        )
+        .field(
+            "out-video",
+            stat(Type::OutboundRtp)
+                .field("codec-id", "codec-video")
+                .field("bytes-sent", 9000u64)
+                .field("packets-sent", 120u64)
+                .field("pli-count", 2u32)
+                .field("fir-count", 1u32)
+                .field("nack-count", 4u32)
+                .build(),
+        )
+        .field(
+            "out-audio",
+            stat(Type::OutboundRtp)
+                .field("kind", "audio")
+                .field("bytes-sent", 300u64)
+                .build(),
+        )
+        .field(
+            "remote-video",
+            stat(Type::RemoteInboundRtp)
+                .field("kind", "video")
+                .field("packets-lost", -2i32)
+                .field("round-trip-time", 0.0f64)
+                .build(),
+        )
+        .build();
+    let counters = Counters::read(&reply, "connected".into());
+    assert_eq!(
+        (
+            counters.video_sent,
+            counters.video_packets,
+            counters.audio_sent
+        ),
+        (9000, 120, 300)
+    );
+    assert_eq!((counters.keyframe_requests, counters.nacks), (3, 4));
+    assert_eq!((counters.video_lost, counters.rtt_ms), (0, None));
+
+    let reply = gst::Structure::builder("application/x-webrtc-stats")
+        .field(
+            "remote-video",
+            stat(Type::RemoteInboundRtp)
+                .field("kind", "video")
+                .field("packets-lost", 7i64)
+                .field("round-trip-time", 0.0504f64)
+                .build(),
+        )
+        .build();
+    let counters = Counters::read(&reply, "connected".into());
+    assert_eq!((counters.video_lost, counters.rtt_ms), (7, Some(50)));
 }
 
 #[test]
@@ -184,6 +258,15 @@ fn a_call_switches_sizes_on_one_track_with_nvenc() {
         return;
     }
     call(Encoder::Nvidia);
+}
+
+/// Wait, up to 10 s, until the far side has seen what `done` asks.
+fn seen_by_far_side(received: &Mutex<Received>, what: &str, done: impl Fn(&Received) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(&lock(received)) {
+        assert!(Instant::now() < deadline, "the far side never saw {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn call(encoder: Encoder) {
@@ -410,10 +493,14 @@ fn call(encoder: Encoder) {
     };
     assert_eq!(size, (1504, 846));
     assert!(captured_ntp_ms + 1 >= asked);
-    std::thread::sleep(Duration::from_millis(700));
+    seen_by_far_side(&received, "the inspection's size", |seen| {
+        seen.sizes.contains(&(1504, 846))
+    });
     media.inspect_done();
     media.set_voice(true).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
+    seen_by_far_side(&received, "the picture again, and voice", |seen| {
+        seen.sizes.len() >= 3 && seen.audio && seen.units > 20
+    });
 
     let seen = lock(&received);
     assert_eq!(

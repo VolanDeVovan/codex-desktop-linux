@@ -17,6 +17,7 @@ use skydive::issue::{Issue, Kind};
 use skydive::picture::{Display, Picture};
 use skydive::server::wire::Outcome;
 use skydive::state::{DebugKind, DebugMark, Phase, Review, State};
+use skydive::takeover::Tuning;
 use skydive::ui;
 
 const USAGE: &str = "usage:
@@ -141,6 +142,7 @@ fn on_monitor(mut steps: Vec<String>) -> Result<(Setup, Vec<String>)> {
         clipboard: None,
         pace: Pace::Fast,
         sees_pointer: false,
+        user_move: Tuning::default().user_move,
     };
     Ok((setup, steps))
 }
@@ -206,7 +208,9 @@ fn play_then(setup: Setup, steps: Vec<String>, then: impl FnOnce() -> Result<()>
         let _ = tell.send(message);
     })?;
     match next(&messages, Duration::from_secs(5))? {
-        FromHands::Ready(keyboard) => println!("input: ready, {keyboard:?}"),
+        FromHands::Ready { keyboard, seat } => {
+            println!("input: ready, {keyboard:?}; the user's input is seen by {seat:?}")
+        }
         FromHands::Lost(why) => bail!("no input: {why}"),
         _ => bail!("the hands did not say they were ready"),
     }
@@ -263,6 +267,7 @@ fn check(steps: Vec<String>) -> Result<()> {
             clipboard: share.clipboard.take(),
             pace: Pace::Fast,
             sees_pointer: false,
+            user_move: Tuning::default().user_move,
         };
         // The hands block; the portal session's tasks stay on this thread.
         let (done, played) = tokio::sync::oneshot::channel();
@@ -312,6 +317,7 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
             clipboard: share.clipboard.take(),
             pace: Pace::Fast,
             sees_pointer: false,
+            user_move: Tuning::default().user_move,
         };
         let screen = skydive::media::capture::branch(
             share.pipewire.as_fd(),
@@ -433,6 +439,7 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             state.review = Some(Review {
                 action: "send the message".into(),
                 until: now + lifetime,
+                frozen: false,
             });
             state.continue_keys = Some("Ctrl+Shift+Return".into());
         }

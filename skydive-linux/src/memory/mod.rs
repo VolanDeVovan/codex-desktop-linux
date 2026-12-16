@@ -517,6 +517,9 @@ mod tests {
         // Out of order, interleaved, or not the id inside.
         assert!(conversation.update(chunk("u2", 1, a)).is_err());
         assert!(conversation.update(chunk("u2", 0, a)).unwrap().is_none());
+        // A whole edit while one is assembled is interleaved.
+        let whole = Mutation::decode(&edit("u4", 1, json!([]))).unwrap();
+        assert!(conversation.update(UpdateBody::Whole(whole)).is_err());
         assert!(conversation.update(chunk("u3", 1, b)).is_err());
         let (mut other, other_root) = super::tests::conversation("chunks-id");
         let text = edit("u9", 0, json!([])).to_string();

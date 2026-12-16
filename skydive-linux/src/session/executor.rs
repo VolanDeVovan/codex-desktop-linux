@@ -9,7 +9,14 @@
 //! - Before it runs, a command planned on a picture the screen no longer
 //!   shows is `skipped/stale_context`: there is no picture yet, the display
 //!   changed and its first new frame has not gone out (the fence), or the
-//!   user's hand came after the frame it was planned on.
+//!   user's input came after the frame it was planned on.
+//! - The [`Gate`] carries out who has the devices (`crate::takeover`).
+//!   When the user takes them, what is queued was planned before their
+//!   input and is `skipped/stale_context`; what comes while they have them
+//!   and uses what they took is held, at most `hold`, and judged by the
+//!   rule above when they give it back. Paused, every command is
+//!   `interrupted/user_input` at once, as macOS answers while its composer
+//!   has the keyboard.
 //! - A review (`confirm`) runs beside the queue: while it counts down
 //!   other commands are refused, and once it elapsed it is pending until
 //!   the model clicks or presses (or cancels it).
@@ -34,6 +41,7 @@ use crate::server::wire::{
     self, Command, Failure, Field, Interruption, Invalid, Malformed, Op, Outcome, Record,
     ReviewEnd, Safety, Skip, Update,
 };
+use crate::takeover::{Scope, Uses};
 
 /// How long the server has to look at an inspection frame.
 const INSPECTION_DEADLINE: Duration = Duration::from_secs(3);
@@ -65,6 +73,37 @@ pub enum Effect {
     Note(String),
 }
 
+/// Whether the model's commands may use the desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Open,
+    /// The user has the devices: what the scope covers waits for them to
+    /// come back.
+    Held(Scope),
+    /// Every command is answered `interrupted/user_input`.
+    Paused,
+}
+
+/// What of the desktop a command uses, as a takeover's scope sees it.
+fn uses(command: &Command) -> Uses {
+    match command {
+        Command::Move { .. }
+        | Command::Click(_)
+        | Command::Drag(_)
+        | Command::Scroll { .. }
+        | Command::Confirm { .. } => Uses::Pointer,
+        Command::Press(_) | Command::Hold(_) | Command::Text(_) => Uses::Keys,
+        Command::Sleep(_) | Command::Wait(_) => Uses::Time,
+        Command::Release
+        | Command::ConfirmCancel
+        | Command::Ink(_)
+        | Command::ClearAnnotations
+        | Command::Inspect
+        | Command::Stop
+        | Command::Hangup => Uses::Nothing,
+    }
+}
+
 /// A command waiting its turn.
 #[derive(Clone, Debug)]
 struct Queued {
@@ -72,6 +111,8 @@ struct Queued {
     command: Command,
     capture_ntp: Option<u64>,
     ready_at: Instant,
+    /// When it was ready, on the server's clock (NTP ms).
+    ready_ntp: u64,
     /// The picture it was decoded against.
     picture: Picture,
 }
@@ -114,10 +155,13 @@ pub struct Executor {
     fenced: bool,
     /// When the first frame of the current picture was captured (NTP ms).
     generation_ntp: u64,
-    /// When the user's hand last came (NTP ms).
-    user_ntp: Option<u64>,
-    /// The composer has the keyboard.
-    focused: bool,
+    /// The user's latest input (NTP ms).
+    last_input_ntp: Option<u64>,
+    gate: Gate,
+    /// Since when the gate holds what it covers.
+    held_since: Instant,
+    /// How long a command may be held.
+    hold: Duration,
     queue: VecDeque<Queued>,
     running: Option<Running>,
     review: Review,
@@ -128,15 +172,19 @@ pub struct Executor {
     held: Vec<&'static str>,
 }
 
-impl Default for Executor {
-    fn default() -> Self {
+impl Executor {
+    /// `hold`: how long a command may wait for the user to give the
+    /// devices back.
+    pub fn new(hold: Duration) -> Self {
         Self {
             next_batch: 1,
             picture: None,
             fenced: false,
             generation_ntp: 0,
-            user_ntp: None,
-            focused: false,
+            last_input_ntp: None,
+            gate: Gate::Open,
+            held_since: Instant::now(),
+            hold,
             queue: VecDeque::new(),
             running: None,
             review: Review::None,
@@ -169,6 +217,14 @@ impl Executor {
             || self.inspection.is_some()
     }
 
+    /// The command the devices are carrying out: an action or a review.
+    pub fn running(&self) -> Option<&str> {
+        self.running
+            .as_ref()
+            .map(|running| running.id.as_str())
+            .or_else(|| self.reviewing())
+    }
+
     /// The id of the review the hands count down, for the status pill.
     pub fn reviewing(&self) -> Option<&str> {
         match &self.review {
@@ -187,9 +243,26 @@ impl Executor {
 
     /// When `tick` wants to be called.
     pub fn deadline(&self) -> Option<Instant> {
-        self.inspection
+        let inspection = self
+            .inspection
             .as_ref()
-            .map(|inspection| inspection.deadline)
+            .map(|inspection| inspection.deadline);
+        let held = (self.running.is_none() && self.safety.is_none())
+            .then(|| self.queue.front())
+            .flatten()
+            .filter(|queued| self.held(queued))
+            .map(|queued| self.hold_until(queued));
+        [inspection, held].into_iter().flatten().min()
+    }
+
+    /// The gate holds this command.
+    fn held(&self, queued: &Queued) -> bool {
+        matches!(self.gate, Gate::Held(scope) if scope.covers(uses(&queued.command)))
+    }
+
+    /// Until when a held command waits.
+    fn hold_until(&self, queued: &Queued) -> Instant {
+        queued.ready_at.max(self.held_since) + self.hold
     }
 
     // --------------------------------------------------------- results
@@ -306,6 +379,8 @@ impl Executor {
                 command,
                 capture_ntp,
                 ready_at,
+                ready_ntp: clock::ntp_ms_now()
+                    .saturating_sub(ready_at.elapsed().as_millis() as u64),
                 picture,
             }),
             Err(Invalid(why)) => {
@@ -315,27 +390,52 @@ impl Executor {
         }
     }
 
-    /// Run what can run now.
+    /// Run what can run now. A held command stays at the head of the
+    /// queue, and what came after it waits behind it, unless the model
+    /// ended its turn meanwhile: then it is answered stale.
     fn pump(&mut self, ink: &mut Ink, out: &mut Vec<Effect>) {
         while self.running.is_none() && self.safety.is_none() {
-            let Some(queued) = self.queue.pop_front() else {
+            let Some(queued) = self.queue.front() else {
                 break;
             };
+            if self.held(queued) {
+                let turn_ended = self
+                    .queue
+                    .iter()
+                    .any(|queued| matches!(queued.command, Command::Stop | Command::Hangup));
+                if !turn_ended {
+                    break;
+                }
+                let id = queued.id.clone();
+                self.queue.pop_front();
+                self.skip(&id, "Skipped Skydive command: the turn ended.", ink, out);
+                continue;
+            }
+            let queued = self.queue.pop_front().expect("the head of the queue");
             self.run(queued, ink, out);
         }
     }
 
+    fn skip(&mut self, id: &str, why: &str, ink: &mut Ink, out: &mut Vec<Effect>) {
+        ink.preview_cancel(id);
+        out.push(Effect::Note(format!("{id}: {why}")));
+        self.finish(id, Outcome::Skipped(Skip::StaleContext), out);
+    }
+
     /// Whether a command was planned on a picture the screen no longer
-    /// shows.
+    /// shows, or before the user's latest input.
     fn stale(&self, queued: &Queued) -> Option<&'static str> {
         if self.fenced || Some(queued.picture) != self.picture {
             return Some("Released held input while waiting for a new display frame.");
         }
-        let capture = queued.capture_ntp?;
-        if capture < self.generation_ntp {
+        if queued
+            .capture_ntp
+            .is_some_and(|capture| capture < self.generation_ntp)
+        {
             return Some("Skipped Skydive command: stale display.");
         }
-        if self.user_ntp.is_some_and(|user| capture < user) {
+        let planned = queued.capture_ntp.unwrap_or(queued.ready_ntp);
+        if self.last_input_ntp.is_some_and(|input| planned < input) {
             return Some("Skipped Skydive command: stale input context.");
         }
         None
@@ -348,22 +448,20 @@ impl Executor {
             capture_ntp,
             ready_at,
             picture,
+            ..
         } = queued.clone();
         let ends_turn = matches!(command, Command::Stop | Command::Hangup);
         if !ends_turn {
-            if let Some(why) = self.stale(&queued) {
-                ink.preview_cancel(&id);
-                out.push(Effect::Note(format!("{id}: {why}")));
-                self.finish(&id, Outcome::Skipped(Skip::StaleContext), out);
-                return;
-            }
-            if self.focused {
+            if self.gate == Gate::Paused {
                 ink.preview_cancel(&id);
                 out.push(Effect::Note(format!(
-                    "{id}: Commands interrupted for launcher steering."
+                    "{id}: Commands interrupted while paused."
                 )));
                 self.finish(&id, Outcome::Interrupted(Interruption::UserInput), out);
                 return;
+            }
+            if let Some(why) = self.stale(&queued) {
+                return self.skip(&id, why, ink, out);
             }
         }
         // The review gate.
@@ -534,24 +632,42 @@ impl Executor {
         out
     }
 
-    /// The user's hand: commands planned before it are stale, and a
-    /// pending review is gone. (The hands cut what they were doing.)
-    pub fn user_input(&mut self, ntp_ms: u64, ink: &mut Ink) -> Vec<Effect> {
+    /// Who has the devices changed, or the user's latest input moved on.
+    /// Taken from the model, what is queued was planned before the user's
+    /// input and is answered stale (the hands cut what runs), and a
+    /// pending review is gone.
+    pub fn control(
+        &mut self,
+        gate: Gate,
+        last_input_ntp: Option<u64>,
+        ink: &mut Ink,
+    ) -> Vec<Effect> {
         let mut out = Vec::new();
-        self.user_ntp = Some(ntp_ms);
-        if self.review == Review::Pending {
-            self.review = Review::None;
+        let taken = self.gate == Gate::Open && gate != Gate::Open;
+        if gate != self.gate && matches!(gate, Gate::Held(_)) {
+            self.held_since = Instant::now();
         }
-        self.pump(ink, &mut out);
-        out
-    }
-
-    /// The composer took the keyboard or gave it back. While it has it,
-    /// every command is `interrupted/user_input` (the hands cut the
-    /// running one).
-    pub fn focus(&mut self, focused: bool, ink: &mut Ink) -> Vec<Effect> {
-        self.focused = focused;
-        let mut out = Vec::new();
+        self.gate = gate;
+        self.last_input_ntp = last_input_ntp;
+        if taken {
+            if self.review == Review::Pending {
+                self.review = Review::None;
+            }
+            if let Gate::Held(_) = gate {
+                for queued in std::mem::take(&mut self.queue) {
+                    if matches!(queued.command, Command::Stop | Command::Hangup) {
+                        self.queue.push_back(queued);
+                    } else {
+                        self.skip(
+                            &queued.id,
+                            "Skipped Skydive command: the user took over.",
+                            ink,
+                            &mut out,
+                        );
+                    }
+                }
+            }
+        }
         self.pump(ink, &mut out);
         out
     }
@@ -601,8 +717,9 @@ impl Executor {
         out
     }
 
-    /// The clock passed a deadline.
-    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+    /// The clock passed a deadline: an inspection nobody looked at, a
+    /// command held too long.
+    pub fn tick(&mut self, now: Instant, ink: &mut Ink) -> Vec<Effect> {
         let mut out = Vec::new();
         if self
             .inspection
@@ -610,6 +727,24 @@ impl Executor {
             .is_some_and(|inspection| inspection.deadline <= now)
         {
             self.end_inspection(Outcome::Failed(Failure::InspectionTimeout), &mut out);
+        }
+        while self.running.is_none() && self.safety.is_none() {
+            let Some(queued) = self
+                .queue
+                .front()
+                .filter(|queued| self.held(queued) && self.hold_until(queued) <= now)
+            else {
+                break;
+            };
+            let id = queued.id.clone();
+            self.queue.pop_front();
+            self.skip(
+                &id,
+                "Skipped Skydive command: the user kept control.",
+                ink,
+                &mut out,
+            );
+            self.pump(ink, &mut out);
         }
         out
     }
@@ -665,6 +800,8 @@ mod tests {
     use crate::picture::Display;
     use serde_json::json;
 
+    const HOLD: Duration = Duration::from_secs(4);
+
     fn picture() -> Picture {
         Picture::of(Display {
             pixels: (1920, 1080),
@@ -683,7 +820,7 @@ mod tests {
     }
 
     fn running() -> (Executor, Ink) {
-        let mut executor = Executor::default();
+        let mut executor = Executor::new(HOLD);
         let mut ink = Ink::default();
         executor.picture_sent(picture(), 1000, &mut ink);
         (executor, ink)
@@ -805,7 +942,7 @@ mod tests {
     #[test]
     fn stale_commands_are_skipped() {
         // No picture yet.
-        let mut executor = Executor::default();
+        let mut executor = Executor::new(HOLD);
         let mut ink = Ink::default();
         let out = executor
             .commands(
@@ -820,7 +957,7 @@ mod tests {
         );
         // Planned before the user's hand.
         let (mut executor, mut ink) = running();
-        executor.user_input(5000, &mut ink);
+        executor.control(Gate::Open, Some(5000), &mut ink);
         let out = executor
             .commands(
                 1,
@@ -866,7 +1003,7 @@ mod tests {
     #[test]
     fn validation_comes_before_the_stale_check() {
         let (mut executor, mut ink) = running();
-        executor.user_input(5000, &mut ink);
+        executor.control(Gate::Open, Some(5000), &mut ink);
         let out = executor
             .commands(
                 1,
@@ -1008,7 +1145,7 @@ mod tests {
                 &mut ink,
             )
             .unwrap();
-        let out = executor.tick(Instant::now() + INSPECTION_DEADLINE);
+        let out = executor.tick(Instant::now() + INSPECTION_DEADLINE, &mut ink);
         assert_eq!(
             results(&out),
             vec![result("k", "failed", Some("inspection_timeout"))]
@@ -1017,7 +1154,7 @@ mod tests {
 
     #[test]
     fn no_inspect_size_is_no_more_detail() {
-        let mut executor = Executor::default();
+        let mut executor = Executor::new(HOLD);
         let mut ink = Ink::default();
         let small = Picture::of(Display {
             pixels: (1024, 768),
@@ -1038,9 +1175,9 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_focus_interrupts_and_a_safety_check_holds() {
+    fn a_pause_interrupts_and_a_safety_check_holds() {
         let (mut executor, mut ink) = running();
-        executor.focus(true, &mut ink);
+        executor.control(Gate::Paused, None, &mut ink);
         let out = executor
             .commands(
                 1,
@@ -1052,7 +1189,7 @@ mod tests {
             results(&out),
             vec![result("a", "interrupted", Some("user_input"))]
         );
-        executor.focus(false, &mut ink);
+        executor.control(Gate::Open, None, &mut ink);
         executor.safety_started("c1".into());
         let out = executor
             .commands(
@@ -1100,5 +1237,181 @@ mod tests {
         );
         assert!(out.contains(&Effect::TurnEnded));
         assert!(!ink.is_empty());
+    }
+
+    fn mv(id: &str, capture: u64) -> Update {
+        ready(
+            id,
+            json!({"type":"computer.move","x":{"absolute":10},"y":{"absolute":10}}),
+            Some(capture),
+        )
+    }
+
+    fn type_text(id: &str, capture: u64) -> Update {
+        ready(
+            id,
+            json!({"type":"computer.text","text":"hi"}),
+            Some(capture),
+        )
+    }
+
+    const CUT: Outcome = Outcome::Interrupted(Interruption::UserInput);
+
+    #[test]
+    fn a_takeover_answers_the_queue_stale_and_holds_what_comes() {
+        let (mut executor, mut ink) = running();
+        let out = executor
+            .commands(1, vec![mv("a", 2000), mv("b", 2000)], &mut ink)
+            .unwrap();
+        assert_eq!(hands(&out)[0].0, "a");
+        // The user's hand: what is queued was planned before it.
+        let out = executor.control(Gate::Held(Scope::Pointer), Some(3000), &mut ink);
+        assert_eq!(
+            results(&out),
+            vec![result("b", "skipped", Some("stale_context"))]
+        );
+        // The hands cut what ran: the one interrupted of the takeover.
+        let out = executor.done("a", CUT, vec![], &mut ink);
+        assert_eq!(
+            results(&out),
+            vec![result("a", "interrupted", Some("user_input"))]
+        );
+        // What comes meanwhile and uses the pointer is held, and what
+        // follows it waits behind it.
+        let out = executor
+            .commands(2, vec![mv("c", 2500), type_text("d", 4000)], &mut ink)
+            .unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert!(executor.deadline().is_some());
+        // Given back: judged by when it was planned.
+        let out = executor.control(Gate::Open, Some(3500), &mut ink);
+        assert_eq!(
+            results(&out),
+            vec![result("c", "skipped", Some("stale_context"))]
+        );
+        assert_eq!(hands(&out)[0].0, "d");
+    }
+
+    #[test]
+    fn a_command_planned_after_the_users_input_runs_when_they_give_back() {
+        let (mut executor, mut ink) = running();
+        executor.control(Gate::Held(Scope::Input), Some(3000), &mut ink);
+        let out = executor.commands(1, vec![mv("a", 3200)], &mut ink).unwrap();
+        assert!(out.is_empty());
+        let out = executor.control(Gate::Open, Some(3000), &mut ink);
+        assert_eq!(hands(&out)[0].0, "a");
+    }
+
+    #[test]
+    fn the_pointer_scope_leaves_typing_alone() {
+        let (mut executor, mut ink) = running();
+        executor.control(Gate::Held(Scope::Pointer), Some(3000), &mut ink);
+        // Planned after the input: typed at once. Before it: stale.
+        let out = executor
+            .commands(1, vec![type_text("a", 3100)], &mut ink)
+            .unwrap();
+        assert_eq!(hands(&out)[0].0, "a");
+        executor.done(
+            "a",
+            Outcome::Succeeded {
+                at: Seconds(1.0),
+                review: None,
+            },
+            vec![],
+            &mut ink,
+        );
+        let out = executor
+            .commands(2, vec![type_text("b", 2900)], &mut ink)
+            .unwrap();
+        assert_eq!(
+            results(&out),
+            vec![result("b", "skipped", Some("stale_context"))]
+        );
+    }
+
+    #[test]
+    fn a_held_command_waits_at_most_the_hold() {
+        let (mut executor, mut ink) = running();
+        executor.control(Gate::Held(Scope::Input), Some(3000), &mut ink);
+        executor
+            .commands(1, vec![mv("a", 3200), mv("b", 3200)], &mut ink)
+            .unwrap();
+        let until = executor.deadline().unwrap();
+        assert!(
+            executor
+                .tick(until - Duration::from_millis(1), &mut ink)
+                .is_empty()
+        );
+        let out = executor.tick(until, &mut ink);
+        assert_eq!(
+            results(&out),
+            vec![
+                result("a", "skipped", Some("stale_context")),
+                result("b", "skipped", Some("stale_context")),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_turn_lets_nothing_wait() {
+        let (mut executor, mut ink) = running();
+        executor.control(Gate::Held(Scope::Input), Some(3000), &mut ink);
+        let out = executor
+            .commands(
+                1,
+                vec![
+                    mv("a", 3200),
+                    ready("s", json!({"type":"computer.stop"}), Some(3200)),
+                ],
+                &mut ink,
+            )
+            .unwrap();
+        assert_eq!(
+            results(&out),
+            vec![
+                result("a", "skipped", Some("stale_context")),
+                result("s", "succeeded", None),
+            ]
+        );
+        assert!(out.contains(&Effect::TurnEnded));
+        // Letting go is never held.
+        let out = executor
+            .commands(
+                2,
+                vec![ready("r", json!({"type":"computer.release"}), Some(3200))],
+                &mut ink,
+            )
+            .unwrap();
+        assert_eq!(hands(&out)[0].0, "r");
+    }
+
+    #[test]
+    fn a_takeover_drops_a_pending_review() {
+        let (mut executor, mut ink) = running();
+        executor
+            .commands(
+                1,
+                vec![ready(
+                    "r",
+                    json!({"type":"computer.confirm","at":[5,5],"ms":3000,"action":"send"}),
+                    None,
+                )],
+                &mut ink,
+            )
+            .unwrap();
+        executor.done(
+            "r",
+            Outcome::Succeeded {
+                at: Seconds(1.0),
+                review: Some(ReviewEnd::Elapsed),
+            },
+            vec![],
+            &mut ink,
+        );
+        executor.control(Gate::Held(Scope::Pointer), None, &mut ink);
+        executor.control(Gate::Open, None, &mut ink);
+        // No longer pending: a move is no longer refused.
+        let out = executor.commands(2, vec![mv("m", 3000)], &mut ink).unwrap();
+        assert_eq!(hands(&out)[0].0, "m");
     }
 }

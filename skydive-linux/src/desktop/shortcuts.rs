@@ -1,12 +1,15 @@
 //! Skydive's own global shortcuts, through the GlobalShortcuts portal where
 //! the desktop has one (KDE Plasma, GNOME 48 and later, Hyprland; niri
-//! through xdg-desktop-portal-gnome from its next release). The defaults are
-//! macOS's: Ctrl+Space opens Skydive, Ctrl+Shift+Period stops it. The
-//! desktop asks the user once and keeps them; the user may pick other keys
-//! there, or from the settings page where the portal has
-//! ConfigureShortcuts (version 2). A desktop without the portal (sway and
-//! other wlroots desktops, niri 26.04) binds the CLI instead:
-//! `codex-skydive-linux toggle`, `stop` and `continue`.
+//! through xdg-desktop-portal-gnome from its next release). Open and Stop
+//! are macOS's: Ctrl+Space opens Skydive, Ctrl+Shift+Period stops it.
+//! Pause and Continue are Linux's (`crate::takeover`): Ctrl+Shift+Comma
+//! pauses or resumes, Ctrl+Shift+Slash continues (a review now, or the
+//! model after the user took the pointer). The desktop asks the user once
+//! and keeps them; the user may pick other keys there, or from the settings
+//! page where the portal has ConfigureShortcuts (version 2). A desktop
+//! without the portal (sway and other wlroots desktops, niri 26.04) binds
+//! the CLI instead: `codex-skydive-linux toggle`, `stop`, `pause` and
+//! `continue`.
 
 use anyhow::{Context as _, Result};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
@@ -19,17 +22,26 @@ pub enum Shortcut {
     /// Open Skydive, or hide it.
     Open,
     Stop,
-    /// Let a review go on before its countdown ends (macOS: Tab).
+    /// Pause the model, or resume it.
+    Pause,
+    /// Let a review go on now (macOS: Tab), or give the model back what
+    /// the user took.
     Continue,
 }
 
 impl Shortcut {
-    const ALL: [Shortcut; 3] = [Shortcut::Open, Shortcut::Stop, Shortcut::Continue];
+    const ALL: [Shortcut; 4] = [
+        Shortcut::Open,
+        Shortcut::Stop,
+        Shortcut::Pause,
+        Shortcut::Continue,
+    ];
 
     fn id(self) -> &'static str {
         match self {
             Shortcut::Open => "open",
             Shortcut::Stop => "stop",
+            Shortcut::Pause => "pause",
             Shortcut::Continue => "continue",
         }
     }
@@ -38,19 +50,22 @@ impl Shortcut {
         match self {
             Shortcut::Open => "Open Skydive",
             Shortcut::Stop => "Stop Skydive",
-            Shortcut::Continue => "Continue a review now",
+            Shortcut::Pause => "Pause or resume Skydive",
+            Shortcut::Continue => "Continue or resume Skydive",
         }
     }
 
-    /// In the shortcuts specification's words. Continue has none: macOS
-    /// takes Tab only while a review counts down, which a desktop's
-    /// shortcuts cannot do, and Tab for good would be no Tab anywhere.
+    /// In the shortcuts specification's words: the row of Comma, Period
+    /// and Slash for pause, stop and continue. (macOS continues a review
+    /// with Tab, taken only while it counts down, which a desktop's
+    /// shortcuts cannot do.)
     fn preferred(self) -> Option<&'static str> {
-        match self {
-            Shortcut::Open => Some("CTRL+space"),
-            Shortcut::Stop => Some("CTRL+SHIFT+period"),
-            Shortcut::Continue => None,
-        }
+        Some(match self {
+            Shortcut::Open => "CTRL+space",
+            Shortcut::Stop => "CTRL+SHIFT+period",
+            Shortcut::Pause => "CTRL+SHIFT+comma",
+            Shortcut::Continue => "CTRL+SHIFT+slash",
+        })
     }
 
     fn named(id: &str) -> Option<Self> {
@@ -164,6 +179,7 @@ impl Shortcut {
         match self {
             Shortcut::Open => "launcherShortcut",
             Shortcut::Stop => "stopShortcut",
+            Shortcut::Pause => "pauseShortcut",
             Shortcut::Continue => "continueShortcut",
         }
     }
@@ -177,20 +193,22 @@ impl Shortcut {
         match self {
             Shortcut::Open => "codex-skydive-linux toggle",
             Shortcut::Stop => "codex-skydive-linux stop",
+            Shortcut::Pause => "codex-skydive-linux pause",
             Shortcut::Continue => "codex-skydive-linux continue",
         }
     }
 
-    /// What macOS binds, in words.
-    pub fn macos(self) -> &'static str {
+    /// What macOS binds, in words; Pause is Linux's own.
+    pub fn macos(self) -> Option<&'static str> {
         match self {
-            Shortcut::Open => "Control Space",
-            Shortcut::Stop => "Control Shift Period",
-            Shortcut::Continue => "Tab during a review",
+            Shortcut::Open => Some("Control Space"),
+            Shortcut::Stop => Some("Control Shift Period"),
+            Shortcut::Pause => None,
+            Shortcut::Continue => Some("Tab during a review"),
         }
     }
 
-    pub fn all() -> [Shortcut; 3] {
+    pub fn all() -> [Shortcut; 4] {
         Self::ALL
     }
 
@@ -206,9 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_shortcuts_are_macs_and_named_back() {
-        assert_eq!(Shortcut::Open.preferred(), Some("CTRL+space"));
-        assert_eq!(Shortcut::Stop.preferred(), Some("CTRL+SHIFT+period"));
+    fn presses_and_settings_name_the_shortcuts_back_and_unbound_keys_are_none() {
         for shortcut in Shortcut::ALL {
             assert_eq!(Shortcut::named(shortcut.id()), Some(shortcut));
             assert_eq!(Shortcut::of_control(shortcut.control()), Some(shortcut));

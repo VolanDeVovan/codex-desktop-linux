@@ -205,12 +205,17 @@ pub async fn exchange(credentials: &Credentials, body: &Value) -> Result<Answer,
     .map_err(network)?;
     let status = response.status().as_u16();
     let body = response.bytes().await.map_err(network)?;
+    read_answer(status, &body)
+}
+
+/// The response to an offer, by its status and body.
+fn read_answer(status: u16, body: &[u8]) -> Result<Answer, Refusal> {
     match status {
         201 => {
             if body.len() > LONGEST_ANSWER {
                 return Err(Refusal::InvalidAnswer);
             }
-            let value: Value = serde_json::from_slice(&body).map_err(|_| Refusal::InvalidAnswer)?;
+            let value: Value = serde_json::from_slice(body).map_err(|_| Refusal::InvalidAnswer)?;
             match (
                 value["session"]["id"].as_str(),
                 value["transport"]["sdp"].as_str(),
@@ -223,7 +228,7 @@ pub async fn exchange(credentials: &Credentials, body: &Value) -> Result<Answer,
             }
         }
         401 => Err(Refusal::Unauthorized),
-        403 => match server_error(status, &body) {
+        403 => match server_error(status, body) {
             refusal @ Refusal::Server {
                 class: ErrorClass::Forbidden,
                 ..
@@ -231,7 +236,7 @@ pub async fn exchange(credentials: &Credentials, body: &Value) -> Result<Answer,
             // A 403 without `forbidden` takes macOS's credentials path.
             _ => Err(Refusal::Unauthorized),
         },
-        _ => Err(server_error(status, &body)),
+        _ => Err(server_error(status, body)),
     }
 }
 
@@ -430,6 +435,46 @@ mod tests {
             server_error(502, b"<html>").to_string(),
             "Transceiver rejected the WebRTC offer (HTTP 502)"
         );
+    }
+
+    #[test]
+    fn only_a_201_with_a_session_and_an_sdp_is_an_answer() {
+        let answer = br#"{"session":{"id":"s1"},"transport":{"type":"webrtc","sdp":"v=0"}}"#;
+        assert_eq!(
+            read_answer(201, answer),
+            Ok(Answer {
+                session_id: "s1".into(),
+                sdp: "v=0".into()
+            })
+        );
+        // Another success code is not an answer, whatever its body.
+        assert_eq!(read_answer(200, answer), Err(Refusal::Status(200)));
+        assert_eq!(
+            read_answer(201, br#"{"session":{"id":"s1"}}"#),
+            Err(Refusal::InvalidAnswer)
+        );
+        assert_eq!(read_answer(201, b"nope"), Err(Refusal::InvalidAnswer));
+        // 401 renews the credentials; so does a 403 that is not
+        // `forbidden`, as on macOS. A `forbidden` 403 is no access.
+        assert_eq!(read_answer(401, b""), Err(Refusal::Unauthorized));
+        assert_eq!(
+            read_answer(403, br#"{"error":{"code":"token_expired","message":"x"}}"#),
+            Err(Refusal::Unauthorized)
+        );
+        assert!(matches!(
+            read_answer(403, br#"{"error":{"code":"forbidden","message":"No."}}"#),
+            Err(Refusal::Server {
+                status: 403,
+                class: ErrorClass::Forbidden,
+                ..
+            })
+        ));
+        // An error body too large to read is only its status.
+        let huge = format!(
+            r#"{{"error":{{"code":"x","message":"{}"}}}}"#,
+            "m".repeat(LONGEST_ERROR)
+        );
+        assert_eq!(read_answer(500, huge.as_bytes()), Err(Refusal::Status(500)));
     }
 
     #[test]

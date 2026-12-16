@@ -52,9 +52,9 @@ use gstreamer::prelude::*;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoOrientationMethod as Orientation;
 
+use super::abs_capture_time;
 use super::sei;
 use crate::desktop::Stream;
-use crate::media::abs_capture_time;
 use crate::picture::{Display, Picture};
 
 const CURSOR_PNG: &[u8] = include_bytes!("cursor.png");
@@ -319,6 +319,31 @@ fn upright(
     }
 }
 
+/// Where the stream's pointer goes: the arrow's offset in the frames made
+/// now (`drawn` wide: the picture, or an inspection), and the place in the
+/// picture's pixels (`picture` wide) that the witness is told, whatever
+/// size the frames are made at.
+fn cursor_place(
+    orientation: Orientation,
+    at: (f64, f64),
+    frame: (f64, f64),
+    drawn: u32,
+    picture: Option<u32>,
+) -> ((i32, i32), Option<(f64, f64)>) {
+    let ((x, y), (width, _)) = upright(orientation, at, frame);
+    let width = width.max(1.0);
+    let scale = drawn as f64 / width;
+    let offset = (
+        (x * scale).round() as i32 - CURSOR_TIP,
+        (y * scale).round() as i32 - CURSOR_TIP,
+    );
+    let seen = picture.map(|picture| {
+        let scale = picture as f64 / width;
+        (x * scale, y * scale)
+    });
+    (offset, seen)
+}
+
 fn frame_size(caps: &gst::CapsRef) -> Option<(f64, f64)> {
     let caps = caps.structure(0)?;
     Some((
@@ -559,14 +584,17 @@ impl Screen {
                 let sizing = lock(&sized);
                 (sizing.picture.map(|picture| picture.size), sizing.size())
             };
-            let ((x, y), (width, _)) = upright(orientation, (rect.0 as f64, rect.1 as f64), frame);
-            let width = width.max(1.0);
-            let drawn = out.0 as f64 / width;
-            overlay.set_property("offset-x", (x * drawn).round() as i32 - CURSOR_TIP);
-            overlay.set_property("offset-y", (y * drawn).round() as i32 - CURSOR_TIP);
-            if let Some(picture) = picture {
-                let scale = picture.0 as f64 / width;
-                said(Seen::Cursor(x * scale, y * scale));
+            let (offset, seen) = cursor_place(
+                orientation,
+                (rect.0 as f64, rect.1 as f64),
+                frame,
+                out.0,
+                picture.map(|picture| picture.0),
+            );
+            overlay.set_property("offset-x", offset.0);
+            overlay.set_property("offset-y", offset.1);
+            if let Some((x, y)) = seen {
+                said(Seen::Cursor(x, y));
             }
             gst::PadProbeReturn::Ok
         });
@@ -800,6 +828,31 @@ mod tests {
         assert_eq!(
             at(Orientation::Identity, (100.0, 1000.0)),
             ((100.0, 1000.0), frame)
+        );
+    }
+
+    #[test]
+    fn the_pointer_is_told_in_picture_pixels_whatever_the_frames_are_made_at() {
+        // A 2560x1440 monitor at 1.5 (niri): picture 1024 wide, an
+        // inspection's frames 1344 wide.
+        let frame = (2560.0, 1440.0);
+        let at = (1280.0, 720.0);
+        let (offset, seen) = cursor_place(Orientation::Identity, at, frame, 1024, Some(1024));
+        assert_eq!(seen, Some((512.0, 288.0)));
+        assert_eq!(offset, (512 - CURSOR_TIP, 288 - CURSOR_TIP));
+        // During an inspection the arrow is drawn on the larger frames, but
+        // the witness still gets the picture's pixels: a place scaled by the
+        // inspection would be off the hands' trail, a hand that is not there.
+        let (offset, seen) = cursor_place(Orientation::Identity, at, frame, 1344, Some(1024));
+        assert_eq!(seen, Some((512.0, 288.0)));
+        assert_eq!(offset, (672 - CURSOR_TIP, 378 - CURSOR_TIP));
+        // A monitor on its side: the frame is the panel's, the place upright.
+        let (_, seen) = cursor_place(Orientation::_90r, (0.0, 1440.0), frame, 576, Some(576));
+        assert_eq!(seen, Some((0.0, 0.0)));
+        // Before the first picture nothing is told.
+        assert_eq!(
+            cursor_place(Orientation::Identity, at, frame, 1024, None).1,
+            None
         );
     }
 

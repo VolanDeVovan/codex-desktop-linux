@@ -101,6 +101,9 @@ pub struct Settings {
     /// Developer: a panel on the overlay that lists what the model sends
     /// and what came of it.
     pub debug_overlay: bool,
+    /// Developer: the takeover mechanism's figures, as `crate::takeover::
+    /// Tuning::read` takes them (kept as written).
+    pub takeover: Value,
     /// What the desktop does with Skydive's shortcuts (not stored: the
     /// desktop keeps them).
     pub shortcuts: Desk,
@@ -128,6 +131,7 @@ impl Default for Settings {
             start_with_chatgpt: true,
             save_task_recordings: false,
             debug_overlay: false,
+            takeover: Value::Null,
             shortcuts: Desk::Absent,
         }
     }
@@ -143,6 +147,12 @@ impl Settings {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
+        Self::stored(&stored)
+    }
+
+    /// The settings `settings.json` holds; a value that is missing or
+    /// not one of the control's is the default.
+    fn stored(stored: &Value) -> Self {
         let default = Self::default();
         let flag = |key: &str, default: bool| stored[key].as_bool().unwrap_or(default);
         Self {
@@ -157,13 +167,22 @@ impl Settings {
             start_with_chatgpt: flag("start_with_chatgpt", default.start_with_chatgpt),
             save_task_recordings: flag("save_task_recordings", default.save_task_recordings),
             debug_overlay: flag("debug_overlay", default.debug_overlay),
+            takeover: stored["takeover"].clone(),
             shortcuts: Desk::Absent,
         }
     }
 
     pub fn save(&self) -> Result<()> {
         std::fs::create_dir_all(config_dir())?;
-        let value = json!({
+        let value = self.to_stored();
+        std::fs::write(Self::path(), serde_json::to_string_pretty(&value)? + "\n")?;
+        Ok(())
+    }
+
+    /// What `settings.json` holds of these settings, developer keys
+    /// included.
+    fn to_stored(&self) -> Value {
+        let mut value = json!({
             "instructions": self.instructions,
             "open_with_voice": self.open_with_voice,
             "mouse_speed": self.mouse_speed,
@@ -171,8 +190,15 @@ impl Settings {
             "save_task_recordings": self.save_task_recordings,
             "debug_overlay": self.debug_overlay,
         });
-        std::fs::write(Self::path(), serde_json::to_string_pretty(&value)? + "\n")?;
-        Ok(())
+        if !self.takeover.is_null() {
+            value["takeover"] = self.takeover.clone();
+        }
+        value
+    }
+
+    /// The figures of the takeover mechanism.
+    pub fn tuning(&self) -> crate::takeover::Tuning {
+        crate::takeover::Tuning::read(&self.takeover)
     }
 
     /// How fast the hands move.
@@ -197,10 +223,12 @@ impl Settings {
             Desk::Absent => (
                 "info",
                 shortcut.command().to_string(),
-                Some(format!(
-                    "Bind this command to a key in your desktop’s settings. Skydive on macOS uses {}.",
-                    shortcut.macos()
-                )),
+                Some(match shortcut.macos() {
+                    Some(keys) => format!(
+                        "Bind this command to a key in your desktop’s settings. Skydive on macOS uses {keys}."
+                    ),
+                    None => "Bind this command to a key in your desktop’s settings.".to_string(),
+                }),
             ),
         };
         let mut control = json!({
@@ -346,6 +374,7 @@ mod tests {
             [
                 "launcherShortcut",
                 "stopShortcut",
+                "pauseShortcut",
                 "continueShortcut",
                 "customInstructions",
                 "mouseSpeed",
@@ -392,6 +421,25 @@ mod tests {
             bound: Vec::new(),
         };
         assert_eq!(settings.sections()[0]["controls"][0]["kind"], "info");
+    }
+
+    #[test]
+    fn a_change_on_the_page_keeps_the_developer_keys() {
+        // The developer keys are written by hand into settings.json; a
+        // change of a control rewrites the file and must not drop them.
+        let written = json!({"mouse_speed": "warp", "debug_overlay": true,
+            "save_task_recordings": true, "takeover": {"hold_ms": 1500}});
+        let mut settings = Settings::stored(&written);
+        assert_eq!(settings.mouse_speed, "balanced", "an unknown speed");
+        assert!(settings.debug_overlay && settings.save_task_recordings);
+        assert_eq!(
+            settings.tuning().hold,
+            std::time::Duration::from_millis(1500)
+        );
+        settings.apply("mouseSpeed", "deliberate").unwrap();
+        let again = Settings::stored(&settings.to_stored());
+        assert_eq!(again, settings);
+        assert_eq!(again.tuning().hold, std::time::Duration::from_millis(1500));
     }
 
     #[test]

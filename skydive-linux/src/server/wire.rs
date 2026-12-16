@@ -1058,14 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn event_ids_are_uppercase_uuids() {
-        let id = event_id();
-        assert_eq!(id.len(), 36);
-        assert_eq!(id, id.to_uppercase());
-        assert_ne!(id, event_id());
-    }
-
-    #[test]
     fn commands_decode_as_macos_converts_them() {
         assert_eq!(
             decode(json!({"type":"computer.move","x":{"absolute":512},"y":{"relative":-5}})),
@@ -1159,6 +1151,47 @@ mod tests {
         assert!(refused(json!({"type":"navigate"})));
         // A wait too far ahead.
         assert!(refused(json!({"type":"computer.wait","timestamp":1300.5})));
+        // A relative offset past i32, a missing axis, an unexpected key.
+        assert!(refused(
+            json!({"type":"computer.move","x":{"relative":5_000_000_000_i64},"y":{"relative":0}})
+        ));
+        assert!(refused(json!({"type":"computer.move","x":{"absolute":1}})));
+        assert!(refused(
+            json!({"type":"computer.move","x":{"absolute":1},"y":{"absolute":1},"z":0})
+        ));
+        // Two characters, a negative or missing sleep, text that is not text.
+        assert!(refused(json!({"type":"computer.press","character":"ab"})));
+        assert!(refused(json!({"type":"computer.sleep","ms":-1})));
+        assert!(refused(json!({"type":"computer.sleep"})));
+        assert!(refused(json!({"type":"computer.text","text":["a"]})));
+    }
+
+    #[test]
+    fn the_last_pixel_and_a_key_beside_a_character_are_taken() {
+        // Absolute coordinates are picture pixels: the last row and column
+        // are inside it.
+        assert_eq!(
+            decode(json!({"type":"computer.move","x":{"absolute":1023},"y":{"absolute":575}})),
+            Ok(Command::Move {
+                x: Axis::Absolute(1023),
+                y: Axis::Absolute(575)
+            })
+        );
+        // `key` wins over `character`, as macOS's converter reads them.
+        assert_eq!(
+            decode(json!({"type":"computer.press","key":"tab","character":"x"})),
+            Ok(Command::Press(Keysym::Tab))
+        );
+        // A wait right at the limit ahead of now is still a wait.
+        assert_eq!(
+            decode(json!({"type":"computer.wait","timestamp":1300.0})),
+            Ok(Command::Wait(Seconds(1300.0)))
+        );
+        // No button is the left one.
+        assert_eq!(
+            decode(json!({"type":"computer.drag"})),
+            Ok(Command::Drag(Button::Left))
+        );
     }
 
     #[test]
@@ -1438,22 +1471,119 @@ mod tests {
     }
 
     #[test]
-    fn outbound_shapes() {
-        assert_eq!(AUDIO_CLEAR, r#"{"type":"audio_clear"}"#);
+    fn outbound_events_are_macos_shapes() {
+        // Event ids are fresh uppercase UUIDs, as `UUID().uuidString`.
+        let id = event_id();
+        assert_eq!((id.len(), id.to_uppercase()), (36, id.clone()));
+        assert_ne!(id, event_id());
+        // A typed request is watched by its event id until `input.accepted`
+        // names it: with a submission, the submission's id.
         let (id, text) = text_input("hi", None);
         assert_eq!(text["event_id"], json!(id));
         assert!(text.get("submission_id").is_none());
         let (id, text) = text_input("hi", Some("SUB"));
         assert_eq!(
-            (id.as_str(), &text["submission_id"]),
-            ("SUB", &json!("SUB"))
+            (id.as_str(), &text["event_id"], &text["submission_id"]),
+            ("SUB", &json!("SUB"), &json!("SUB"))
         );
-        let error = client_error(Some("cmd"), Some(INVALID_COMMAND));
+        // `client.error` is stamped on the NTP clock and keeps its fields
+        // within macOS's lengths.
+        let error = client_error(Some(&"c".repeat(200)), Some(INVALID_COMMAND));
         assert_eq!(error["code"], "command_failed");
+        assert_eq!(error["command_id"].as_str().unwrap().len(), 128);
         assert!(error["observed_at_ntp_ms"].as_u64().unwrap() > 3_900_000_000_000);
+        let answer = tool_not_declared("call");
         assert_eq!(
-            tool_not_declared("call")["output"],
-            "Tool not declared by Skydive."
+            (&answer["call_id"], &answer["status"]),
+            (&json!("call"), &json!("failed"))
         );
+    }
+
+    #[test]
+    fn every_server_event_decodes_to_what_the_session_acts_on() {
+        let cases = [
+            (
+                r#"{"type":"session.closed","reason":"expired"}"#,
+                Incoming::Closed(CloseReason::Expired),
+            ),
+            (
+                r#"{"type":"computer.label.updated","label_id":"l","title":null}"#,
+                Incoming::Label {
+                    label_id: "l".into(),
+                    title: None,
+                },
+            ),
+            (
+                r#"{"type":"computer.safety.started","check_id":"c"}"#,
+                Incoming::SafetyStarted {
+                    check_id: "c".into(),
+                },
+            ),
+            (
+                // The explanation is read leniently, as macOS reads it.
+                r#"{"type":"computer.safety.finished","check_id":"c","outcome":"blocked","explanation":7}"#,
+                Incoming::SafetyFinished {
+                    check_id: "c".into(),
+                    outcome: Safety::Blocked,
+                    explanation: None,
+                },
+            ),
+            (
+                r#"{"type":"tool.call","call_id":"t"}"#,
+                Incoming::ToolCall {
+                    call_id: "t".into(),
+                },
+            ),
+            (
+                r#"{"type":"input.accepted","delivery":"inference_transport","client_event_id":"E"}"#,
+                Incoming::Accepted {
+                    client_event_id: "E".into(),
+                    submission_id: None,
+                },
+            ),
+            (
+                r#"{"type":"error","client_event_id":"E","error":{"code":"model_busy","message":"Busy.","type":"service_unavailable_error"}}"#,
+                Incoming::Error {
+                    code: "model_busy".into(),
+                    message: "Busy.".into(),
+                    kind: Some("service_unavailable_error".into()),
+                    client_event_id: Some("E".into()),
+                },
+            ),
+            (
+                r#"{"type":"computer.inspect.started","input_video_capture_ntp_ms":4006342677998}"#,
+                Incoming::InspectStarted {
+                    capture_ntp_ms: 4006342677998,
+                },
+            ),
+            (
+                r#"{"type":"memory.attachment.unavailable","transfer_id":"t","attachment_id":"a"}"#,
+                Incoming::AttachmentUnavailable {
+                    transfer_id: "t".into(),
+                    attachment_id: "a".into(),
+                },
+            ),
+            // Anything new is ignored, not a protocol error.
+            (
+                r#"{"type":"response.audio.delta","delta":"AAAA"}"#,
+                Incoming::Ignored("response.audio.delta".into()),
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(Incoming::decode(text), Ok(expected), "{text}");
+        }
+        // A known type with a field macOS cannot read ends the session.
+        for bad in [
+            r#"{"type":"session.closed","reason":"bored"}"#,
+            r#"{"type":"computer.safety.finished","check_id":"c","outcome":"maybe"}"#,
+            r#"{"type":"error","error":{"code":"x"}}"#,
+            r#"{"type":"computer.inspect.started","input_video_capture_ntp_ms":-1}"#,
+            r#"{"type":"computer.commands","batch_seq":1,"updates":[{"op":"ready","command_id":"a","command":"computer.stop"}]}"#,
+            r#"{"type":"computer.commands","batch_seq":1,"updates":[{"op":"shout","command_id":"a"}]}"#,
+            r#"{"type":"computer.commands","batch_seq":1,"updates":[{"op":"cancelled"}]}"#,
+            r#"{"no":"type"}"#,
+        ] {
+            assert!(Incoming::decode(bad).is_err(), "{bad}");
+        }
     }
 }

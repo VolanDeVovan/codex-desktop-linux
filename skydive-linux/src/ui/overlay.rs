@@ -17,7 +17,7 @@ use super::views::{DIM, TEXT, with_alpha};
 use super::{Act, Shown, UiAction};
 use crate::ink::canvas::{Label, Mark, Nib, Stroke};
 use crate::ink::{self, Lasso};
-use crate::state::{DebugKind, DebugLine, DebugMark, DebugPanel};
+use crate::state::{DebugKind, DebugLine, DebugMark, DebugPanel, Halo};
 
 /// How long the pointer's halo stays after the model rests, and how long
 /// it takes to go.
@@ -301,27 +301,87 @@ impl Render for Overlay {
         // clicks. Both move by the clock, and only then are frames asked
         // for.
         if let Some((position, since)) = overlay.pointer {
-            let rested = since.elapsed().as_secs_f32() - HALO_STAYS;
-            let alpha = if overlay.working {
-                1.0
-            } else {
-                (1.0 - rested / HALO_FADES).clamp(0.0, 1.0)
-            };
-            moving |= !overlay.working && rested < HALO_FADES;
             let center = at(position);
-            if alpha > 0.0 {
-                let radius = 15.0;
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(center.x - px(radius))
-                        .top(center.y - px(radius))
-                        .size(px(radius * 2.0))
-                        .rounded_full()
-                        .bg(with_alpha(0x4f9dff38, alpha))
-                        .border_2()
-                        .border_color(with_alpha(0x8cc0ffd8, alpha)),
-                );
+            let ring = |radius: f32| {
+                div()
+                    .absolute()
+                    .left(center.x - px(radius))
+                    .top(center.y - px(radius))
+                    .size(px(radius * 2.0))
+                    .rounded_full()
+            };
+            let radius = 15.0;
+            match overlay.halo {
+                Halo::Acting => {
+                    root = root.child(
+                        ring(radius)
+                            .bg(rgba(0x4f9dff38))
+                            .border_2()
+                            .border_color(rgba(0x8cc0ffd8)),
+                    );
+                }
+                Halo::Dim => {
+                    root = root.child(
+                        ring(radius)
+                            .bg(rgba(0x4f9dff14))
+                            .border_2()
+                            .border_color(rgba(0x8cc0ff60)),
+                    );
+                }
+                // Hollow and grey where the model stopped, turning blue as
+                // control returns.
+                Halo::Ghost(back) => {
+                    let back = back.clamp(0.0, 1.0);
+                    let mix = |grey: u32, blue: u32| {
+                        let channel = |shift: u32| {
+                            let g = (grey >> shift & 0xff) as f32;
+                            let b = (blue >> shift & 0xff) as f32;
+                            ((g + (b - g) * back) as u32) << shift
+                        };
+                        channel(24) | channel(16) | channel(8) | 0xd0
+                    };
+                    moving |= back > 0.0 && back < 1.0;
+                    root = root.child(
+                        ring(radius)
+                            .border_2()
+                            .border_color(rgba(mix(0xb4b9c800, 0x8cc0ff00))),
+                    );
+                }
+                // Grey, with a pause mark.
+                Halo::Paused => {
+                    let bar = || {
+                        div()
+                            .w(px(3.))
+                            .h(px(10.))
+                            .rounded(px(1.))
+                            .bg(rgba(0xd8dce6d0))
+                    };
+                    root = root.child(
+                        ring(radius)
+                            .bg(rgba(0x9aa0b030))
+                            .border_2()
+                            .border_color(rgba(0xb4b9c8c0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(3.))
+                            .child(bar())
+                            .child(bar()),
+                    );
+                }
+                Halo::Rest => {
+                    let rested = since.elapsed().as_secs_f32() - HALO_STAYS;
+                    let alpha = (1.0 - rested / HALO_FADES).clamp(0.0, 1.0);
+                    moving |= rested < HALO_FADES;
+                    if alpha > 0.0 {
+                        root = root.child(
+                            ring(radius)
+                                .bg(with_alpha(0x4f9dff38, alpha))
+                                .border_2()
+                                .border_color(with_alpha(0x8cc0ffd8, alpha)),
+                        );
+                    }
+                }
             }
             if let Some(t) = overlay
                 .clicked

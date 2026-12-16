@@ -65,19 +65,14 @@ pub fn unix_ns_now() -> u64 {
         .map_or(0, |since| since.as_nanos() as u64)
 }
 
+/// The wall time (NTP ms) an instant was, by today's distance between the
+/// two clocks.
+pub fn ntp_ms_of_instant(instant: Instant) -> u64 {
+    ntp_ms_now().saturating_sub(instant.elapsed().as_millis() as u64)
+}
+
 pub fn ntp_ms_of_unix_ms(unix_ms: u64) -> u64 {
     unix_ms + NTP_UNIX_OFFSET_S * 1000
-}
-
-pub fn unix_ms_of_ntp_ms(ntp_ms: u64) -> u64 {
-    ntp_ms.saturating_sub(NTP_UNIX_OFFSET_S * 1000)
-}
-
-/// The instant a wall time (Unix ms) was, by today's distance between the
-/// two clocks; None for a time in the future.
-pub fn instant_of_unix_ms(unix_ms: u64) -> Option<Instant> {
-    let ago = unix_ms_now().checked_sub(unix_ms)?;
-    Instant::now().checked_sub(Duration::from_millis(ago))
 }
 
 #[cfg(test)]
@@ -85,20 +80,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_clock_counts_seconds_from_the_start() {
+    fn a_point_of_the_session_clock_is_an_instant_and_back() {
+        // `computer.wait` sleeps until `Seconds(t).instant()`; a result's
+        // timestamp is `Seconds::of(start)`. The two must agree.
         start();
-        let a = Seconds::now();
-        std::thread::sleep(Duration::from_millis(20));
-        let b = Seconds::now();
-        assert!(b.0 - a.0 >= 0.019, "{a:?} {b:?}");
-        assert!((Seconds::of(b.instant()).0 - b.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn ntp_and_unix_milliseconds() {
-        assert_eq!(ntp_ms_of_unix_ms(0), 2_208_988_800_000);
-        assert_eq!(unix_ms_of_ntp_ms(2_208_988_800_123), 123);
-        assert_eq!(unix_ms_of_ntp_ms(5), 0);
-        assert!(instant_of_unix_ms(unix_ms_now() + 60_000).is_none());
+        let at = Seconds::of(Instant::now()).0 + 2.5;
+        assert!((Seconds::of(Seconds(at).instant()).0 - at).abs() < 1e-6);
+        // A point before the origin is the origin, not a panic.
+        assert_eq!(Seconds(-3.0).instant(), Seconds(0.0).instant());
+        assert_eq!(
+            Seconds::of(origin() - Duration::from_millis(5).min(origin().elapsed())),
+            Seconds(0.0)
+        );
     }
 }

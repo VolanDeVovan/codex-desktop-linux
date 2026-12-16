@@ -14,11 +14,17 @@ use crate::ink::{Ink, Scene};
 use crate::input::KeyboardState;
 use crate::issue::{self, Issue};
 use crate::session::link::LinkLine;
+use crate::takeover::Control;
 
 /// How long a notice stays on the status pill.
 const NOTICE: Duration = Duration::from_secs(6);
 /// How many requests the composer recalls.
 pub const HISTORY_KEPT: usize = 50;
+/// A suspicion dims the halo once it lasted this long: shorter ones are
+/// not worth a flicker.
+const DIM_AFTER: Duration = Duration::from_millis(150);
+/// How often the bar of returning control moves.
+const BAR_STEP: Duration = Duration::from_millis(100);
 /// How many lines the debug log keeps, and how many of them the panel shows.
 const DEBUG_KEPT: usize = 200;
 const DEBUG_SHOWN: usize = 18;
@@ -48,6 +54,8 @@ pub struct Review {
     /// The model's name for what the click does.
     pub action: String,
     pub until: Instant,
+    /// The user's hand came: the countdown waits for their decision.
+    pub frozen: bool,
 }
 
 /// What the user can wave away.
@@ -68,6 +76,15 @@ pub enum Button {
     /// Where the overlay takes no clicks (GNOME) and the drawings' × with
     /// it, the drawings go from here.
     EraseDrawings,
+    /// The model waits until Resume.
+    Pause,
+    /// The user's control ends now, or a pause does.
+    Resume,
+    /// What the user took becomes a pause.
+    KeepControl,
+    /// The review goes on now.
+    ContinueReview,
+    CancelReview,
 }
 
 impl Button {
@@ -78,6 +95,11 @@ impl Button {
             Button::Mute => "Mute",
             Button::Unmute => "Unmute microphone",
             Button::EraseDrawings => "Erase drawings",
+            Button::Pause => "Pause",
+            Button::Resume => "Resume",
+            Button::KeepControl => "Keep control",
+            Button::ContinueReview => "Continue now",
+            Button::CancelReview => "Cancel",
         }
     }
 }
@@ -222,6 +244,8 @@ pub struct State {
     pub notice: Option<(String, Instant)>,
     pub safety_check: bool,
     pub review: Option<Review>,
+    /// Who has the pointer and the keyboard.
+    pub control: Control,
     /// The model's ink; it outlives the session until cleared.
     pub ink: Ink,
     /// Where the model's pointer is going, in display points, and since
@@ -245,11 +269,11 @@ pub struct State {
     pub link: Vec<LinkLine>,
     /// What the model's keyboard holds and last told the compositor.
     pub keys: Option<KeyboardState>,
-    /// The desktop is locked: the hands take nothing.
+    /// The desktop is locked: the model is paused.
     pub locked: bool,
     /// The composer's recall, oldest first.
     pub history: Vec<String>,
-    /// The keys bound to continuing a review, in words.
+    /// The keys bound to continuing, in words.
     pub continue_keys: Option<String>,
     /// The connection is too slow for the model to keep up, and whether
     /// the user waved that away for this session.
@@ -276,6 +300,7 @@ impl Default for State {
             notice: None,
             safety_check: false,
             review: None,
+            control: Control::Model,
             ink: Ink::default(),
             pointer: None,
             user_pointer: None,
@@ -327,8 +352,27 @@ pub struct StatusLine {
     /// More words under the line: the pill becomes a card.
     pub detail: Option<String>,
     pub buttons: Vec<Button>,
-    /// A stop button: the blossom has none of its own.
+    /// A stop button: while the model works, and in voice, whose blossom
+    /// has none of its own.
     pub stop: bool,
+    /// What is left of a wait, from 1 to 0: a bar along the pill.
+    pub bar: Option<f32>,
+}
+
+/// The ring at the model's pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Halo {
+    /// The model works.
+    Acting,
+    /// A suspicion is being judged: the hands hold still.
+    Dim,
+    /// The user has the devices: a hollow ring where the model stopped,
+    /// refilling (0 to 1) as control returns.
+    Ghost(f32),
+    /// The model waits to be told to go on.
+    Paused,
+    /// The model rests: the ring fades.
+    Rest,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -343,8 +387,7 @@ pub struct Overlay {
     /// its ×.
     pub user_pointer: Option<(f32, f32)>,
     pub clicked: Option<Instant>,
-    /// The halo stays while the model works and fades when it rests.
-    pub working: bool,
+    pub halo: Halo,
     /// Drawings have their × (layer-shell surfaces, the model at rest).
     pub erasable: bool,
     /// The debug panel, when it is on.
@@ -406,6 +449,7 @@ impl State {
             detail: None,
             buttons: Vec::new(),
             stop: false,
+            bar: None,
         };
         if let Some(reason) = self.unsupported {
             return self.open.then(|| plain(reason));
@@ -422,10 +466,16 @@ impl State {
                     .chain([Button::Dismiss(Dismiss::Issue)])
                     .collect(),
                 stop: false,
+                bar: None,
             })
         } else {
             self.what(now)
         };
+        if let Some(line) = &mut line
+            && self.phase == Phase::Working
+        {
+            line.stop = true;
+        }
         if self.voice && self.live() {
             let line = line.get_or_insert_with(|| plain("Listening"));
             line.stop = true;
@@ -447,29 +497,60 @@ impl State {
     }
 
     fn what(&self, now: Instant) -> Option<StatusLine> {
-        let line = |text: &str, button: Option<Button>| {
+        let with = |text: &str, buttons: &[Button]| {
             Some(StatusLine {
                 text: text.to_string(),
                 detail: None,
-                buttons: button.into_iter().collect(),
+                buttons: buttons.to_vec(),
                 stop: false,
+                bar: None,
             })
         };
+        let line = |text: &str, button: Option<Button>| with(text, button.as_slice());
         if let Some(review) = &self.review {
-            let left = review.until.saturating_duration_since(now);
-            let mut text = format!(
-                "{} · {:.0} s",
-                if review.action.is_empty() {
-                    "continue"
-                } else {
-                    &review.action
-                },
-                left.as_secs_f32().ceil()
-            );
+            let action = if review.action.is_empty() {
+                "continue"
+            } else {
+                &review.action
+            };
+            let mut text = if review.frozen {
+                format!("{action} · waiting for you")
+            } else {
+                let left = review.until.saturating_duration_since(now);
+                format!("{action} · {:.0} s", left.as_secs_f32().ceil())
+            };
             if let Some(keys) = &self.continue_keys {
                 text.push_str(&format!(" · {keys} continues"));
             }
-            return line(&text, None);
+            return with(&text, &[Button::ContinueReview, Button::CancelReview]);
+        }
+        // Who has the devices matters while the model works; a pause the
+        // user asked for, and the lock, always.
+        let working = self.phase == Phase::Working;
+        match self.control {
+            Control::User { .. } if working => {
+                return with("You have control", &[Button::Resume, Button::KeepControl]);
+            }
+            Control::Returning { last, until, .. } if working => {
+                let whole = until.saturating_duration_since(last).as_secs_f32();
+                let left = until.saturating_duration_since(now).as_secs_f32();
+                let mut line = with(
+                    "You have control · resuming",
+                    &[Button::Resume, Button::KeepControl],
+                );
+                if let Some(line) = &mut line {
+                    line.bar = Some(if whole > 0.0 { left / whole } else { 0.0 });
+                }
+                return line;
+            }
+            Control::Paused(pause) if self.live() && pause.locked => {
+                return line("Paused while the screen is locked", None);
+            }
+            Control::Paused(pause) if self.live() && pause.resumable() => {
+                return line("Paused", Some(Button::Resume));
+            }
+            Control::Paused(_) if working => return line("Paused while you type", None),
+            _ => {}
         }
         if let Some((text, until)) = &self.notice
             && now < *until
@@ -495,8 +576,8 @@ impl State {
             Phase::Starting(Step::Permission) => line("Choose a screen to share", None),
             Phase::Starting(Step::Connecting) if self.voice => line("Starting voice…", None),
             Phase::Starting(Step::Connecting) => line("Connecting", None),
-            Phase::Working if !self.title.is_empty() => line(&self.title, None),
-            Phase::Working => line("Working", None),
+            Phase::Working if !self.title.is_empty() => line(&self.title, Some(Button::Pause)),
+            Phase::Working => line("Working", Some(Button::Pause)),
             Phase::Ready if self.voice => line("Listening", None),
             Phase::Ready if !self.title.is_empty() => line(&self.title, None),
             _ => None,
@@ -504,19 +585,45 @@ impl State {
     }
 
     /// When the picture changes by the clock alone: a notice goes, a
-    /// review's countdown moves on.
+    /// review's countdown moves on, a suspicion dims the halo, the bar of
+    /// returning control empties.
     pub fn next_change(&self, now: Instant) -> Option<Instant> {
-        let review = self.review.as_ref().map(|review| {
-            let left = review.until.saturating_duration_since(now);
-            // The next whole second of what is left.
-            now + Duration::from_nanos(left.subsec_nanos() as u64) + Duration::from_millis(1)
-        });
+        let review = self
+            .review
+            .as_ref()
+            .filter(|review| !review.frozen)
+            .map(|review| {
+                let left = review.until.saturating_duration_since(now);
+                // The next whole second of what is left.
+                now + Duration::from_nanos(left.subsec_nanos() as u64) + Duration::from_millis(1)
+            });
         let notice = self
             .notice
             .as_ref()
             .map(|(_, until)| *until)
             .filter(|until| *until > now);
-        [review, notice].into_iter().flatten().min()
+        let control = match self.control {
+            Control::Suspect { since } => Some(since + DIM_AFTER).filter(|at| *at > now),
+            Control::Returning { until, .. } => Some((now + BAR_STEP).min(until)),
+            _ => None,
+        };
+        [review, notice, control].into_iter().flatten().min()
+    }
+
+    /// The ring at the model's pointer.
+    fn halo(&self, now: Instant) -> Halo {
+        match self.control {
+            Control::Suspect { since } if now.duration_since(since) >= DIM_AFTER => Halo::Dim,
+            Control::User { .. } => Halo::Ghost(0.0),
+            Control::Returning { last, until, .. } => {
+                let whole = until.saturating_duration_since(last).as_secs_f32();
+                let gone = now.saturating_duration_since(last).as_secs_f32();
+                Halo::Ghost(if whole > 0.0 { gone / whole } else { 1.0 })
+            }
+            Control::Paused(_) if self.phase == Phase::Working => Halo::Paused,
+            _ if self.phase == Phase::Working => Halo::Acting,
+            _ => Halo::Rest,
+        }
     }
 
     pub fn snapshot(&self, now: Instant) -> Snapshot {
@@ -549,6 +656,7 @@ impl State {
             lines: self.log.shown(),
         });
         let working = self.phase == Phase::Working;
+        let halo = self.halo(now);
         let overlay =
             (self.live() || !self.ink.is_empty() || self.pointer.is_some() || debug.is_some())
                 .then(|| Overlay {
@@ -557,7 +665,7 @@ impl State {
                     pointer: self.pointer,
                     user_pointer: self.user_pointer,
                     clicked: self.clicked,
-                    working,
+                    halo,
                     erasable: matches!(self.surfaces, Some(Surfaces::LayerShell { .. }))
                         && !working,
                     debug,
@@ -610,10 +718,19 @@ mod tests {
         state.review = Some(Review {
             action: "discard document".into(),
             until: now + Duration::from_millis(4200),
+            frozen: false,
         });
         assert_eq!(state.status(now).as_deref(), Some("discard document · 5 s"));
         let next = state.next_change(now).unwrap();
         assert!(next > now + Duration::from_millis(199) && next < now + Duration::from_millis(210));
+        state.review.as_mut().unwrap().frozen = true;
+        let line = state.line(now).unwrap();
+        assert_eq!(line.text, "discard document · waiting for you");
+        assert_eq!(
+            line.buttons,
+            vec![Button::ContinueReview, Button::CancelReview]
+        );
+        assert!(line.stop);
         state.fail(Issue::new(Kind::Disconnected).detail("The Transceiver data channel closed."));
         let line = state.line(now).unwrap();
         assert_eq!(line.text, "Connection lost");
@@ -711,5 +828,77 @@ mod tests {
             state.snapshot(now).composer.unwrap().kind,
             ComposerKind::Blossom
         );
+    }
+
+    #[test]
+    fn the_pill_says_who_has_control() {
+        use crate::takeover::Pause;
+        let now = Instant::now();
+        let mut state = State {
+            phase: Phase::Working,
+            ..State::default()
+        };
+        let line = state.line(now).unwrap();
+        assert_eq!(line.buttons, vec![Button::Pause]);
+        assert!(line.stop);
+        assert_eq!(state.halo(now), Halo::Acting);
+        // A suspicion changes nothing at first, then dims the ring.
+        state.control = Control::Suspect { since: now };
+        assert_eq!(state.status(now).as_deref(), Some("Working"));
+        assert_eq!(state.halo(now), Halo::Acting);
+        assert_eq!(state.next_change(now), Some(now + DIM_AFTER));
+        assert_eq!(state.halo(now + DIM_AFTER), Halo::Dim);
+        state.control = Control::User {
+            scope: crate::takeover::Scope::Input,
+            since: now,
+            last: now,
+        };
+        let line = state.line(now).unwrap();
+        assert_eq!(line.text, "You have control");
+        assert_eq!(line.buttons, vec![Button::Resume, Button::KeepControl]);
+        assert_eq!(state.halo(now), Halo::Ghost(0.0));
+        let until = now + Duration::from_millis(1000);
+        state.control = Control::Returning {
+            scope: crate::takeover::Scope::Input,
+            since: now,
+            last: now,
+            until,
+        };
+        let half = now + Duration::from_millis(500);
+        assert_eq!(state.line(half).unwrap().bar, Some(0.5));
+        assert_eq!(state.halo(half), Halo::Ghost(0.5));
+        state.control = Control::Paused(Pause {
+            asked: true,
+            ..Pause::default()
+        });
+        assert_eq!(state.line(now).unwrap().buttons, vec![Button::Resume]);
+        assert_eq!(state.halo(now), Halo::Paused);
+        state.control = Control::Paused(Pause {
+            composer: true,
+            ..Pause::default()
+        });
+        let line = state.line(now).unwrap();
+        assert_eq!(line.text, "Paused while you type");
+        // Resume does not end it: the composer giving the keyboard back does.
+        assert!(line.buttons.is_empty());
+        // The lock is said even while the model rests.
+        state.phase = Phase::Ready;
+        state.control = Control::Paused(Pause {
+            locked: true,
+            asked: true,
+            ..Pause::default()
+        });
+        assert_eq!(
+            state.status(now).as_deref(),
+            Some("Paused while the screen is locked")
+        );
+        // While the model rests, the user's hand is no news.
+        state.phase = Phase::Ready;
+        state.control = Control::User {
+            scope: crate::takeover::Scope::Input,
+            since: now,
+            last: now,
+        };
+        assert_eq!(state.status(now), None);
     }
 }

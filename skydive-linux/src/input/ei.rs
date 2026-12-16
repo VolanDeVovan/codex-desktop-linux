@@ -306,28 +306,9 @@ impl Ei {
         ))
     }
 
-    /// The region of the absolute pointer that is the shared output: the
-    /// one the portal's stream names, else the one at the output's place.
+    /// The region of the absolute pointer that is the shared output.
     fn region(&self, device: &reis::event::Device) -> Result<(f64, f64, f64, f64)> {
-        let regions = device.regions();
-        let named = self.shared.mapping_id.as_ref().and_then(|id| {
-            regions
-                .iter()
-                .find(|region| region.mapping_id.as_ref() == Some(id))
-        });
-        let logical = &self.shared.logical;
-        let placed = || {
-            regions.iter().find(|region| {
-                (
-                    region.x as f64,
-                    region.y as f64,
-                    region.width as f64,
-                    region.height as f64,
-                ) == (logical.x, logical.y, logical.width, logical.height)
-            })
-        };
-        let region = named
-            .or_else(placed)
+        let region = region_of(device.regions(), &self.shared)
             .ok_or_else(|| anyhow!("no libei region is the shared screen"))?;
         Ok((
             region.x as f64,
@@ -336,6 +317,48 @@ impl Ei {
             region.height as f64,
         ))
     }
+}
+
+/// The region of the absolute pointer that is the shared output: the one
+/// the portal's stream names, else the one at the output's place.
+fn region_of<'a>(
+    regions: &'a [reis::event::Region],
+    shared: &SharedOutput,
+) -> Option<&'a reis::event::Region> {
+    let named = shared.mapping_id.as_ref().and_then(|id| {
+        regions
+            .iter()
+            .find(|region| region.mapping_id.as_ref() == Some(id))
+    });
+    let logical = &shared.logical;
+    let placed = || {
+        regions.iter().find(|region| {
+            (
+                region.x as f64,
+                region.y as f64,
+                region.width as f64,
+                region.height as f64,
+            ) == (logical.x, logical.y, logical.width, logical.height)
+        })
+    };
+    named.or_else(placed)
+}
+
+/// A point of the shared output (its points from the top-left) as the
+/// absolute motion onto `region`, the output in the compositor's logical
+/// space: points of the output scale onto it, and the far edge is the
+/// region's last pixel.
+fn motion(
+    (left, top, width, height): (f64, f64, f64, f64),
+    shared: &SharedOutput,
+    (x, y): (f64, f64),
+) -> (f32, f32) {
+    let u = (x / shared.logical.width.max(1.0)).clamp(0.0, 1.0);
+    let v = (y / shared.logical.height.max(1.0)).clamp(0.0, 1.0);
+    (
+        (left + u * (width - 1.0).max(0.0)) as f32,
+        (top + v * (height - 1.0).max(0.0)) as f32,
+    )
 }
 
 impl Input for Ei {
@@ -363,15 +386,8 @@ impl Input for Ei {
         let (device, pointer) = self
             .find::<ei::PointerAbsolute>()
             .ok_or_else(|| anyhow!("no absolute pointer"))?;
-        let (left, top, width, height) = self.region(device)?;
-        // The region is the output in the compositor's logical space;
-        // points of the output scale onto it.
-        let u = (x / self.shared.logical.width.max(1.0)).clamp(0.0, 1.0);
-        let v = (y / self.shared.logical.height.max(1.0)).clamp(0.0, 1.0);
-        pointer.motion_absolute(
-            (left + u * (width - 1.0).max(0.0)) as f32,
-            (top + v * (height - 1.0).max(0.0)) as f32,
-        );
+        let (x, y) = motion(self.region(device)?, &self.shared, (x, y));
+        pointer.motion_absolute(x, y);
         self.frame(device)
     }
 
@@ -492,5 +508,84 @@ impl Input for Ei {
             self.placed = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::outputs::{Rect, Transform};
+    use reis::event::Region;
+
+    fn region(x: u32, y: u32, width: u32, height: u32, mapping_id: Option<&str>) -> Region {
+        Region {
+            x,
+            y,
+            width,
+            height,
+            scale: 1.0,
+            mapping_id: mapping_id.map(str::to_string),
+        }
+    }
+
+    /// sway-two's desk: a portrait monitor at the origin and a 3840x2160
+    /// one at scale 1.5 at (1080, 350).
+    fn desk(mapping_id: Option<&str>) -> SharedOutput {
+        SharedOutput {
+            name: Some("DP-3".into()),
+            logical: Rect {
+                x: 1080.0,
+                y: 350.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+            transform: Transform::Normal,
+            mapping_id: mapping_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn the_shared_region_is_the_one_the_stream_names_else_the_one_in_its_place() {
+        let regions = [
+            region(0, 0, 1080, 1920, Some("stream-1")),
+            region(1080, 350, 2560, 1440, Some("stream-2")),
+        ];
+        let found = |shared: &SharedOutput| region_of(&regions, shared).map(|region| region.x);
+        assert_eq!(found(&desk(Some("stream-2"))), Some(1080));
+        // The name wins over the place.
+        assert_eq!(found(&desk(Some("stream-1"))), Some(0));
+        // A name no region carries: the place.
+        assert_eq!(found(&desk(Some("other"))), Some(1080));
+        assert_eq!(found(&desk(None)), Some(1080));
+        // Neither: no region, rather than another monitor.
+        let moved = SharedOutput {
+            logical: Rect {
+                x: 0.0,
+                ..desk(None).logical
+            },
+            ..desk(None)
+        };
+        assert_eq!(found(&moved), None);
+    }
+
+    #[test]
+    fn a_point_of_the_output_lands_in_its_region_of_the_desk() {
+        let shared = desk(None);
+        let region = (1080.0, 350.0, 2560.0, 1440.0);
+        assert_eq!(motion(region, &shared, (0.0, 0.0)), (1080.0, 350.0));
+        assert_eq!(
+            motion(region, &shared, (2560.0, 1440.0)),
+            (1080.0 + 2559.0, 350.0 + 1439.0)
+        );
+        // Off the output: held at its edge, never on the next monitor.
+        assert_eq!(
+            motion(region, &shared, (-40.0, 5000.0)),
+            (1080.0, 350.0 + 1439.0)
+        );
+        let (x, y) = motion(region, &shared, (1280.0, 720.0));
+        assert!(
+            (x - 2359.5).abs() < 0.01 && (y - 1069.5).abs() < 0.01,
+            "{x}, {y}"
+        );
     }
 }

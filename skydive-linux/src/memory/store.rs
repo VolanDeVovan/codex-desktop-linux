@@ -891,6 +891,39 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_skips_what_the_state_holds_and_stops_at_a_gap() {
+        let root = scratch("replay");
+        let mut store = Store::open(&root, "a");
+        for (n, update) in ["u1", "u2"].iter().enumerate() {
+            let edit = mutation(update, n as i64, json!({}));
+            assert_eq!(store.apply(&edit), Applied::Committed(n as i64 + 1));
+        }
+        // The state was written whole but the journal could not be removed:
+        // its lines are in the state file already.
+        let journal = root.join("a/journal.jsonl");
+        let lines = std::fs::read(&journal).unwrap();
+        store.save().unwrap();
+        let mut journal_text = lines.clone();
+        // An edit committed after the fold follows them; then one whose
+        // base is not the state's revision, which must not apply.
+        let line = |revision: i64, edit: Mutation| {
+            let mut line =
+                serde_json::to_vec(&json!({"revision": revision, "update": edit.encode()}))
+                    .unwrap();
+            line.push(b'\n');
+            line
+        };
+        journal_text.extend(line(3, mutation("u3", 2, json!({"next_task_id": 4}))));
+        journal_text.extend(line(6, mutation("u9", 5, json!({"next_task_id": 9}))));
+        std::fs::write(&journal, journal_text).unwrap();
+        let reopened = Store::open(&root, "a");
+        assert_eq!(reopened.state.revision, 3);
+        assert_eq!(reopened.state.last_update_id.as_deref(), Some("u3"));
+        assert_eq!(reopened.state.next_task_id, 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_failed_write_keeps_the_old_state() {
         let root = scratch("readonly");
         // The store's directory is a file: nothing can be written there.

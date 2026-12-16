@@ -50,6 +50,14 @@ pub enum UiAction {
     /// Where the pills are on the shared output, in its logical pixels;
     /// None when they could not be put on that output.
     Placed(Option<Vec<Rect>>),
+    /// Resume, or Continue now: the user's control or the pause ends, the
+    /// review goes on.
+    Go,
+    Pause,
+    /// What the user took becomes a pause.
+    KeepControl,
+    /// The review card's Cancel.
+    CancelReview,
 }
 
 /// The snapshot the views draw, as an entity they observe.

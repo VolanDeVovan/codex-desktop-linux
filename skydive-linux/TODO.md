@@ -1,12 +1,11 @@
 # TODO
 
-What macOS Skydive has that this client does not, and why. Everything
-else in the audit tables (`mac-audit-2.md` Q1–Q23, U, m) is built; see
+What macOS Skydive has that this client does not, and why. See
 `DESIGN.md` for the decisions taken for Linux.
 
 ## Needs evidence first
 
-- **Usage.** `transport::usage` reads `GET /backend-api/wham/usage` in
+- **Usage.** `server::transport::usage` reads `GET /backend-api/wham/usage` in
   Codex's shape (`rate_limit.limit_reached`, `rate_limit.*.reset_at`,
   `credits.has_credits`). macOS's own usage model (`Paused at N %`, `View
   usage`, `Add credits`, `Request more`) is not recovered, and the shape has
@@ -33,6 +32,17 @@ else in the audit tables (`mac-audit-2.md` Q1–Q23, U, m) is built; see
   an attachment or asked for a page without the gzip stream, so neither
   shape has been seen on the wire. Gzip pages, edits, conflicts and resumes
   have.
+- **The takeover's figures against the live service** (`docs/takeover.md`).
+  Recordings show the server never sends a step while results of the last
+  one are out, so holding commands up to 4 s delays the model instead of
+  flooding it; a hold that long has not been seen live (the longest result
+  so far took 0.94 s). After `interrupted/user_input` the model does not
+  wait: it plans again 1 to 6 s later on a fresh picture, so a long pause
+  answers a retry every few seconds. Resume's `Continue.` has not been seen
+  to resume the same task: every typed input so far opened a new task
+  (unfinished tasks come back through `history.resume`, not typed text).
+  The stream's cursor rate the suspicion windows rest on is measured on the
+  headless KWin and GNOME stands only, not on niri or a real monitor.
 
 ## Not built, by decision
 
@@ -65,8 +75,9 @@ else in the audit tables (`mac-audit-2.md` Q1–Q23, U, m) is built; see
 - **Keep focus in Skydive.** macOS's three choices decide whether typing
   goes to Skydive while it controls apps; on Wayland the composer has the
   keyboard only while the user gives it.
-- **Tab to continue a review.** Wayland has no global key tap; the continue
-  shortcut does it (`codex-skydive-linux continue`).
+- **Tab to continue a review.** Wayland has no global key tap; the review
+  card's **Continue now** and the continue shortcut
+  (`codex-skydive-linux continue`) do it.
 
 ## Media, short of macOS
 

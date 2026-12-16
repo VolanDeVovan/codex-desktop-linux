@@ -198,5 +198,15 @@ mod tests {
         let text = context(&facts);
         assert!(text.contains("are not in the picture"));
         assert!(!text.contains("debug panel"));
+        // A route that can type only the layouts says so, and names them.
+        let layouts = Keyboard {
+            layouts: Some(vec!["German".into()]),
+            typing: Typing::Layouts,
+        };
+        facts.keyboard = &layouts;
+        assert!(
+            context(&facts)
+                .contains("Only characters of the keyboard layouts (German) can be typed")
+        );
     }
 }

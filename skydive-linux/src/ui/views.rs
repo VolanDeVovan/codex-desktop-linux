@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui::{
     Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, PathBuilder, Pixels,
     Point, Rgba, SharedString, Subscription, Task, Window, canvas, div, point, prelude::*, px,
-    rgba,
+    relative, rgba,
 };
 
 use super::{Act, Shown, UiAction};
@@ -481,6 +481,10 @@ fn pressed(button: Button) -> UiAction {
         Button::EraseDrawings => UiAction::ClearDrawings,
         Button::Mute | Button::Unmute => UiAction::ToggleMute,
         Button::Dismiss(what) => UiAction::Dismiss(what),
+        Button::Pause => UiAction::Pause,
+        Button::Resume | Button::ContinueReview => UiAction::Go,
+        Button::KeepControl => UiAction::KeepControl,
+        Button::CancelReview => UiAction::CancelReview,
     }
 }
 
@@ -536,6 +540,7 @@ impl Render for Status {
                         .child(SharedString::from(detail.clone())),
                 ),
             None => div()
+                .relative()
                 .size_full()
                 .rounded(px(STATUS_HEIGHT / 2.0))
                 .bg(glass(snapshot.blur))
@@ -548,7 +553,24 @@ impl Render for Status {
                 .gap(px(STATUS_GAP))
                 .child(title.child(SharedString::from(line.text.clone())))
                 .children(buttons)
-                .children(stop),
+                .children(stop)
+                // What is left of a wait, along the pill's foot, clear of
+                // its round ends.
+                .children(line.bar.map(|left| {
+                    div()
+                        .absolute()
+                        .bottom(px(3.))
+                        .left(px(STATUS_HEIGHT / 2.0))
+                        .right(px(STATUS_HEIGHT / 2.0))
+                        .h(px(2.))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(left.clamp(0.0, 1.0)))
+                                .rounded(px(1.))
+                                .bg(rgba(0x8cc0ffc0)),
+                        )
+                })),
         }
     }
 }

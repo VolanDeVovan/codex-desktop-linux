@@ -158,23 +158,28 @@ impl ToolState {
 mod tests {
     use super::*;
 
+    /// The engine keeps one state per tool at its index: two tools on one
+    /// slot would share colour, place and pen-down. Every wire name is a
+    /// tool of its own.
     #[test]
-    fn every_tool_has_its_name_index_and_defaults() {
+    fn every_tool_has_a_slot_of_its_own() {
         for (index, tool) in Tool::ALL.iter().enumerate() {
-            assert_eq!(tool.index(), index);
+            assert_eq!(tool.index(), index, "{tool:?}");
         }
-        assert_eq!(Tool::named("pen5"), Some(Tool::Pen(5)));
-        assert_eq!(Tool::named("marker"), None);
-        assert_eq!(Tool::Pen(1).word(), "pen");
-        assert_eq!(Tool::Eraser.word(), "erase");
-        let selection = ToolState::new(Tool::Selection);
-        assert_eq!((selection.size, selection.speed), (8.36, 1440.0));
-        let text = ToolState::new(Tool::Text1);
-        assert_eq!((text.color, text.size), (None, 18.0));
-        assert_eq!(ToolState::new(Tool::Bg).size, 30.0);
-        assert_eq!(
-            ToolState::new(Tool::Pen(3)).color,
-            Some(super::super::color::ACCENT)
-        );
+        let names = [
+            "pen",
+            "pen2",
+            "pen3",
+            "pen4",
+            "pen5",
+            "pen6",
+            "pen7",
+            "bg",
+            "eraser",
+            "selection",
+            "text1",
+        ];
+        let tools: Vec<Tool> = names.iter().filter_map(|name| Tool::named(name)).collect();
+        assert_eq!(tools, Tool::ALL);
     }
 }

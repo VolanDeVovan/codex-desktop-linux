@@ -15,8 +15,6 @@ use gstreamer_rtp::subclass::prelude::*;
 
 use crate::clock::{self, NTP_UNIX_OFFSET_S};
 
-pub use crate::clock::{ntp_ms_of_unix_ms, unix_ms_of_ntp_ms};
-
 pub const URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time";
 
 /// Caps of the reference timestamp that carries the capture time (Unix
@@ -192,9 +190,71 @@ pub fn register() -> Result<(), glib::BoolError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gstreamer_rtp::prelude::*;
+
     #[test]
     fn ntp64_of_unix_epoch() {
-        assert_eq!(super::ntp64(0), super::NTP_UNIX_OFFSET_S << 32);
-        assert_eq!(super::ntp64(500_000_000) & 0xffff_ffff, 1 << 31);
+        assert_eq!(ntp64(0), NTP_UNIX_OFFSET_S << 32);
+        assert_eq!(ntp64(500_000_000) & 0xffff_ffff, 1 << 31);
+    }
+
+    /// The payloader finds the extension by its URI and writes the frame's
+    /// capture time as the eight big-endian bytes of NTP 64-bit time; a
+    /// frame without a capture time gets no extension rather than a wrong
+    /// one.
+    #[test]
+    fn the_payloader_finds_it_and_it_writes_the_capture_time() {
+        gst::init().unwrap();
+        register().unwrap();
+        let extension = gst_rtp::RTPHeaderExtension::create_from_uri(URI)
+            .expect("the extension is found by its URI");
+        extension.set_id(9);
+        let output = gst::Buffer::new();
+        let mut data = [0u8; 8];
+
+        let mut stamped = gst::Buffer::new();
+        stamp(stamped.get_mut().unwrap(), 1_700_000_000_250_000_000);
+        let written = extension
+            .write(
+                &stamped,
+                gst_rtp::RTPHeaderExtensionFlags::ONE_BYTE,
+                &output,
+                &mut data,
+            )
+            .unwrap();
+        assert_eq!(written, 8);
+        assert_eq!(u64::from_be_bytes(data), ntp64(1_700_000_000_250_000_000));
+
+        let bare = gst::Buffer::new();
+        let written = extension
+            .write(
+                &bare,
+                gst_rtp::RTPHeaderExtensionFlags::ONE_BYTE,
+                &output,
+                &mut data,
+            )
+            .unwrap();
+        assert_eq!(written, 0);
+    }
+
+    /// A frame stamped again (the keepalive repeats the last frame of a
+    /// still screen) carries its newest capture time, not the first; the
+    /// wall-clock and session stamps do not overwrite each other.
+    #[test]
+    fn a_frame_stamped_again_carries_its_newest_time() {
+        gst::init().unwrap();
+        let mut buffer = gst::Buffer::new();
+        let frame = buffer.get_mut().unwrap();
+        stamp(frame, 1_000);
+        stamp_session(frame, 7);
+        stamp(frame, 2_000);
+        assert_eq!(captured_at(frame), Some(2_000));
+        assert_eq!(captured_session_us(frame), Some(7));
+        assert_eq!(
+            frame.iter_meta::<gst::ReferenceTimestampMeta>().count(),
+            2,
+            "one stamp of each kind"
+        );
     }
 }

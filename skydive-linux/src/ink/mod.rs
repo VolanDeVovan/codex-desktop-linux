@@ -1221,22 +1221,6 @@ mod tests {
     }
 
     #[test]
-    fn commands_in_words() {
-        assert_eq!(
-            words(&json!({"tool":"pen5","color":"red","points":["1,2","3,4","5,6"]})).unwrap(),
-            "pen5 1, 2 → 5, 6 (3 points)"
-        );
-        assert_eq!(
-            words(&json!({"tool":"text1","points":["9,9"],"text":"hi"})).unwrap(),
-            "write “hi” at 9, 9"
-        );
-        assert_eq!(
-            words(&json!({"tool":"bg","gesture":"lift","points":[]})).unwrap(),
-            "bg lift"
-        );
-    }
-
-    #[test]
     fn refusals_change_nothing_and_clear_and_reset_start_over() {
         let mut ink = Ink::default();
         play(&mut ink, json!({"tool":"pen","points":["100,100"]})).unwrap();

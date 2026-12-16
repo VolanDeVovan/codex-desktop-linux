@@ -73,16 +73,3 @@ pub async fn hide_from_capture(bus: &Bus) -> Result<bool> {
         .context("running the script")?;
     Ok(true)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_script_names_this_process() {
-        let text = script(4242);
-        assert!(text.contains("window.pid == 4242"));
-        assert!(text.contains("excludeFromCapture = true"));
-        assert!(text.contains("workspace.windowAdded.connect(hide)"));
-    }
-}

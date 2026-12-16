@@ -21,9 +21,11 @@ use crate::desktop::shortcuts::{self, Desk, Shortcut};
 use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
 use crate::issue;
 use crate::media;
+use crate::server::Backend;
 use crate::session::{Outcome, Post, Session, SessionEvent, Start};
 use crate::sockets::{self, FromChatGpt, Request, Seat};
 use crate::state::{DebugKind, Dismiss, HISTORY_KEPT, Phase, Snapshot, State};
+use crate::takeover::Control;
 use crate::ui::UiAction;
 
 /// A second Esc within this long stops the task.
@@ -359,7 +361,8 @@ impl Core {
             Event::Shortcut(shortcut) => match shortcut {
                 Shortcut::Open => self.toggle(None).await,
                 Shortcut::Stop => self.stop(StopReason::Shortcut),
-                Shortcut::Continue => self.continue_review(),
+                Shortcut::Pause => self.with_session(Session::toggle_pause),
+                Shortcut::Continue => self.with_session(Session::go),
             },
             Event::Shortcuts(desk) => {
                 self.state.continue_keys = desk.keys(Shortcut::Continue).map(str::to_string);
@@ -378,20 +381,17 @@ impl Core {
                     self.lockers.push(locker);
                 }
                 self.state.locked = !self.lockers.is_empty();
-                if let Some(session) = &mut self.session {
-                    session.set_locked(self.state.locked, &mut self.state);
-                }
             }
             Event::Quit => self.leave(),
         }
     }
 
-    /// The continue shortcut: the review under way goes on now.
-    fn continue_review(&mut self) {
-        if self.state.review.is_some()
-            && let Some(session) = &mut self.session
+    /// What the user wants of the session under way, if there is one.
+    fn with_session(&mut self, wish: fn(&mut Session, &mut State) -> Option<Outcome>) {
+        if let Some(session) = &mut self.session
+            && let Some(outcome) = wish(session, &mut self.state)
         {
-            session.continue_review();
+            self.ended(outcome);
         }
     }
 
@@ -409,8 +409,14 @@ impl Core {
     /// After every event: what follows from the new state, and telling the
     /// surfaces and ChatGPT about it.
     fn settle(&mut self) {
+        // The composer's keyboard and the lock pause the model.
         if let Some(session) = &mut self.session
             && let Some(outcome) = session.composer_focus(self.state.focused, &mut self.state)
+        {
+            self.ended(outcome);
+        }
+        if let Some(session) = &mut self.session
+            && let Some(outcome) = session.set_locked(self.state.locked, &mut self.state)
         {
             self.ended(outcome);
         }
@@ -557,7 +563,8 @@ impl Core {
             "hide" => self.hide(),
             "voice" => self.set_voice(!self.state.voice).await,
             "stop" => self.stop(StopReason::Shortcut),
-            "continue" => self.continue_review(),
+            "pause" => self.with_session(Session::toggle_pause),
+            "continue" => self.with_session(Session::go),
             "submit" => self.submit(rest).await,
             "settings" => {
                 if !self.tell_chatgpt("open-settings") {
@@ -651,6 +658,10 @@ impl Core {
                     session.placed(pills);
                 }
             }
+            UiAction::Go => self.with_session(Session::go),
+            UiAction::Pause => self.with_session(Session::pause),
+            UiAction::KeepControl => self.with_session(Session::keep_control),
+            UiAction::CancelReview => self.with_session(Session::cancel_review),
         }
     }
 
@@ -807,6 +818,8 @@ impl Core {
                 debug: self.settings.debug_overlay,
                 own_hidden: self.own_hidden,
                 dot: !std::mem::take(&mut self.default_model),
+                service: Arc::new(Backend),
+                tuning: self.settings.tuning(),
                 post,
             },
             &mut self.state,
@@ -855,6 +868,7 @@ impl Core {
         state.usage_dismissed = false;
         state.title.clear();
         state.review = None;
+        state.control = Control::Model;
         state.safety_check = false;
         state.pointer = None;
         state.user_pointer = None;

@@ -13,6 +13,8 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
+use crate::takeover::SeatWitness;
+
 /// No input for this long and the seat counts as idle.
 pub const IDLE_AFTER_MS: u32 = 150;
 
@@ -63,6 +65,15 @@ impl Idle {
             .dispatch_pending(&mut self.seat)
             .map_err(|err| anyhow!("the idle notifier stopped: {err}"))?;
         Ok(std::mem::take(&mut self.seat.resumed))
+    }
+
+    /// What the notifier can tell.
+    pub fn witness(&self) -> SeatWitness {
+        if self.level {
+            SeatWitness::Level
+        } else {
+            SeatWitness::Edge
+        }
     }
 
     /// Input is arriving now. None where that cannot be told from the

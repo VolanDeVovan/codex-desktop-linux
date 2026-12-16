@@ -22,6 +22,11 @@
 //!
 //! The model's commands go through the [`executor::Executor`]; this module
 //! carries out its effects on the devices, the pipeline and the channel.
+//!
+//! Who has the devices is the [`Arbiter`]'s to say (`crate::takeover`): the
+//! session gives it what the hands' witnesses saw, the user's controls and
+//! the clock, and carries out its word as the hands' mode and the
+//! executor's gate.
 
 pub mod debug;
 pub mod executor;
@@ -39,21 +44,23 @@ use crate::config;
 use crate::desktop::describe::{self, Facts, Keyboard};
 use crate::desktop::outputs::shared_output;
 use crate::desktop::{Bus, Plan, Rect, Refused, Route, ScreenShare, SharedOutput, survey};
-use crate::hands::{FromHands, Hands, Pace, Scope, Setup, ToHands};
+use crate::hands::{FromHands, Hands, Pace, Setup, ToHands};
 use crate::issue::{Issue, Kind};
-use crate::media::{self, capture};
+use crate::media::capture::{self, CursorImage};
+use crate::media::{self, Media, MediaEvent, NoMedia, Part};
 use crate::memory::{self, Conversation, NotRestored};
 use crate::picture::{Display, Picture};
-use crate::server::auth::{self, Credentials, Unavailable};
-use crate::server::{transport, wire};
+use crate::server::Service;
+use crate::server::auth::{Credentials, Unavailable};
+use crate::server::transport::{self, Answer, ErrorClass, Refusal, Usage};
+use crate::server::wire::{self, CloseReason, Incoming, Safety};
 use crate::state::{DebugKind, DebugMark, Phase, Review, State, Step};
-use capture::CursorImage;
-use executor::{Effect, Executor};
+use crate::takeover::{
+    Arbiter, Control, Decision, Mode, Said, SeatWitness, Tuning, Went, Why, Witnesses,
+};
+use executor::{Effect, Executor, Gate};
 use link::Link;
-use media::{Media, MediaEvent, NoMedia, Part};
 use record::Record;
-use transport::{Answer, ErrorClass, Refusal, Usage};
-use wire::{CloseReason, Incoming, Safety};
 
 const ACCOUNT_DEADLINE: Duration = Duration::from_secs(10);
 /// From the granted share to its first picture; `pipewiresrc` itself
@@ -83,6 +90,9 @@ const BEHIND: Duration = Duration::from_secs(5);
 /// How long the model is quiet, nothing of its turn left, before the
 /// status stops saying it works (voice turns end without `computer.stop`).
 const REST_AFTER: Duration = Duration::from_secs(4);
+/// What Resume says for the user when a pause cut the model's work and the
+/// model ended its turn meanwhile: the protocol has no other "go on".
+const CONTINUE: &str = "Continue.";
 
 /// Why a session ended badly: what the composer says, and the cause for
 /// the log.
@@ -182,6 +192,9 @@ pub struct Start {
     pub own_hidden: bool,
     /// Ask for the account's model (`dot_id`); off after Try Default.
     pub dot: bool,
+    pub service: Arc<dyn Service>,
+    /// The figures of the takeover mechanism.
+    pub tuning: Tuning,
     pub post: Post,
 }
 
@@ -206,6 +219,7 @@ pub struct Session {
 
     id: u64,
     post: Post,
+    service: Arc<dyn Service>,
     bus: Option<Bus>,
     stage: Stage,
     deadline: Option<Instant>,
@@ -246,6 +260,11 @@ pub struct Session {
     created: bool,
     pills: Option<Vec<Rect>>,
     executor: Executor,
+    arbiter: Arbiter,
+    /// The mode the hands were last told.
+    mode: Mode,
+    /// The user's control cut the model's work, and nothing ran since.
+    cut_work: bool,
     locked: bool,
     composer_focused: bool,
     unaccepted: Vec<Unaccepted>,
@@ -363,10 +382,11 @@ fn ends_session(code: &str, kind: Option<&str>) -> bool {
 impl Session {
     pub fn start(start: Start, state: &mut State) -> Self {
         let post = start.post.clone();
+        let credentials = start.service.credentials(false);
         let step = Task::spawn(async move {
             post(SessionEvent::Credentials {
                 renewed: false,
-                credentials: auth::credentials(false).await,
+                credentials: credentials.await,
             });
         });
         state.phase = Phase::Starting(Step::Connecting);
@@ -387,6 +407,7 @@ impl Session {
             share_watch: None,
             id: start.id,
             post: start.post,
+            service: start.service,
             bus: start.bus,
             stage: Stage::Account,
             deadline: Some(Instant::now() + ACCOUNT_DEADLINE),
@@ -419,7 +440,10 @@ impl Session {
             channel_open: false,
             created: false,
             pills: None,
-            executor: Executor::default(),
+            executor: Executor::new(start.tuning.hold),
+            arbiter: Arbiter::new(start.tuning, Witnesses::default()),
+            mode: Mode::Act,
+            cut_work: false,
             locked: false,
             composer_focused: false,
             unaccepted: Vec::new(),
@@ -457,16 +481,24 @@ impl Session {
             self.resting_at,
             self.dot_by,
             self.executor.deadline(),
+            self.arbiter.deadline(),
         ]
         .into_iter()
         .flatten()
         .min()
     }
 
+    /// The command the devices are carrying out.
+    pub fn running(&self) -> Option<&str> {
+        self.executor.running()
+    }
+
     /// For `status`.
     pub fn report(&self) -> Value {
         json!({
             "stage": format!("{:?}", self.stage),
+            "control": format!("{:?}", self.arbiter.control()),
+            "running": self.executor.running(),
             "route": self.route.map(Route::name),
             "shared": self.shared.as_ref().map(|shared| format!("{shared:?}")),
             "picture": self.executor.picture().map(|picture| json!({
@@ -506,7 +538,14 @@ impl Session {
     /// A deadline passed.
     pub fn timeout(&mut self, state: &mut State) -> Option<Outcome> {
         let now = Instant::now();
-        let effects = self.executor.tick(now);
+        if self.arbiter.deadline().is_some_and(|at| at <= now) {
+            self.arbiter.tick(now, state.phase == Phase::Working);
+            let flow = self.settle(state);
+            if !matches!(flow, Ok(false)) {
+                return self.outcome(flow);
+            }
+        }
+        let effects = self.executor.tick(now, &mut state.ink);
         let flow = self.apply(effects, state);
         if !matches!(flow, Ok(false)) {
             return self.outcome(flow);
@@ -710,31 +749,66 @@ impl Session {
         }
     }
 
-    /// The screen locked or unlocked, or the system goes to sleep: no
-    /// input may reach a lock screen.
-    pub fn set_locked(&mut self, locked: bool, state: &mut State) {
+    /// The screen locked or unlocked: no input may reach a lock screen,
+    /// and the model goes on once it is unlocked.
+    pub fn set_locked(&mut self, locked: bool, state: &mut State) -> Option<Outcome> {
         if locked == self.locked {
-            return;
+            return None;
         }
         self.locked = locked;
-        if let Some(hands) = &self.hands {
-            hands.send(ToHands::Locked(locked));
-        }
         state.log.add(
             DebugKind::Session,
             if locked {
-                "the screen locked: input stopped"
+                "the screen locked: paused"
             } else {
                 "the screen unlocked"
             },
         );
+        self.arbiter.pause(Why::Locked, locked);
+        let flow = self.settle(state);
+        self.outcome(flow)
     }
 
-    /// The review under way goes on now (the continue shortcut).
-    pub fn continue_review(&mut self) {
-        if let Some(hands) = &self.hands {
-            hands.send(ToHands::ContinueReview);
+    /// Continue (the continue shortcut or command, Resume, Continue now):
+    /// the review under way goes on, the user's control ends now, or the
+    /// pause ends. A pause that cut the model's work, after which the model
+    /// ended its turn, sends the request "Continue." for the user.
+    pub fn go(&mut self, state: &mut State) -> Option<Outcome> {
+        let went = self.arbiter.go();
+        let flow = self.settle(state);
+        if went == Went::Resumed && self.cut_work && state.phase == Phase::Ready && self.created {
+            self.submit(CONTINUE.into(), state);
         }
+        self.outcome(flow)
+    }
+
+    /// Pause until Resume.
+    pub fn pause(&mut self, state: &mut State) -> Option<Outcome> {
+        self.arbiter.pause(Why::Asked, true);
+        let flow = self.settle(state);
+        self.outcome(flow)
+    }
+
+    /// The pause shortcut and command: pause, or resume a pause.
+    pub fn toggle_pause(&mut self, state: &mut State) -> Option<Outcome> {
+        match self.arbiter.control() {
+            Control::Paused(pause) if pause.resumable() => self.go(state),
+            _ => self.pause(state),
+        }
+    }
+
+    /// Keep control: what the user took becomes a pause.
+    pub fn keep_control(&mut self, state: &mut State) -> Option<Outcome> {
+        self.arbiter.keep();
+        let flow = self.settle(state);
+        self.outcome(flow)
+    }
+
+    /// The review card's Cancel.
+    pub fn cancel_review(&mut self, state: &mut State) -> Option<Outcome> {
+        self.arbiter.cancel_review();
+        let flow = self.settle(state);
+        self.outcome(flow)
     }
 
     /// Where the surfaces put Skydive's pills on the shared output, in its
@@ -751,8 +825,8 @@ impl Session {
     }
 
     /// The composer took the keyboard or gave it back. While it has it the
-    /// model's voice is dropped, the microphone pauses, and the model's
-    /// commands are interrupted as the user's input.
+    /// model's voice is dropped, the microphone pauses, and the model is
+    /// paused, as on macOS.
     pub fn composer_focus(&mut self, focused: bool, state: &mut State) -> Option<Outcome> {
         if focused == self.composer_focused {
             return None;
@@ -760,14 +834,69 @@ impl Session {
         self.composer_focused = focused;
         if focused {
             self.audio_clear();
-            if let Some(hands) = &self.hands {
-                hands.send(ToHands::Interrupt);
-            }
         }
-        let effects = self.executor.focus(focused, &mut state.ink);
-        let flow = self.apply(effects, state);
+        self.arbiter.pause(Why::Composer, focused);
+        let flow = self.settle(state);
         self.listen(state);
         self.outcome(flow)
+    }
+
+    /// Carry out who has the devices, as the arbiter says: the hands' mode,
+    /// the executor's gate, the review, the pill.
+    fn settle(&mut self, state: &mut State) -> Flow {
+        let control = self.arbiter.control();
+        let mode = control.mode();
+        if mode != self.mode {
+            self.mode = mode;
+            if let Some(hands) = &self.hands {
+                hands.send(ToHands::Mode(mode));
+            }
+        }
+        self.tell(state);
+        state.control = control;
+        let (gate, last) = self.gate();
+        let effects = self.executor.control(gate, last, &mut state.ink);
+        self.apply(effects, state)
+    }
+
+    /// The executor's gate as the arbiter has it, and the user's last input
+    /// on the server's clock.
+    fn gate(&self) -> (Gate, Option<u64>) {
+        let gate = match self.arbiter.control() {
+            Control::Model | Control::Suspect { .. } => Gate::Open,
+            Control::User { scope, .. } | Control::Returning { scope, .. } => Gate::Held(scope),
+            Control::Paused(_) => Gate::Paused,
+        };
+        let last = self.arbiter.last_input().map(clock::ntp_ms_of_instant);
+        (gate, last)
+    }
+
+    /// What the arbiter said: the review's fate to the hands, the
+    /// transitions to the log and the recording.
+    fn tell(&mut self, state: &mut State) {
+        for said in self.arbiter.said() {
+            match said {
+                Said::Note(text) => {
+                    self.record.write("control", &json!(text));
+                    state.log.add(DebugKind::User, text);
+                }
+                Said::Review(decision) => {
+                    if let Some(hands) = &self.hands {
+                        hands.send(ToHands::Review(decision));
+                    }
+                    // A decision takes the card away: the review closes
+                    // on the user's word.
+                    match decision {
+                        Decision::Freeze => {
+                            if let Some(review) = &mut state.review {
+                                review.frozen = true;
+                            }
+                        }
+                        Decision::Continue | Decision::Cancel => state.review = None,
+                    }
+                }
+            }
+        }
     }
 
     /// The portal changed hands on the bus: its sessions are gone with it.
@@ -802,15 +931,15 @@ impl Session {
                 Effect::Send(message) => self.send(message),
                 Effect::Hands(id, action) => {
                     state.phase = Phase::Working;
+                    self.cut_work = false;
                     match &self.hands {
                         Some(hands) => hands.send(ToHands::Run(id, action)),
                         None => eprintln!("skydive: no hands for {id}"),
                     }
                 }
                 Effect::CancelReview => {
-                    if let Some(hands) = &self.hands {
-                        hands.send(ToHands::CancelReview);
-                    }
+                    self.arbiter.cancel_review();
+                    self.tell(state);
                 }
                 Effect::Inspect(size) => {
                     if let Some(media) = &self.media {
@@ -835,6 +964,14 @@ impl Session {
                 Effect::Ended(id, outcome) => {
                     if self.executor.reviewing().is_none() {
                         state.review = None;
+                    }
+                    let users = matches!(
+                        outcome,
+                        wire::Outcome::Interrupted(wire::Interruption::UserInput)
+                            | wire::Outcome::Skipped(wire::Skip::StaleContext)
+                    );
+                    if users && self.arbiter.control() != Control::Model {
+                        self.cut_work = true;
                     }
                     state
                         .log
@@ -946,16 +1083,17 @@ impl Session {
     /// `dot_id` and the usage, asked beside the permission.
     fn ask_on_the_side(&mut self, credentials: Credentials) {
         if self.dot.is_none() {
-            let (post, credentials) = (self.post.clone(), credentials.clone());
+            let (post, dot) = (
+                self.post.clone(),
+                self.service.primary_dot(credentials.clone()),
+            );
             self.side.push(Task::spawn(async move {
-                post(SessionEvent::Dot(
-                    transport::primary_dot(&credentials).await,
-                ));
+                post(SessionEvent::Dot(dot.await));
             }));
         }
-        let post = self.post.clone();
+        let (post, usage) = (self.post.clone(), self.service.usage(credentials));
         self.side.push(Task::spawn(async move {
-            post(SessionEvent::Usage(transport::usage(&credentials).await));
+            post(SessionEvent::Usage(usage.await));
         }));
     }
 
@@ -1075,12 +1213,14 @@ impl Session {
         // What the model was doing stops; nothing can be answered on the
         // dead channel.
         if let Some(hands) = &self.hands {
-            hands.send(ToHands::Interrupt);
+            hands.send(ToHands::Abort);
         }
         self.media = None;
         self.generation += 1;
         self.step = None;
-        self.executor = Executor::default();
+        self.executor = Executor::new(self.arbiter.tuning().hold);
+        let (gate, last) = self.gate();
+        self.executor.control(gate, last, &mut state.ink);
         state.review = None;
         state.safety_check = false;
         self.created = false;
@@ -1157,6 +1297,7 @@ impl Session {
                 clipboard,
                 pace: self.pace,
                 sees_pointer: self.sees_pointer,
+                user_move: self.arbiter.tuning().user_move,
             },
             move |event| post(SessionEvent::Hands(event)),
         )
@@ -1164,8 +1305,8 @@ impl Session {
         if let Some(pills) = &self.pills {
             hands.send(ToHands::Guard(pills.clone()));
         }
-        if self.locked {
-            hands.send(ToHands::Locked(true));
+        if self.mode != Mode::Act {
+            hands.send(ToHands::Mode(self.mode));
         }
         self.hands = Some(hands);
         Ok(false)
@@ -1288,11 +1429,9 @@ impl Session {
         let (Some(credentials), Some(body)) = (self.credentials.clone(), self.asked.clone()) else {
             return Err(failed(Kind::ConnectionFailed)(anyhow!("nothing to offer")));
         };
-        let post = self.post.clone();
+        let (post, answer) = (self.post.clone(), self.service.exchange(credentials, body));
         self.step = Some(Task::spawn(async move {
-            post(SessionEvent::Answer(
-                transport::exchange(&credentials, &body).await,
-            ));
+            post(SessionEvent::Answer(answer.await));
         }));
         self.enter(Stage::Exchange, None);
         Ok(false)
@@ -1308,11 +1447,11 @@ impl Session {
                 state
                     .log
                     .add(DebugKind::Session, "401: renewing the credentials");
-                let post = self.post.clone();
+                let (post, credentials) = (self.post.clone(), self.service.credentials(true));
                 self.step = Some(Task::spawn(async move {
                     post(SessionEvent::Credentials {
                         renewed: true,
-                        credentials: auth::credentials(true).await,
+                        credentials: credentials.await,
                     });
                 }));
                 return Ok(false);
@@ -1407,7 +1546,7 @@ impl Session {
             media.set_points(display.points);
         }
         if let Some(hands) = &self.hands {
-            hands.send(ToHands::Interrupt);
+            hands.send(ToHands::Abort);
         }
         let effects = self.executor.display_changed(&mut state.ink);
         self.apply(effects, state)
@@ -1542,19 +1681,44 @@ impl Session {
 
     fn hands_event(&mut self, event: FromHands, state: &mut State) -> Flow {
         match event {
-            FromHands::Ready(keyboard) if self.stage == Stage::Hands => {
+            FromHands::Ready { keyboard, seat } if self.stage == Stage::Hands => {
+                let witnesses = Witnesses {
+                    cursor: self.sees_pointer,
+                    seat,
+                };
                 state.log.add(
                     DebugKind::Session,
-                    format!("pointer and keyboard ready, typing: {:?}", keyboard.typing),
+                    format!(
+                        "pointer and keyboard ready, typing: {:?}; your hand is seen by {}",
+                        keyboard.typing,
+                        match (witnesses.cursor, seat) {
+                            (false, SeatWitness::None) => "nothing: use Pause",
+                            (true, SeatWitness::None) => "the pointer only",
+                            (false, _) => "the desktop's input report only",
+                            (true, _) => "the pointer and the desktop's input report",
+                        }
+                    ),
                 );
+                if witnesses.blind() {
+                    state.notify("Skydive cannot see your input here: use Pause");
+                }
+                self.arbiter.witnesses(witnesses);
                 self.keyboard = Some(keyboard);
                 self.enter(Stage::Offer, Some(ICE_DEADLINE));
                 return self.connect(state);
             }
-            FromHands::Ready(_) => {}
+            FromHands::Ready { .. } => {}
             FromHands::Done { id, outcome, held } => {
+                if self.executor.reviewing() == Some(id.as_str()) {
+                    self.arbiter.review_ended();
+                }
                 let effects = self.executor.done(&id, outcome, held, &mut state.ink);
                 return self.apply(effects, state);
+            }
+            FromHands::Evidence(evidence) => {
+                self.arbiter
+                    .evidence(evidence, state.phase == Phase::Working);
+                return self.settle(state);
             }
             FromHands::Learned(what) => state.log.add(DebugKind::Session, what),
             FromHands::Keys(keys) => state.keys = Some(keys),
@@ -1566,34 +1730,9 @@ impl Session {
                 state.review = Some(Review {
                     action: self.executor.review_action(&id).unwrap_or_default(),
                     until: Instant::now() + wait,
+                    frozen: false,
                 });
-            }
-            FromHands::User {
-                scope,
-                seen,
-                cut,
-                unix_ms,
-                ..
-            } => {
-                let what = match (scope, seen) {
-                    (Scope::Pointer, Some((x, y))) => {
-                        format!("you moved the pointer (seen at {x:.0}, {y:.0})")
-                    }
-                    (Scope::Pointer, None) => "you moved the pointer".to_string(),
-                    (Scope::Input, _) => "your keys or buttons".to_string(),
-                };
-                state.log.add(
-                    DebugKind::User,
-                    if cut {
-                        format!("{what}: the model's action stopped")
-                    } else {
-                        what
-                    },
-                );
-                let effects = self
-                    .executor
-                    .user_input(clock::ntp_ms_of_unix_ms(unix_ms), &mut state.ink);
-                return self.apply(effects, state);
+                self.arbiter.review_began();
             }
             FromHands::Lost(why) if self.stage == Stage::Hands => {
                 return self.hands_failed(anyhow!(why), state);
@@ -1935,7 +2074,7 @@ impl Session {
             return Ok(true);
         }
         if let Some(hands) = &self.hands {
-            hands.send(ToHands::Interrupt);
+            hands.send(ToHands::Abort);
         }
         if self.voice {
             self.audio_clear();

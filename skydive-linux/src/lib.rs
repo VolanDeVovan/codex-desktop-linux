@@ -27,5 +27,6 @@ pub mod server;
 pub mod session;
 pub mod sockets;
 pub mod state;
+pub mod takeover;
 pub mod ui;
 pub mod x11;

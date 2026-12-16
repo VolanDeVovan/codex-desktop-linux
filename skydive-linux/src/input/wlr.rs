@@ -462,6 +462,33 @@ impl Wlr {
     }
 }
 
+/// A point of the shared output (its points from the top-left) as the
+/// absolute motion of a virtual pointer bound to that output: a place and
+/// the extent it is a fraction of, in the output's own untransformed space.
+fn motion(shared: &SharedOutput, (x, y): (f64, f64)) -> (u32, u32, u32, u32) {
+    let (u, v) = to_panel(
+        shared.transform,
+        (
+            x / shared.logical.width.max(1.0),
+            y / shared.logical.height.max(1.0),
+        ),
+    );
+    // The extent is the unit of the fractions; the logical size is as
+    // fine as the picture gets.
+    let logical = (shared.logical.width as u32, shared.logical.height as u32);
+    let (width, height) = if turns(shared.transform) {
+        (logical.1, logical.0)
+    } else {
+        logical
+    };
+    let scale = |at: f64, extent: u32| {
+        (at * extent as f64)
+            .round()
+            .clamp(0.0, extent.saturating_sub(1) as f64) as u32
+    };
+    (scale(u, width), scale(v, height), width, height)
+}
+
 impl Input for Wlr {
     fn ready(&self) -> bool {
         true
@@ -475,36 +502,9 @@ impl Input for Wlr {
     }
 
     fn pointer_to(&mut self, x: f64, y: f64) -> Result<()> {
-        let (u, v) = to_panel(
-            self.shared.transform,
-            (
-                x / self.shared.logical.width.max(1.0),
-                y / self.shared.logical.height.max(1.0),
-            ),
-        );
-        // The extent is the unit of the fractions; the logical size is as
-        // fine as the picture gets.
-        let logical = (
-            self.shared.logical.width as u32,
-            self.shared.logical.height as u32,
-        );
-        let (width, height) = if turns(self.shared.transform) {
-            (logical.1, logical.0)
-        } else {
-            logical
-        };
-        let scale = |at: f64, extent: u32| {
-            (at * extent as f64)
-                .round()
-                .clamp(0.0, extent.saturating_sub(1) as f64) as u32
-        };
-        self.pointer.motion_absolute(
-            self.time(),
-            scale(u, width),
-            scale(v, height),
-            width,
-            height,
-        );
+        let (x, y, width, height) = motion(&self.shared, (x, y));
+        self.pointer
+            .motion_absolute(self.time(), x, y, width, height);
         self.pointer.frame();
         self.flush()
     }
@@ -768,3 +768,49 @@ delegate_noop!(State: ZwlrVirtualPointerV1);
 delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
 delegate_noop!(State: ZwpVirtualKeyboardV1);
 delegate_noop!(State: ZxdgOutputManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::outputs::{Rect, Transform};
+
+    fn shared(x: f64, y: f64, width: f64, height: f64, transform: Transform) -> SharedOutput {
+        SharedOutput {
+            name: Some("DP-3".into()),
+            logical: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            transform,
+            mapping_id: None,
+        }
+    }
+
+    #[test]
+    fn a_pointer_bound_to_an_offset_output_moves_in_that_outputs_own_points() {
+        // sway-two: a 3840x2160 monitor at scale 1.5, at (1080, 350) beside a
+        // portrait one. The pointer is bound to it: its place on the desk
+        // is the compositor's to add, never the helper's.
+        let desk = shared(1080.0, 350.0, 2560.0, 1440.0, Transform::Normal);
+        assert_eq!(motion(&desk, (0.0, 0.0)), (0, 0, 2560, 1440));
+        assert_eq!(motion(&desk, (1280.0, 720.0)), (1280, 720, 2560, 1440));
+        assert_eq!(motion(&desk, (853.4, 480.0)), (853, 480, 2560, 1440));
+        // The far edge is the last point of the output, not the next one's
+        // first.
+        assert_eq!(motion(&desk, (2560.0, 1440.0)), (2559, 1439, 2560, 1440));
+    }
+
+    #[test]
+    fn a_turned_output_gets_the_motion_in_its_panels_space() {
+        // A 1920x1080 panel turned a quarter: 1080x1920 points upright.
+        let turned = shared(0.0, 0.0, 1080.0, 1920.0, Transform::_90);
+        let (x, y, width, height) = motion(&turned, (100.0, 1800.0));
+        assert_eq!((width, height), (1920, 1080));
+        // Near the bottom left of what the user sees is near the panel's
+        // bottom right, which niri and wlroots turn back
+        // (`desktop::outputs::to_panel`).
+        assert_eq!((x, y), (1800, 980));
+    }
+}

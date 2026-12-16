@@ -12,68 +12,46 @@
 //! corner. The thread sits in one event loop over its command channel, its
 //! Wayland connection (the idle notifier, and the virtual devices on that
 //! route) and the libei socket. A glide or a pause is a wait in that same
-//! loop, so the connections stay served and an interruption is seen
+//! loop, so the connections stay served and a change of control is seen
 //! between steps.
 //!
-//! **The user's hand.** Two witnesses, as on macOS where the client watches
-//! the pointer and the keyboard itself:
+//! **The user's hand.** The witness reports what it sees of the user
+//! (`FromHands::Evidence`); the session's arbiter (`crate::takeover`)
+//! decides who has the devices and tells the hands a [`Mode`]:
 //!
-//! - the stream's cursor position: away from every place the hands put the
-//!   pointer, it is the user's (scope `Pointer`);
-//! - the compositor's idle notifier: input on the seat that the hands' own
-//!   does not explain (scope `Input`). Compositors differ in which virtual
-//!   input they count as activity (niri counts the virtual pointer, not the
-//!   virtual keyboard; wlroots both), so the hands learn it: the first event
-//!   of a kind on an idle seat either wakes the notifier or does not. Only
-//!   kinds that wake it can hide the user's input.
+//! - `Act`: the model's actions run.
+//! - `Freeze`: a glide stops where it is and nothing new starts; sleeps,
+//!   waits and a click's press keep their clock. On `Act` again the glide
+//!   goes on to its target.
+//! - `Off`: what runs or waits to run is cut if the scope covers it
+//!   (`interrupted/user_input`; a review `review_cancelled`), and
+//!   everything held is let go.
 //!
-//! Either is reported (`FromHands::User`), cuts short a running action the
-//! scope covers (`interrupted/user_input`; a review `review_cancelled`) and
-//! lets go of everything held. What runs after that is the executor's to
-//! judge.
+//! Evidence is posted before the `Done` of the action it came during, so
+//! the session decides on it before it sends the next action.
 
 pub mod idle;
+mod witness;
 
-use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use calloop::channel::{Channel, Event as ChannelEvent, Sender, channel};
 use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, Mode, PostAction};
+use calloop::{EventLoop, Interest, PostAction};
 use wayland_client::Connection;
 
-use crate::clock::{self, Seconds};
+use crate::clock::Seconds;
 use crate::desktop::describe::Keyboard;
 use crate::desktop::portal::Clipboard;
 use crate::desktop::{Rect, Route, SharedOutput};
 use crate::input::{self, Button, Input, KeyboardState, Keysym, failure_of, modifier_name};
 use crate::server::wire::{Failure, Interruption, Outcome, ReviewEnd};
+use crate::takeover::{Decision, Evidence, Mode, SeatWitness, Uses};
 use idle::Idle;
+use witness::{Kind, Look, Witness};
 
-/// Input that wakes the idle notifier this soon after the hands' own of a
-/// kind that wakes it is theirs.
-const ECHO_RESUME: Duration = Duration::from_millis(150);
-/// How long the seat may stay busy after the hands' last event of such a
-/// kind before the input is somebody else's: the idle timeout and the time
-/// an event takes through the compositor.
-const ECHO: Duration = Duration::from_millis(450);
-/// How long input during a review waits to be judged: the shortcut that
-/// continues the review is input on the seat too, and its word comes the
-/// long way round (portal, core, session).
-const REVIEW_GRACE: Duration = Duration::from_millis(300);
-/// How long a first event of a kind on an idle seat has to wake the
-/// notifier.
-const PROBE: Duration = Duration::from_millis(300);
-/// How often a hand that stays on the machine is reported.
-const REPORT_EVERY: Duration = Duration::from_millis(300);
-/// Cursor travel, in points, that is not the hands' own.
-const USER_MOVE: f64 = 12.0;
-/// How many of its own pointer positions the hands remember. A frame
-/// carries the position of the moment the picture last changed, which can
-/// be seconds old.
-const TRAIL: usize = 512;
 /// macOS's step of a glide.
 const GLIDE_STEP: Duration = Duration::from_millis(8);
 /// macOS's click: the button stays down this long.
@@ -86,6 +64,9 @@ const RATE_BALANCED: f64 = 5200.0;
 /// logarithm that time grows by.
 const GLIDE_UNIT: f64 = 100.0;
 const GLIDE_SCALE: f64 = 600.0;
+/// A pointer this close to a review's target after the user continued it
+/// needs no glide back.
+const ON_TARGET: f64 = 1.0;
 
 pub type Id = String;
 
@@ -192,37 +173,18 @@ impl Action {
             Action::Review { .. } => "confirm",
         }
     }
-}
 
-/// What the user's input takes away.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    /// The pointer: moves, clicks, drags, scrolls and reviews.
-    Pointer,
-    /// Everything: the seat had input of a kind the hands cannot tell
-    /// (keys, buttons, the wheel, the pointer).
-    Input,
-}
-
-impl Scope {
-    fn covers(self, action: &Action) -> bool {
+    /// What of the desktop it uses, as a takeover's scope sees it.
+    pub fn uses(&self) -> Uses {
         match self {
-            Scope::Pointer => matches!(
-                action,
-                Action::Move { .. }
-                    | Action::Click(_)
-                    | Action::Drag(_)
-                    | Action::Scroll { .. }
-                    | Action::Review { .. }
-            ),
-            Scope::Input => !matches!(action, Action::Release),
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Scope::Pointer => "pointer",
-            Scope::Input => "input",
+            Action::Move { .. }
+            | Action::Click(_)
+            | Action::Drag(_)
+            | Action::Scroll { .. }
+            | Action::Review { .. } => Uses::Pointer,
+            Action::Press(_) | Action::Hold(_) | Action::Text(_) => Uses::Keys,
+            Action::Sleep(_) | Action::Wait(_) => Uses::Time,
+            Action::Release => Uses::Nothing,
         }
     }
 }
@@ -230,27 +192,28 @@ impl Scope {
 pub enum ToHands {
     /// Run this action. The hands answer it with one `Done`.
     Run(Id, Action),
-    /// Cut the running action short as the user's input and let go of
-    /// everything (the user took the composer, the session ends).
-    Interrupt,
-    /// The model takes its review back.
-    CancelReview,
-    /// The user lets the review go on (the continue shortcut; Tab on
-    /// macOS).
-    ContinueReview,
+    /// Who has the devices, as the session's arbiter decided.
+    Mode(Mode),
+    /// What becomes of the review under way.
+    Review(Decision),
+    /// Cut what runs or waits to run and let go of everything held,
+    /// whoever has the devices: the display changed, the connection was
+    /// lost, the session ends.
+    Abort,
     /// Skydive's own pills, in points of the shared output. Until the
     /// first of these no click is made.
     Guard(Vec<Rect>),
     Pace(Pace),
     /// Where a frame of the stream shows the pointer, in points.
     CursorSeen(f64, f64),
-    /// The screen is locked or the system sleeps: nothing but letting go.
-    Locked(bool),
 }
 
 pub enum FromHands {
-    /// The devices take input.
-    Ready(Keyboard),
+    /// The devices take input; the idle notifier can tell this much.
+    Ready {
+        keyboard: Keyboard,
+        seat: SeatWitness,
+    },
     /// The action ended. `held` is what is still held down, by the
     /// server's names.
     Done {
@@ -261,18 +224,10 @@ pub enum FromHands {
     /// The pointer is on its way to this point.
     Pointer(f64, f64),
     Clicked,
-    /// The review of this action began and runs this long.
+    /// The review of this action began and counts down this long.
     Reviewing(Id, Duration),
-    /// The user's hand is on the machine.
-    User {
-        scope: Scope,
-        /// Where the stream showed the pointer, in points.
-        seen: Option<(f64, f64)>,
-        /// The running action was cut and everything held let go.
-        cut: bool,
-        at: Seconds,
-        unix_ms: u64,
-    },
+    /// Somebody else's hand, as a witness saw it.
+    Evidence(Evidence),
     /// What the hands learned about the compositor, in words.
     Learned(String),
     /// What the keyboard holds and last told the compositor, when it
@@ -292,6 +247,8 @@ pub struct Setup {
     pub pace: Pace,
     /// The stream reports where the pointer is (`CursorSeen` will come).
     pub sees_pointer: bool,
+    /// Cursor travel, in points, that is not the hands' own.
+    pub user_move: f64,
 }
 
 /// The session's end of the hands. Dropping it lets go of everything held
@@ -340,15 +297,14 @@ impl Drop for Hands {
 struct Inbox {
     messages: Vec<ToHands>,
     closed: bool,
-    readable: bool,
 }
 
 /// Why the running action is being cut short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
-    /// The user's hand, the composer, the lock, the end.
+    /// The devices are the user's, or the session ends.
     User,
-    /// The model took its review back.
+    /// The review was called off.
     Cancelled,
     /// The user let the review go on.
     Continued,
@@ -361,27 +317,12 @@ enum Ended {
     Cut,
 }
 
-/// The hands' own Wayland connection, and the idle notifier on it.
-struct Seat {
-    connection: Connection,
-    idle: Option<Idle>,
-}
-
-/// The kinds of input the hands give, as the idle notifier may count them.
+/// The review under way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Pointer = 0,
-    Keys = 1,
-}
-
-/// Whether the compositor counts a kind of the hands' input as activity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Echo {
-    /// Not seen yet: taken as waking it, which can hide the user but
-    /// never blames them.
-    Unknown,
-    Wakes,
-    Silent,
+enum Countdown {
+    Counting,
+    /// The user's hand came: it waits for their decision.
+    Frozen,
 }
 
 /// An action refused before it touched anything, and why (for the log).
@@ -391,21 +332,32 @@ fn invalid(why: impl Into<String>) -> Refused {
     Refused(Failure::InvalidCommand, why.into())
 }
 
+/// The outcome of an action cut short.
+fn cut_outcome(action: &Action) -> Outcome {
+    Outcome::Interrupted(match action {
+        Action::Review { .. } => Interruption::ReviewCancelled,
+        _ => Interruption::UserInput,
+    })
+}
+
+fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+}
+
 struct Thread<'a> {
     event_loop: EventLoop<'static, Inbox>,
     inbox: Inbox,
-    /// None only where there is no compositor: in this file's tests.
-    seat: Option<Seat>,
+    /// The hands' own Wayland connection: the idle notifier, and the
+    /// virtual devices on that route. None only in this file's tests.
+    connection: Option<Connection>,
+    /// Used only through `inject`.
     input: Box<dyn Input>,
+    witness: Witness,
     post: &'a dyn Fn(FromHands),
     /// The shared output's size, in points.
     bounds: (f64, f64),
     pace: Pace,
-    sees_pointer: bool,
-    /// Where the pointer is, in points, when that is known.
-    pointer: Option<(f64, f64)>,
-    /// Where the hands put it lately.
-    trail: VecDeque<(f64, f64)>,
+    mode: Mode,
     guard: Option<Vec<Rect>>,
     /// Keys held by `Hold`, in the order they went down.
     keys: Vec<Keysym>,
@@ -417,19 +369,7 @@ struct Thread<'a> {
     running: Option<Action>,
     /// Set while an action runs, for its next wait to see.
     cut: Option<Cut>,
-    /// The running action is a review.
-    reviewing: bool,
-    /// Input the notifier saw during a review, not judged yet.
-    review_input: Option<Instant>,
-    /// When the hands last gave the desktop input of each kind.
-    injected: [Option<Instant>; 2],
-    echo: [Echo; 2],
-    /// A first event of a kind on an idle seat, waiting to wake it.
-    probe: Option<(Kind, Instant)>,
-    locked: bool,
-    /// When to look whether the seat is still busy with somebody else.
-    check_at: Option<Instant>,
-    reported: Option<Instant>,
+    review: Option<Countdown>,
     keyboard: KeyboardState,
 }
 
@@ -447,14 +387,16 @@ impl<'a> Thread<'a> {
             )?),
         };
         let bounds = (setup.shared.logical.width, setup.shared.logical.height);
+        let idle = idle.map(|idle| Box::new(idle) as Box<dyn witness::Notifier>);
+        let witness = Witness::new(idle, bounds, setup.sees_pointer, setup.user_move);
         let mut thread = Thread::new(
             input,
-            Some(Seat { connection, idle }),
+            witness,
+            Some(connection),
             messages,
             post,
             bounds,
             setup.pace,
-            setup.sees_pointer,
         )?;
         let result = thread.serve();
         // Whatever the model still holds must not stay down.
@@ -464,12 +406,12 @@ impl<'a> Thread<'a> {
 
     fn new(
         input: Box<dyn Input>,
-        seat: Option<Seat>,
+        witness: Witness,
+        connection: Option<Connection>,
         messages: Channel<ToHands>,
         post: &'a dyn Fn(FromHands),
         bounds: (f64, f64),
         pace: Pace,
-        sees_pointer: bool,
     ) -> Result<Self> {
         let event_loop: EventLoop<'static, Inbox> =
             EventLoop::try_new().context("the hands' event loop")?;
@@ -483,17 +425,15 @@ impl<'a> Thread<'a> {
         let watch = |fd: OwnedFd| {
             handle
                 .insert_source(
-                    Generic::new(fd, Interest::READ, Mode::Level),
-                    |_, _, inbox: &mut Inbox| {
-                        inbox.readable = true;
-                        Ok(PostAction::Continue)
-                    },
+                    Generic::new(fd, Interest::READ, calloop::Mode::Level),
+                    // It only wakes the loop: `pump` reads after every wait.
+                    |_, _, _: &mut Inbox| Ok(PostAction::Continue),
                 )
                 .map(drop)
                 .map_err(|err| anyhow!("watching a connection: {err}"))
         };
-        if let Some(seat) = &seat {
-            watch(seat.connection.as_fd().try_clone_to_owned()?)?;
+        if let Some(connection) = &connection {
+            watch(connection.as_fd().try_clone_to_owned()?)?;
         }
         if let Some(fd) = input.source() {
             watch(fd.try_clone_to_owned()?)?;
@@ -502,28 +442,20 @@ impl<'a> Thread<'a> {
         Ok(Thread {
             event_loop,
             inbox: Inbox::default(),
-            seat,
+            connection,
             input,
+            witness,
             post,
             bounds,
             pace,
-            sees_pointer,
-            pointer: None,
-            trail: VecDeque::new(),
+            mode: Mode::Act,
             guard: None,
             keys: Vec::new(),
             button: None,
             next: None,
             running: None,
             cut: None,
-            reviewing: false,
-            review_input: None,
-            injected: [None, None],
-            echo: [Echo::Unknown, Echo::Unknown],
-            probe: None,
-            locked: false,
-            check_at: None,
-            reported: None,
+            review: None,
             keyboard,
         })
     }
@@ -536,163 +468,100 @@ impl<'a> Thread<'a> {
                 return Ok(());
             }
         }
-        (self.post)(FromHands::Ready(self.input.keyboard()));
+        (self.post)(FromHands::Ready {
+            keyboard: self.input.keyboard(),
+            seat: self.witness.seat_witness(),
+        });
         loop {
-            if let Some((id, action)) = self.next.take() {
-                let (outcome, held) = self.perform(&id, action)?;
-                (self.post)(FromHands::Done { id, outcome, held });
-            }
             if self.inbox.closed {
                 return Ok(());
             }
-            if self.next.is_none() {
-                self.pump(None)?;
+            match self.next.take() {
+                // A suspicion is being judged: the action waits for the
+                // verdict.
+                Some(next) if self.mode == Mode::Freeze => {
+                    self.next = Some(next);
+                    self.pump(None)?;
+                }
+                Some((id, action)) => {
+                    let (outcome, held) = self.perform(&id, action)?;
+                    (self.post)(FromHands::Done { id, outcome, held });
+                }
+                None => self.pump(None)?,
             }
         }
     }
 
-    fn idle(&self) -> Option<&Idle> {
-        self.seat.as_ref().and_then(|seat| seat.idle.as_ref())
+    /// The devices are the user's for this action.
+    fn taken(&self, action: &Action) -> bool {
+        matches!(self.mode, Mode::Off { scope, .. } if scope.covers(action.uses()))
+    }
+
+    /// How the witness reads the cursor now.
+    fn look(&self) -> Look {
+        match self.mode {
+            Mode::Act if self.review == Some(Countdown::Frozen) => Look::Follow,
+            Mode::Act => Look::Watch,
+            Mode::Freeze => Look::Suspect,
+            Mode::Off { .. } => Look::Follow,
+        }
+    }
+
+    fn counting(&self) -> bool {
+        self.review == Some(Countdown::Counting)
     }
 
     /// Wait in the event loop for up to `timeout`, then act on what came:
-    /// serve the connections, take the session's messages, and decide
-    /// whether the seat's input was the user's.
+    /// serve the connections, take the session's messages, and let the
+    /// witness judge the seat.
     fn pump(&mut self, timeout: Option<Duration>) -> Result<()> {
+        // A roundtrip of the input's own queue reads every event off the
+        // socket, the notifier's too: those wait in their queue and the
+        // socket is not readable for them. Taken in before the wait, and
+        // after it whether or not the socket woke it.
+        self.read()?;
         let now = Instant::now();
         let timeout = [
             timeout,
-            self.check_at.map(|at| at.saturating_duration_since(now)),
-            self.probe
-                .map(|(_, at)| (at + PROBE).saturating_duration_since(now)),
-            self.review_input
-                .map(|at| (at + REVIEW_GRACE).saturating_duration_since(now)),
+            self.witness
+                .deadline()
+                .map(|at| at.saturating_duration_since(now)),
         ]
         .into_iter()
         .flatten()
         .min();
-        if let Some(seat) = &self.seat {
-            seat.connection
-                .flush()
-                .context("the Wayland connection broke")?;
+        if let Some(connection) = &self.connection {
+            connection.flush().context("the Wayland connection broke")?;
         }
         self.event_loop
             .dispatch(timeout, &mut self.inbox)
             .context("the hands' event loop")?;
-        if std::mem::take(&mut self.inbox.readable) {
-            self.read()?;
-        }
+        self.read()?;
         for message in std::mem::take(&mut self.inbox.messages) {
             self.take(message)?;
         }
         if self.inbox.closed && self.running.is_some() {
             self.cut = Some(Cut::User);
         }
-        self.check()
-    }
-
-    /// The last of the hands' input that the notifier counts.
-    fn last_echo(&self) -> Option<Instant> {
-        [Kind::Pointer, Kind::Keys]
-            .into_iter()
-            .filter(|kind| self.echo[*kind as usize] != Echo::Silent)
-            .filter_map(|kind| self.injected[kind as usize])
-            .max()
-    }
-
-    fn learned(&mut self, kind: Kind, echo: Echo) {
-        self.echo[kind as usize] = echo;
-        let kind = match kind {
-            Kind::Pointer => "pointer",
-            Kind::Keys => "keyboard",
-        };
-        (self.post)(FromHands::Learned(match echo {
-            Echo::Silent => format!(
-                "the compositor does not count Skydive's {kind} as activity: your input shows through it"
-            ),
-            _ => format!(
-                "the compositor counts Skydive's {kind} as activity: your input hides under it"
-            ),
-        }));
+        let counting = self.counting();
+        self.witness.check(counting, Instant::now(), self.post);
+        Ok(())
     }
 
     fn read(&mut self) -> Result<()> {
-        let mut resumed = false;
-        if let Some(seat) = &mut self.seat {
-            if let Some(guard) = seat.connection.prepare_read() {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(err))
-                        if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(err) => return Err(anyhow!("the Wayland connection broke: {err}")),
-                }
-            }
-            if let Some(idle) = &mut seat.idle {
-                resumed = idle.dispatch()?;
-            }
-        }
-        self.input.dispatch()?;
-        if !resumed {
-            return Ok(());
-        }
-        let now = Instant::now();
-        if let Some((kind, at)) = self.probe.take()
-            && now.duration_since(at) <= PROBE
+        if let Some(connection) = &self.connection
+            && let Some(guard) = connection.prepare_read()
         {
-            // The hands' own first event woke it.
-            self.learned(kind, Echo::Wakes);
-        } else if self
-            .last_echo()
-            .is_none_or(|at| now.duration_since(at) > ECHO_RESUME)
-        {
-            if self.reviewing {
-                self.review_input.get_or_insert(now);
-            } else {
-                self.user(Scope::Input, None)?;
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(err))
+                    if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => return Err(anyhow!("the Wayland connection broke: {err}")),
             }
         }
-        // Input that began under the hands' own may go on after it.
-        self.check_at = Some(self.last_echo().map_or(now, |at| at.max(now)) + ECHO);
-        Ok(())
-    }
-
-    /// A probe that woke nothing, and a seat still busy long after the
-    /// hands' last event: somebody else is giving input. Looked at again
-    /// for as long as that lasts.
-    fn check(&mut self) -> Result<()> {
-        let now = Instant::now();
-        if let Some(at) = self.review_input
-            && now.duration_since(at) >= REVIEW_GRACE
-        {
-            self.review_input = None;
-            self.user(Scope::Input, None)?;
-        }
-        if let Some((kind, at)) = self.probe
-            && now.duration_since(at) > PROBE
-        {
-            self.probe = None;
-            if self.idle().is_some_and(Idle::idle) {
-                self.learned(kind, Echo::Silent);
-            }
-        }
-        let Some(at) = self.check_at else {
-            return Ok(());
-        };
-        if now < at {
-            return Ok(());
-        }
-        self.check_at = None;
-        if self.idle().and_then(Idle::active) != Some(true) {
-            return Ok(());
-        }
-        match self.last_echo() {
-            Some(last) if now.duration_since(last) <= ECHO => self.check_at = Some(last + ECHO),
-            _ => {
-                self.user(Scope::Input, None)?;
-                self.check_at = Some(now + REPORT_EVERY);
-            }
-        }
-        Ok(())
+        let counting = self.counting();
+        self.witness.read(counting, Instant::now(), self.post)?;
+        self.input.dispatch()
     }
 
     fn take(&mut self, message: ToHands) -> Result<()> {
@@ -711,89 +580,60 @@ impl<'a> Thread<'a> {
                     self.next = Some((id, action));
                 }
             }
-            ToHands::Interrupt => {
+            ToHands::Mode(mode) => self.control(mode)?,
+            ToHands::Abort => {
                 if self.running.is_some() {
                     self.cut = Some(Cut::User);
                 }
+                if let Some((id, action)) = self.next.take() {
+                    (self.post)(FromHands::Done {
+                        id,
+                        outcome: cut_outcome(&action),
+                        held: self.held(),
+                    });
+                }
                 self.release_all()?;
             }
-            ToHands::CancelReview => {
-                if self.reviewing {
-                    self.cut = Some(Cut::Cancelled);
+            ToHands::Review(decision) if self.review.is_some() => match decision {
+                Decision::Freeze => {
+                    self.review = Some(Countdown::Frozen);
+                    self.witness.look(self.look());
                 }
-            }
-            ToHands::ContinueReview => {
-                if self.reviewing {
+                Decision::Continue => {
                     self.cut = Some(Cut::Continued);
-                    // The shortcut's own keys.
-                    self.review_input = None;
+                    self.witness.review_decided();
                 }
-            }
+                Decision::Cancel => {
+                    self.cut = Some(Cut::Cancelled);
+                    self.witness.review_decided();
+                }
+            },
+            ToHands::Review(_) => {}
             ToHands::Guard(rects) => self.guard = Some(rects),
             ToHands::Pace(pace) => self.pace = pace,
             ToHands::CursorSeen(x, y) => {
-                let near = |(px, py): &(f64, f64)| {
-                    ((x - px).powi(2) + (y - py).powi(2)).sqrt() <= USER_MOVE
-                };
-                match self.pointer {
-                    None => self.pointer = Some((x, y)),
-                    // Where it is, or where the hands had it: frames lag.
-                    Some(at) if near(&at) || self.trail.iter().any(near) => {}
-                    // Away from every place the hands put it: the user, at
-                    // any time, whatever the hands are doing.
-                    Some(_) => self.user(Scope::Pointer, Some((x, y)))?,
-                }
-            }
-            ToHands::Locked(locked) => {
-                self.locked = locked;
-                if locked {
-                    if self.running.is_some() {
-                        self.cut = Some(Cut::User);
-                    }
-                    self.release_all()?;
-                }
+                let holding = self.button.is_some();
+                self.witness
+                    .cursor((x, y), holding, Instant::now(), self.post);
             }
         }
         Ok(())
     }
 
-    /// The user's hand is on the machine. A running action the scope
-    /// covers is cut short and everything held let go; a button held is
-    /// let go in any case.
-    fn user(&mut self, scope: Scope, seen: Option<(f64, f64)>) -> Result<()> {
-        let at = Seconds::now();
-        let unix_ms = clock::unix_ms_now();
-        self.trail.clear();
-        self.pointer = match seen {
-            Some(at) => Some(at),
-            // The stream will say where it went; without that, nobody knows.
-            None if self.sees_pointer => self.pointer,
-            None => None,
-        };
-        let cut = self
-            .running
-            .as_ref()
-            .is_some_and(|action| scope.covers(action));
-        if cut {
-            self.cut = Some(Cut::User);
+    /// Who has the devices changed. Taken away, the action that runs is
+    /// cut if the scope covers it, and everything held is let go.
+    fn control(&mut self, mode: Mode) -> Result<()> {
+        self.mode = mode;
+        self.witness.look(self.look());
+        if let Mode::Off { .. } = mode {
+            if self
+                .running
+                .as_ref()
+                .is_some_and(|action| self.taken(action))
+            {
+                self.cut = Some(Cut::User);
+            }
             self.release_all()?;
-        } else if let Some(button) = self.button.take() {
-            self.touched(Kind::Pointer);
-            self.input.button(button, false)?;
-        }
-        if cut
-            || self
-                .reported
-                .is_none_or(|at| at.elapsed() >= REPORT_EVERY / 2)
-        {
-            self.reported = Some(Instant::now());
-            (self.post)(FromHands::User {
-                scope,
-                seen,
-                cut,
-                at,
-                unix_ms,
-            });
         }
         Ok(())
     }
@@ -809,27 +649,21 @@ impl<'a> Thread<'a> {
         held
     }
 
-    /// The hands give input of this kind now. On an idle seat whose
-    /// notifier has not shown yet whether it counts this kind, that is a
-    /// probe.
-    fn touched(&mut self, kind: Kind) {
-        let now = Instant::now();
-        self.injected[kind as usize] = Some(now);
-        if self.echo[kind as usize] == Echo::Unknown
-            && self.probe.is_none()
-            && self.idle().is_some_and(Idle::idle)
-            && self
-                .injected
-                .iter()
-                .flatten()
-                .all(|at| *at == now || now.duration_since(*at) > PROBE)
-        {
-            self.probe = Some((kind, now));
-        }
+    /// Every use of the devices: the witness knows of it before and after,
+    /// however long the call takes.
+    fn inject<T>(
+        &mut self,
+        kind: Kind,
+        call: impl FnOnce(&mut dyn Input) -> Result<T>,
+    ) -> Result<T> {
+        self.witness.own(kind, Instant::now());
+        let result = call(self.input.as_mut());
+        self.witness.owned(kind, Instant::now());
+        result
     }
 
     /// Wait, serving the loop, until `deadline`; false when the action was
-    /// cut short.
+    /// cut short. A freeze does not stop this clock.
     fn wait_until(&mut self, deadline: Instant) -> Result<bool> {
         loop {
             if self.cut.is_some() {
@@ -847,14 +681,30 @@ impl<'a> Thread<'a> {
         self.wait_until(Instant::now() + duration)
     }
 
-    fn pointer_to(&mut self, at: (f64, f64)) -> Result<()> {
-        self.touched(Kind::Pointer);
-        self.input.pointer_to(at.0, at.1)?;
-        self.pointer = Some(at);
-        if self.trail.len() == TRAIL {
-            self.trail.pop_front();
+    /// Wait for the next step of a glide. A freeze holds the glide where
+    /// it is and moves its clock on by as long. False when cut short.
+    fn step_wait(&mut self, next: &mut Instant) -> Result<bool> {
+        loop {
+            if self.cut.is_some() {
+                return Ok(false);
+            }
+            if self.mode == Mode::Freeze {
+                let since = Instant::now();
+                self.pump(None)?;
+                *next += since.elapsed();
+                continue;
+            }
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(true);
+            }
+            self.pump(Some(left))?;
         }
-        self.trail.push_back(at);
+    }
+
+    fn pointer_to(&mut self, at: (f64, f64)) -> Result<()> {
+        self.inject(Kind::Pointer, |input| input.pointer_to(at.0, at.1))?;
+        self.witness.put(at);
         Ok(())
     }
 
@@ -867,15 +717,15 @@ impl<'a> Thread<'a> {
         );
         (self.post)(FromHands::Pointer(to.0, to.1));
         // From an unknown place there is no line to follow.
-        let from = self.pointer.unwrap_or(to);
-        let distance = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
-        let takes = self.pace.glide(distance);
-        let start = Instant::now();
+        let from = self.witness.pointer().unwrap_or(to);
+        let takes = self.pace.glide(distance(from, to));
         let steps = (takes.as_secs_f64() / GLIDE_STEP.as_secs_f64()).ceil() as u32;
+        let mut next = Instant::now();
         for step in 1..=steps {
             let t = ease(step as f64 / steps as f64);
             self.pointer_to((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t))?;
-            if step < steps && !self.wait_until(start + GLIDE_STEP * step)? {
+            next += GLIDE_STEP;
+            if step < steps && !self.step_wait(&mut next)? {
                 return Ok(false);
             }
         }
@@ -894,7 +744,7 @@ impl<'a> Thread<'a> {
                 "the places of Skydive's pills are not known yet".into(),
             ));
         };
-        let Some((x, y)) = self.pointer else {
+        let Some((x, y)) = self.witness.pointer() else {
             return Err(invalid(
                 "pointer unknown: the user moved the pointer and the stream does not show where",
             ));
@@ -910,12 +760,10 @@ impl<'a> Thread<'a> {
     /// Let go of everything the model holds.
     fn release_all(&mut self) -> Result<()> {
         if let Some(button) = self.button.take() {
-            self.touched(Kind::Pointer);
-            self.input.button(button, false)?;
+            self.inject(Kind::Pointer, |input| input.button(button, false))?;
         }
         while let Some(keysym) = self.keys.pop() {
-            self.touched(Kind::Keys);
-            self.input.key(keysym, false)?;
+            self.inject(Kind::Keys, |input| input.key(keysym, false))?;
         }
         Ok(())
     }
@@ -926,7 +774,7 @@ impl<'a> Thread<'a> {
         let key_name = |keysym: &Keysym| xkbcommon::xkb::keysym_get_name(*keysym);
         match action {
             Action::Move { x, y } => {
-                let known = self.pointer;
+                let known = self.witness.pointer();
                 if x.from(known.map(|at| at.0)).is_none() || y.from(known.map(|at| at.1)).is_none()
                 {
                     return Err(invalid(
@@ -961,86 +809,106 @@ impl<'a> Thread<'a> {
         let whole = |done: bool| if done { Ended::Done } else { Ended::Cut };
         match action {
             Action::Move { x, y } => {
+                let pointer = self.witness.pointer();
                 let to = (
-                    x.from(self.pointer.map(|at| at.0)).unwrap_or_default(),
-                    y.from(self.pointer.map(|at| at.1)).unwrap_or_default(),
+                    x.from(pointer.map(|at| at.0)).unwrap_or_default(),
+                    y.from(pointer.map(|at| at.1)).unwrap_or_default(),
                 );
                 return Ok(whole(self.glide(to)?));
             }
             Action::Click(button) => {
+                let button = *button;
                 (self.post)(FromHands::Clicked);
-                self.touched(Kind::Pointer);
-                self.input.button(*button, true)?;
+                self.inject(Kind::Pointer, |input| input.button(button, true))?;
                 // Released whatever happens during the press.
                 let pressed = self.wait(CLICK_PRESS);
-                self.touched(Kind::Pointer);
-                self.input.button(*button, false)?;
+                self.inject(Kind::Pointer, |input| input.button(button, false))?;
                 return Ok(whole(pressed?));
             }
             Action::Drag(button) => {
+                let button = *button;
                 (self.post)(FromHands::Clicked);
-                self.touched(Kind::Pointer);
-                self.input.button(*button, true)?;
-                self.button = Some(*button);
+                self.inject(Kind::Pointer, |input| input.button(button, true))?;
+                self.button = Some(button);
             }
             Action::Press(keysym) => {
-                self.touched(Kind::Keys);
-                self.input.key(*keysym, true)?;
-                self.input.key(*keysym, false)?;
+                let keysym = *keysym;
+                self.inject(Kind::Keys, |input| {
+                    input.key(keysym, true)?;
+                    input.key(keysym, false)
+                })?;
             }
             Action::Hold(keysym) => {
-                self.touched(Kind::Keys);
-                self.input.key(*keysym, true)?;
-                self.keys.push(*keysym);
+                let keysym = *keysym;
+                self.inject(Kind::Keys, |input| input.key(keysym, true))?;
+                self.keys.push(keysym);
             }
             Action::Release => self.release_all()?,
-            Action::Text(text) => {
-                self.touched(Kind::Keys);
-                self.input.text(text)?;
-            }
+            Action::Text(text) => self.inject(Kind::Keys, |input| input.text(text))?,
             Action::Scroll { dx, dy } => {
-                self.touched(Kind::Pointer);
                 // The profile's wheel is positive up and right; Wayland
                 // and libei count down and right.
-                self.input.scroll(*dx as f64, -(*dy as f64))?;
+                let (dx, dy) = (*dx as f64, -(*dy as f64));
+                self.inject(Kind::Pointer, |input| input.scroll(dx, dy))?;
             }
             Action::Sleep(duration) => return Ok(whole(self.wait(*duration)?)),
             Action::Wait(at) => return Ok(whole(self.wait_until(at.instant())?)),
-            Action::Review { at, wait } => {
-                if !self.glide(*at)? {
-                    return Ok(Ended::Cut);
-                }
-                (self.post)(FromHands::Reviewing(id.clone(), *wait));
-                self.reviewing = true;
-                let elapsed = self.wait(*wait);
-                self.reviewing = false;
-                self.review_input = None;
-                return Ok(match (elapsed?, self.cut) {
-                    (true, _) => Ended::Reviewed(ReviewEnd::Elapsed),
-                    (false, Some(Cut::Continued)) => Ended::Reviewed(ReviewEnd::Continued),
-                    (false, _) => Ended::Cut,
-                });
-            }
+            Action::Review { at, wait } => return self.review(id, *at, *wait),
         }
         Ok(Ended::Done)
     }
 
+    /// Glide to the target and count down in the user's sight. The user's
+    /// hand stops the countdown until they decide. Continued after they
+    /// moved the pointer, the hands glide back to the target first, so the
+    /// model's click lands where it was approved.
+    fn review(&mut self, id: &Id, at: (f64, f64), wait: Duration) -> Result<Ended> {
+        if !self.glide(at)? {
+            return Ok(Ended::Cut);
+        }
+        (self.post)(FromHands::Reviewing(id.clone(), wait));
+        self.review = Some(Countdown::Counting);
+        let deadline = Instant::now() + wait;
+        let ended = loop {
+            match (self.cut, self.review) {
+                (Some(Cut::Continued), _) => break Some(ReviewEnd::Continued),
+                (Some(_), _) => break None,
+                (None, Some(Countdown::Frozen)) => self.pump(None)?,
+                (None, _) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break Some(ReviewEnd::Elapsed);
+                    }
+                    self.pump(Some(left))?;
+                }
+            }
+        };
+        self.review = None;
+        self.witness.look(self.look());
+        let Some(end) = ended else {
+            return Ok(Ended::Cut);
+        };
+        let away = self
+            .witness
+            .pointer()
+            .is_none_or(|pointer| distance(pointer, at) > ON_TARGET);
+        if end == ReviewEnd::Continued && away {
+            self.cut = None;
+            if !self.glide(at)? {
+                return Ok(Ended::Cut);
+            }
+        }
+        Ok(Ended::Reviewed(end))
+    }
+
     /// One action, start to outcome. An error is the devices failing in a
     /// way the session cannot go on with; a refusal or a backend's failure
-    /// of one action is the action's own outcome.
+    /// of one action is the action's own outcome. An action the user has
+    /// the devices for is cut before it starts.
     fn perform(&mut self, id: &Id, action: Action) -> Result<(Outcome, Vec<&'static str>)> {
         let name = action.name();
-        let review = matches!(action, Action::Review { .. });
-        let cut_outcome = || {
-            Outcome::Interrupted(if review {
-                Interruption::ReviewCancelled
-            } else {
-                Interruption::UserInput
-            })
-        };
-        if self.locked && !matches!(action, Action::Release) {
-            eprintln!("skydive: {name} skipped: the screen is locked");
-            return Ok((cut_outcome(), self.held()));
+        if self.taken(&action) {
+            return Ok((cut_outcome(&action), self.held()));
         }
         if let Err(Refused(failure, why)) = self.check_action(&action) {
             eprintln!("skydive: {name} refused: {why}");
@@ -1057,7 +925,7 @@ impl<'a> Thread<'a> {
                 at,
                 review: Some(end),
             },
-            Ok(Ended::Cut) => cut_outcome(),
+            Ok(Ended::Cut) => cut_outcome(&action),
             Err(err) => {
                 eprintln!("skydive: {name} failed: {err:#}");
                 Outcome::Failed(failure_of(&err))
@@ -1083,6 +951,7 @@ mod tests {
     use super::*;
     use crate::desktop::describe::Typing;
     use crate::input::{Refusal, refused};
+    use crate::takeover::Scope;
 
     /// A backend that writes down what it was asked.
     struct Tape(Arc<Mutex<Vec<String>>>);
@@ -1121,6 +990,10 @@ mod tests {
             if text.contains('✓') {
                 return Err(refused(Refusal::Untypeable, "no ✓ here"));
             }
+            if text == "slow" {
+                // An input method that takes its time, as wlr's does.
+                std::thread::sleep(SLOW);
+            }
             self.0.lock().unwrap().push(format!("text {text}"));
             Ok(())
         }
@@ -1142,8 +1015,8 @@ mod tests {
     }
 
     /// Hands on a tape, on a 1440×900 output, with a pointer fast enough
-    /// not to wait.
-    fn bench(test: impl FnOnce(&mut Thread, &Bench)) {
+    /// not to wait, on a stream that shows the pointer or not.
+    fn bench_with(sees_pointer: bool, test: impl FnOnce(&mut Thread, &Bench)) {
         let tape = Arc::new(Mutex::new(Vec::new()));
         let posted = Arc::new(Mutex::new(Vec::new()));
         let (sender, messages) = channel();
@@ -1151,24 +1024,28 @@ mod tests {
         let post = move |message: FromHands| {
             log.lock().unwrap().push(match message {
                 FromHands::Done { id, outcome, .. } => format!("{id} {outcome:?}"),
-                FromHands::User { scope, cut, .. } => format!("user {} {cut}", scope.name()),
+                FromHands::Evidence(Evidence::Cursor { at, .. }) => {
+                    format!("cursor {:.0},{:.0}", at.0, at.1)
+                }
+                FromHands::Evidence(Evidence::Seat { .. }) => "seat".into(),
                 FromHands::Learned(what) => format!("learned {what}"),
                 FromHands::Keys(_) => "keys".into(),
                 FromHands::Pointer(x, y) => format!("pointer {x:.0},{y:.0}"),
                 FromHands::Clicked => "clicked".into(),
                 FromHands::Reviewing(id, _) => format!("reviewing {id}"),
-                FromHands::Ready(_) => "ready".into(),
+                FromHands::Ready { .. } => "ready".into(),
                 FromHands::Lost(why) => format!("lost {why}"),
             })
         };
+        let bounds = (1440.0, 900.0);
         let mut thread = Thread::new(
             Box::new(Tape(tape.clone())),
+            Witness::new(None, bounds, sees_pointer, 12.0),
             None,
             messages,
             &post,
-            (1440.0, 900.0),
+            bounds,
             Pace::Fast,
-            false,
         )
         .unwrap();
         let bench = Bench {
@@ -1177,6 +1054,10 @@ mod tests {
             sender,
         };
         test(&mut thread, &bench);
+    }
+
+    fn bench(test: impl FnOnce(&mut Thread, &Bench)) {
+        bench_with(true, test)
     }
 
     fn to(x: f64, y: f64) -> Action {
@@ -1194,7 +1075,20 @@ mod tests {
         matches!(outcome, Outcome::Succeeded { review: None, .. })
     }
 
+    fn off(scope: Scope) -> ToHands {
+        ToHands::Mode(Mode::Off {
+            scope,
+            paused: false,
+        })
+    }
+
+    fn posted(bench: &Bench) -> Vec<String> {
+        std::mem::take(&mut *bench.posted.lock().unwrap())
+    }
+
     const INVALID: Outcome = Outcome::Failed(Failure::InvalidCommand);
+    const SLOW: Duration = Duration::from_millis(20);
+    const USER_INPUT: Outcome = Outcome::Interrupted(Interruption::UserInput);
 
     #[test]
     fn moves_take_macos_time_on_macos_curve() {
@@ -1215,7 +1109,7 @@ mod tests {
     fn a_glide_steps_every_8_ms_and_lands_on_the_target() {
         bench(|thread, bench| {
             thread.pace = Pace::Balanced;
-            thread.pointer = Some((0.0, 0.0));
+            thread.witness.put((0.0, 0.0));
             let start = Instant::now();
             assert!(succeeded(outcome(thread, to(600.0, 0.0))));
             let took = start.elapsed();
@@ -1224,6 +1118,28 @@ mod tests {
             assert_eq!(tape.len(), 15, "{tape:?}");
             assert_eq!(tape.last().unwrap(), "move 600,0");
             assert!(took >= Duration::from_millis(110), "{took:?}");
+        });
+    }
+
+    #[test]
+    fn a_freeze_holds_a_glide_where_it_is_and_it_goes_on_after() {
+        bench(|thread, bench| {
+            thread.pace = Pace::Balanced;
+            thread.witness.put((0.0, 0.0));
+            bench.sender.send(ToHands::Mode(Mode::Freeze)).unwrap();
+            let sender = bench.sender.clone();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                sender.send(ToHands::Mode(Mode::Act)).unwrap();
+            });
+            let start = Instant::now();
+            assert!(succeeded(outcome(thread, to(600.0, 0.0))));
+            release.join().unwrap();
+            // Frozen after its first step for 150 ms, then the rest.
+            assert!(start.elapsed() >= Duration::from_millis(250));
+            let tape = bench.tape.lock().unwrap();
+            assert_eq!(tape.len(), 15, "{tape:?}");
+            assert_eq!(tape.last().unwrap(), "move 600,0");
         });
     }
 
@@ -1283,7 +1199,7 @@ mod tests {
             assert_eq!(outcome(thread, relative.clone()), INVALID);
             outcome(thread, to(100.0, 100.0));
             assert!(succeeded(outcome(thread, relative)));
-            assert_eq!(thread.pointer, Some((105.0, 100.0)));
+            assert_eq!(thread.witness.pointer(), Some((105.0, 100.0)));
             // A held key pressed again; text and a review while held.
             assert!(succeeded(outcome(thread, Action::Hold(Keysym::Control_L))));
             assert_eq!(outcome(thread, Action::Press(Keysym::Control_L)), INVALID);
@@ -1343,54 +1259,128 @@ mod tests {
     }
 
     #[test]
-    fn the_users_hand_cuts_the_action_and_lets_go_of_everything() {
+    fn the_hands_own_input_is_theirs_until_the_call_ends() {
+        // Text waits for an input method before it types, and its keys
+        // reach the compositor at the end of the call: stamped only before
+        // it, they were taken for the user's.
+        bench(|thread, _| {
+            let start = Instant::now();
+            assert!(succeeded(outcome(thread, Action::Text("slow".into()))));
+            let echo = thread.witness.last_echo().unwrap();
+            assert!(
+                echo >= start + SLOW,
+                "stamped {:?} into a {SLOW:?} call",
+                echo - start
+            );
+        });
+    }
+
+    #[test]
+    fn a_move_past_the_edge_stops_on_the_shared_output() {
+        // The pointer must not leave the shared output for its neighbour.
+        bench(|thread, bench| {
+            outcome(thread, to(2000.0, -50.0));
+            assert_eq!(*bench.tape.lock().unwrap(), ["move 1439,0"]);
+            assert_eq!(thread.witness.pointer(), Some((1439.0, 0.0)));
+        });
+    }
+
+    #[test]
+    fn an_abort_answers_what_waits_and_lets_go_of_everything() {
+        // The display changed, the connection was lost or the session ends.
+        bench(|thread, bench| {
+            thread.guard = Some(Vec::new());
+            outcome(thread, to(100.0, 100.0));
+            outcome(thread, Action::Hold(Keysym::Shift_L));
+            outcome(thread, Action::Drag(Button::Left));
+            bench.tape.lock().unwrap().clear();
+            posted(bench);
+            thread.running = Some(to(300.0, 300.0));
+            thread.next = Some(("n".into(), Action::Click(Button::Left)));
+            thread.take(ToHands::Abort).unwrap();
+            assert_eq!(thread.cut, Some(Cut::User));
+            assert!(thread.next.is_none());
+            assert_eq!(posted(bench), ["n Interrupted(UserInput)"]);
+            assert_eq!(*bench.tape.lock().unwrap(), ["Left false", "Shift_L false"]);
+        });
+    }
+
+    #[test]
+    fn a_takeover_cuts_what_it_covers_and_lets_go_of_everything() {
         bench(|thread, bench| {
             thread.guard = Some(Vec::new());
             outcome(thread, to(100.0, 100.0));
             outcome(thread, Action::Hold(Keysym::Control_L));
             outcome(thread, Action::Drag(Button::Left));
             bench.tape.lock().unwrap().clear();
-            bench.posted.lock().unwrap().clear();
-            // The stream shows the pointer far from where the hands put it
-            // while a move runs.
+            // While a move runs.
             thread.running = Some(to(300.0, 300.0));
-            thread.take(ToHands::CursorSeen(700.0, 500.0)).unwrap();
+            thread.take(off(Scope::Pointer)).unwrap();
             thread.running = None;
             assert_eq!(thread.cut, Some(Cut::User));
             assert_eq!(
                 *bench.tape.lock().unwrap(),
                 ["Left false", "Control_L false"]
             );
-            assert_eq!(*bench.posted.lock().unwrap(), ["user pointer true"]);
-            assert_eq!(thread.pointer, Some((700.0, 500.0)));
             assert!(thread.keys.is_empty() && thread.button.is_none());
+            // The pointer scope cuts the model's waits and leaves typing
+            // alone.
+            thread.cut = None;
+            thread.running = Some(Action::Sleep(Duration::from_secs(1)));
+            thread.take(off(Scope::Pointer)).unwrap();
+            assert_eq!(thread.cut, Some(Cut::User));
+            thread.cut = None;
+            thread.running = Some(Action::Text("x".into()));
+            thread.take(off(Scope::Pointer)).unwrap();
+            thread.running = None;
+            assert_eq!(thread.cut, None);
+            assert!(succeeded(outcome(thread, Action::Text("x".into()))));
+            // An action that reaches the hands after the takeover is cut
+            // before it starts.
+            assert_eq!(outcome(thread, to(5.0, 5.0)), USER_INPUT);
+            thread.take(off(Scope::Input)).unwrap();
+            assert_eq!(outcome(thread, Action::Text("y".into())), USER_INPUT);
+            assert!(succeeded(outcome(thread, Action::Release)));
+            thread.take(ToHands::Mode(Mode::Act)).unwrap();
+            assert!(succeeded(outcome(thread, to(5.0, 5.0))));
         });
     }
 
     #[test]
-    fn a_cut_action_is_interrupted_by_user_input() {
+    fn a_takeover_during_a_sleep_interrupts_it() {
         bench(|thread, bench| {
-            bench.sender.send(ToHands::Interrupt).unwrap();
+            bench.sender.send(off(Scope::Input)).unwrap();
             assert_eq!(
                 outcome(thread, Action::Sleep(Duration::from_secs(5))),
-                Outcome::Interrupted(Interruption::UserInput)
+                USER_INPUT
             );
-            // The pointer scope leaves typing and sleeping alone.
-            thread.pointer = Some((10.0, 10.0));
-            thread.running = Some(Action::Sleep(Duration::from_secs(1)));
-            thread.take(ToHands::CursorSeen(600.0, 400.0)).unwrap();
-            thread.running = None;
-            assert_eq!(thread.cut, None);
+        });
+    }
+
+    #[test]
+    fn a_pause_takes_nothing_but_letting_go() {
+        bench(|thread, _| {
+            thread
+                .take(ToHands::Mode(Mode::Off {
+                    scope: Scope::Input,
+                    paused: true,
+                }))
+                .unwrap();
+            assert_eq!(outcome(thread, to(5.0, 5.0)), USER_INPUT);
+            assert!(succeeded(outcome(thread, Action::Release)));
+            thread.take(ToHands::Mode(Mode::Act)).unwrap();
+            assert!(succeeded(outcome(thread, to(5.0, 5.0))));
         });
     }
 
     #[test]
     fn a_pointer_the_user_took_and_nobody_shows_is_unknown() {
-        bench(|thread, _| {
+        bench_with(false, |thread, _| {
             thread.guard = Some(Vec::new());
             outcome(thread, to(100.0, 100.0));
-            thread.user(Scope::Input, None).unwrap();
-            assert_eq!(thread.pointer, None);
+            thread.take(off(Scope::Input)).unwrap();
+            thread.take(ToHands::Mode(Mode::Act)).unwrap();
+            assert_eq!(thread.witness.pointer(), None);
             assert_eq!(outcome(thread, Action::Click(Button::Left)), INVALID);
             // The model's own move makes it known again.
             outcome(thread, to(10.0, 10.0));
@@ -1402,10 +1392,62 @@ mod tests {
     fn the_cursor_where_the_hands_left_it_is_not_the_user() {
         bench(|thread, bench| {
             outcome(thread, to(300.0, 300.0));
-            bench.posted.lock().unwrap().clear();
+            posted(bench);
             thread.take(ToHands::CursorSeen(305.0, 298.0)).unwrap();
             thread.take(ToHands::CursorSeen(300.0, 300.0)).unwrap();
-            assert!(bench.posted.lock().unwrap().is_empty());
+            // A hidden cursor shows at the origin.
+            thread.take(ToHands::CursorSeen(0.0, 0.0)).unwrap();
+            assert!(posted(bench).is_empty());
+            thread.take(ToHands::CursorSeen(700.0, 500.0)).unwrap();
+            assert_eq!(posted(bench), ["cursor 700,500"]);
+        });
+    }
+
+    #[test]
+    fn a_dismissed_sample_is_not_judged_again() {
+        bench(|thread, bench| {
+            outcome(thread, to(300.0, 300.0));
+            posted(bench);
+            thread.take(ToHands::CursorSeen(700.0, 500.0)).unwrap();
+            thread.take(ToHands::Mode(Mode::Freeze)).unwrap();
+            thread.take(ToHands::CursorSeen(700.0, 500.0)).unwrap();
+            assert_eq!(posted(bench), ["cursor 700,500", "cursor 700,500"]);
+            // Dismissed: the late frame goes on the trail, the pointer
+            // stays where the hands put it.
+            thread.take(ToHands::Mode(Mode::Act)).unwrap();
+            thread.take(ToHands::CursorSeen(700.0, 500.0)).unwrap();
+            assert!(posted(bench).is_empty());
+            assert_eq!(thread.witness.pointer(), Some((300.0, 300.0)));
+            // Confirmed: the pointer is where the stream showed it.
+            thread.take(ToHands::CursorSeen(100.0, 800.0)).unwrap();
+            thread.take(off(Scope::Pointer)).unwrap();
+            assert_eq!(thread.witness.pointer(), Some((100.0, 800.0)));
+        });
+    }
+
+    #[test]
+    fn a_late_frame_of_where_the_stream_showed_the_pointer_is_not_the_user() {
+        bench(|thread, bench| {
+            // The stream showed the pointer before the hands ever moved it,
+            // and again while the user had it.
+            for seen in [(700.0, 500.0), (900.0, 600.0)] {
+                if thread.witness.pointer().is_none() {
+                    thread.take(ToHands::CursorSeen(seen.0, seen.1)).unwrap();
+                } else {
+                    thread.take(off(Scope::Pointer)).unwrap();
+                    thread.take(ToHands::CursorSeen(seen.0, seen.1)).unwrap();
+                    thread.take(ToHands::Mode(Mode::Act)).unwrap();
+                }
+                posted(bench);
+                // The hands move it; a frame of the moment before arrives
+                // late, after the move's first step.
+                thread.running = Some(to(10.0, 10.0));
+                thread.pointer_to((640.0, 450.0)).unwrap();
+                thread.take(ToHands::CursorSeen(seen.0, seen.1)).unwrap();
+                thread.running = None;
+                assert_eq!(thread.cut, None);
+                assert!(posted(bench).is_empty());
+            }
         });
     }
 
@@ -1423,14 +1465,11 @@ mod tests {
                     ..
                 }
             ));
-            assert!(
-                bench
-                    .posted
-                    .lock()
-                    .unwrap()
-                    .contains(&"reviewing c".to_string())
-            );
-            bench.sender.send(ToHands::ContinueReview).unwrap();
+            assert!(posted(bench).contains(&"reviewing c".to_string()));
+            bench
+                .sender
+                .send(ToHands::Review(Decision::Continue))
+                .unwrap();
             assert!(matches!(
                 outcome(thread, review(5000)),
                 Outcome::Succeeded {
@@ -1438,23 +1477,64 @@ mod tests {
                     ..
                 }
             ));
-            bench.sender.send(ToHands::CancelReview).unwrap();
+            bench
+                .sender
+                .send(ToHands::Review(Decision::Cancel))
+                .unwrap();
             assert_eq!(
                 outcome(thread, review(5000)),
                 Outcome::Interrupted(Interruption::ReviewCancelled)
             );
-            // The user's hand during a review cancels it too.
-            bench.sender.send(ToHands::Interrupt).unwrap();
+            // A pause cancels it too.
+            bench
+                .sender
+                .send(ToHands::Mode(Mode::Off {
+                    scope: Scope::Input,
+                    paused: true,
+                }))
+                .unwrap();
             assert_eq!(
                 outcome(thread, review(5000)),
                 Outcome::Interrupted(Interruption::ReviewCancelled)
             );
-            // With no review under way, taking one back touches nothing.
-            bench.sender.send(ToHands::CancelReview).unwrap();
+            thread.take(ToHands::Mode(Mode::Act)).unwrap();
+            // With no review under way, a decision touches nothing.
+            thread.take(ToHands::Review(Decision::Cancel)).unwrap();
             assert!(succeeded(outcome(
                 thread,
                 Action::Sleep(Duration::from_millis(20))
             )));
+        });
+    }
+
+    #[test]
+    fn a_frozen_review_waits_and_continued_glides_back_to_its_target() {
+        bench(|thread, bench| {
+            // The user's hand stops the countdown and takes the pointer to
+            // the card; they continue there.
+            for message in [
+                ToHands::Review(Decision::Freeze),
+                ToHands::CursorSeen(700.0, 20.0),
+                ToHands::Review(Decision::Continue),
+            ] {
+                bench.sender.send(message).unwrap();
+            }
+            let review = Action::Review {
+                at: (200.0, 100.0),
+                wait: Duration::from_millis(30),
+            };
+            assert!(matches!(
+                outcome(thread, review),
+                Outcome::Succeeded {
+                    review: Some(ReviewEnd::Continued),
+                    ..
+                }
+            ));
+            assert_eq!(
+                *bench.tape.lock().unwrap(),
+                ["move 200,100", "move 200,100"]
+            );
+            assert!(posted(bench).contains(&"cursor 700,20".to_string()));
         });
     }
 
@@ -1468,20 +1548,6 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_screen_takes_nothing_but_letting_go() {
-        bench(|thread, _| {
-            thread.take(ToHands::Locked(true)).unwrap();
-            assert_eq!(
-                outcome(thread, to(5.0, 5.0)),
-                Outcome::Interrupted(Interruption::UserInput)
-            );
-            assert!(succeeded(outcome(thread, Action::Release)));
-            thread.take(ToHands::Locked(false)).unwrap();
-            assert!(succeeded(outcome(thread, to(5.0, 5.0))));
-        });
-    }
-
-    #[test]
     fn a_second_run_while_one_runs_is_answered_and_not_run() {
         bench(|thread, bench| {
             thread.running = Some(Action::Sleep(Duration::from_secs(1)));
@@ -1489,10 +1555,7 @@ mod tests {
                 .take(ToHands::Run("late".into(), Action::Release))
                 .unwrap();
             assert!(thread.next.is_none());
-            assert_eq!(
-                *bench.posted.lock().unwrap(),
-                ["late Failed(ExecutionFailed)"]
-            );
+            assert_eq!(posted(bench), ["late Failed(ExecutionFailed)"]);
         });
     }
 }

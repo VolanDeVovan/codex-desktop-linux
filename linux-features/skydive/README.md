@@ -82,11 +82,13 @@ settings:
 |---|---|---|
 | `codex-skydive-linux toggle` | Show the composer and give it the keyboard; again to hide | Control+Space |
 | `codex-skydive-linux stop` | Stop the task | Control+Shift+Period |
-| `codex-skydive-linux continue` | Let a review go on before its countdown ends | Tab, during a review |
+| `codex-skydive-linux pause` | Pause the model, or resume it | none |
+| `codex-skydive-linux continue` | Go on: a review now, the model after you took over or paused it | Tab, during a review |
 
-macOS continues a review with Tab while one counts down. A desktop's
-shortcuts are there all the time, and Tab for good would be no Tab
-anywhere, so this one has no default key.
+Where the portal binds them, Pause is Control+Shift+Comma and Continue
+Control+Shift+Slash, beside Stop's Period. macOS continues a review with
+Tab while one counts down; a desktop's shortcuts are there all the time,
+and Tab for good would be no Tab anywhere.
 
 The Nix package puts `codex-skydive-linux` on `PATH`. Elsewhere the binary
 is at `resources/native/codex-skydive-linux` inside the app: link it into
@@ -98,17 +100,33 @@ In the composer: type and press Return; Up and Down bring back earlier
 requests; Esc clears the text, then leaves the keyboard to the
 applications; Esc twice within a second stops the task, as on macOS.
 Control+D switches to voice, where the status pill has **Mute**. While the
-composer has the keyboard the microphone pauses, the model's pending voice
-is dropped and its actions are answered as the user's input, as on macOS.
+composer has the keyboard the model is paused ("Paused while you type"),
+the microphone pauses and the model's pending voice is dropped, as on
+macOS.
 On niri the composer takes the keyboard the way a launcher does: the
 desktop's own focus keys and a click elsewhere take it back.
 
 Your hand comes first, as on macOS. Moving the pointer stops what the model
-does with the pointer (moves, clicks, drags, scrolls, reviews); a key or a
-button of yours stops everything but letting go. What the model holds is
-let go, and commands it planned on a picture taken before your input are
-skipped as stale. The model learns of it from those results only, as on
-macOS: it is told nothing in words.
+does with the pointer (moves, clicks, drags, scrolls, waits); a key or a
+button of yours stops everything. The status pill says "You have control",
+the model's ring stays grey where it stopped, and what it holds is let go.
+What the model planned before your input is skipped; what it sends while
+you work waits. When you stop for a moment control comes back by itself
+(after 0.6 s, longer the longer you worked, at most 3 s; a bar on the pill
+shows it), and the model goes on with what it planned after your input.
+**Resume** gives control back at once, **Keep control** keeps it until you
+resume. Working for 20 s pauses the model. A stray frame of the screen
+stream can look like a hand for a moment: the model's ring dims, the
+pointer holds still for at most a third of a second, and the model goes on.
+The model learns of all this from its commands' results only, as on macOS:
+it is told nothing in words.
+
+**Pause** (on the status pill, the pause shortcut or `codex-skydive-linux
+pause`) stops the model until **Resume**; what it sends meanwhile is
+answered as your input. If the model ended its turn while paused, Resume
+asks it to go on with the request "Continue.". Where the desktop cannot
+show Skydive your input at all (no cursor in the stream and no idle
+notifier), the first session says so: use Pause there.
 
 The model's keyboard is a keyboard of its own: it carries your keymap and
 follows it when you change it, and its modifiers and layout go out only with
@@ -118,7 +136,8 @@ is let go when it is interrupted and when the session ends. Text and a
 review wait until the model lets go of what it holds.
 
 The status pill says what the model is doing in its own words, "Working"
-until it has some, and stops a few seconds after the model has gone quiet.
+until it has some, with **Pause** and a stop button while it works, and
+stops a few seconds after the model has gone quiet.
 It says "Checking this action for safety…" while the server checks an
 action, and the composer's issues in macOS's words: "Connection lost", "The
 conversation ended", "Couldn’t connect to Skydive", "Action blocked by
@@ -135,7 +154,7 @@ knows the earlier ones. The memory is kept for 30 days under
 `$XDG_STATE_HOME/codex-skydive-linux/memory/`, one folder per account.
 
 When the screen locks (logind's `LockedHint`, KDE's and GNOME's screen
-savers) the model's input stops until it unlocks; a locker that tells
+savers) the model is paused until it unlocks; a locker that tells
 nobody, such as swaylock started by a key binding, goes unseen. Before the
 system sleeps the session ends.
 
@@ -160,9 +179,12 @@ rotation mid-task, the picture follows, what the model still had to do is
 skipped as stale, and the drawing tools start over.
 
 Before an action that cannot be taken back the model may ask for a review:
-the pointer goes to the place, the status pill counts the seconds down, and
-then the model acts. The continue shortcut lets it act at once; touching the
-mouse or the keyboard in that time takes the review back.
+the pointer goes to the place, the status pill counts the seconds down with
+**Continue now** and **Cancel**, and then the model acts. Continue now (or
+the continue shortcut) lets it act at once, Cancel takes the review back.
+Moving the mouse stops the countdown ("waiting for you") instead of
+cancelling it; after Continue now the pointer goes back to the place
+first. A review left waiting for 10 s, or paused, is cancelled.
 
 The model draws with macOS's ink tools: seven pens, a background marker,
 an eraser, a lasso that copies, cuts and pastes, and text labels, each at
@@ -184,8 +206,8 @@ Skydive by name in its dialogs.
 route), in the Integrations group of the settings navigation; also the
 sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
 
-- **Open Skydive**, **Stop Skydive**, **Continue a review now**: the
-  shortcuts, as above.
+- **Open Skydive**, **Stop Skydive**, **Pause or resume Skydive**,
+  **Continue or resume Skydive**: the shortcuts, as above.
 - **Custom instructions**: your own words for the model, sent at the start
   of every session the same way the macOS app does. Empty until you write
   something. What the model has to know about the desktop itself (that it is
@@ -202,7 +224,7 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
 
 ### Developer
 
-Two keys of `settings.json` have no control on the page:
+Three keys of `settings.json` have no control on the page:
 
 - `"debug_overlay": true`: a panel in the bottom-right corner of the
   overlay that lists, while Skydive is open or a task runs, every command
@@ -214,13 +236,20 @@ Two keys of `settings.json` have no control on the page:
   since the panel is in its picture.
 - `"save_task_recordings": true`: keeps the last 20 sessions under
   `$XDG_STATE_HOME/codex-skydive-linux/sessions/` (the context, every
-  message in and out, and why the session stopped).
+  message in and out, who had control, and why the session stopped).
+- `"takeover": { ... }`: the figures of the takeover (quiet period, hold,
+  suspicion limits and the others), for tuning;
+  `skydive-linux/docs/takeover.md` lists them.
 
 ## Where it differs from macOS
 
 - There is one pointer on Wayland: the model moves yours. A halo marks where
-  the model put it. For the same reason a review has no button to approve it
-  early: a hand on the mouse is the user taking over.
+  the model put it. Wayland has no event tap either, so Skydive sees your
+  hand in the screen stream's cursor and in the desktop's idle notifier,
+  both late: that is why taking over, handing back and pausing are states
+  the pill shows, which macOS does not need (`skydive-linux/docs/takeover.md`).
+  On GNOME, which has no idle notifier, a key with a still mouse is not
+  seen: Pause is the way to stop the model while typing.
 - Skydive's own surfaces are in the picture the model gets, except on KDE
   Plasma 6.6 and later, where a KWin script keeps them out of every capture.
   The model is told which, and a click of the model on Skydive's pills is
@@ -237,7 +266,7 @@ Two keys of `settings.json` have no control on the page:
   Windows one (`win` is Super), and the context says that the desktop is
   Linux.
 - Wayland has no global key tap, so Tab cannot continue a review the way it
-  does on macOS: the continue shortcut does instead.
+  does on macOS: the review card and the continue shortcut do instead.
 - On wlroots compositors, niri and Hyprland, text goes into the focused
   field through an input method (`zwp_input_method_v2`), whatever the
   layouts: GTK, Qt, Firefox, Chromium and Electron with Wayland IME (as

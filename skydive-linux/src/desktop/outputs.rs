@@ -196,6 +196,17 @@ mod tests {
         // niri: the place and the logical size, no name.
         let shared = shared_output(&stream(None, Some((1080, 350)), (2560, 1440)), &outputs);
         assert_eq!(shared.unwrap().name.as_deref(), Some("DP-3"));
+        // Mutter: the place, and a mapping id of its own that a libei
+        // region carries too; it stays with the output found.
+        let shared = shared_output(
+            &stream(Some("stream-3"), Some((1080, 350)), (2560, 1440)),
+            &outputs,
+        )
+        .unwrap();
+        assert_eq!(
+            (shared.name.as_deref(), shared.mapping_id.as_deref()),
+            (Some("DP-3"), Some("stream-3"))
+        );
         let shared = shared_output(&stream(None, Some((0, 0)), (1080, 1920)), &outputs).unwrap();
         assert_eq!(
             (shared.name.as_deref(), shared.transform),
@@ -211,37 +222,49 @@ mod tests {
         assert_eq!(shared.unwrap().name.as_deref(), Some("DP-2"));
     }
 
-    #[test]
-    fn the_shared_output_keeps_the_streams_mapping_id() {
-        let outputs = [output("Virtual-1", 0.0, 0.0, 1920.0, 1200.0)];
-        let shared =
-            shared_output(&stream(Some("abc"), Some((0, 0)), (1920, 1200)), &outputs).unwrap();
-        assert_eq!(shared.mapping_id.as_deref(), Some("abc"));
-        assert_eq!(shared.logical.width, 1920.0);
+    /// How niri (smithay's `Transform::transform_point_in`, from
+    /// `compute_absolute_location`) and wlroots place an absolute motion
+    /// given in the output's untransformed space, as fractions of the
+    /// picture: the inverse `to_panel` must undo.
+    fn compositor_places(transform: Transform, (x, y): (f64, f64)) -> (f64, f64) {
+        match transform {
+            Transform::_90 => (1.0 - y, x),
+            Transform::_180 => (1.0 - x, 1.0 - y),
+            Transform::_270 => (y, 1.0 - x),
+            Transform::Flipped => (1.0 - x, y),
+            Transform::Flipped90 => (y, x),
+            Transform::Flipped180 => (x, 1.0 - y),
+            Transform::Flipped270 => (1.0 - y, 1.0 - x),
+            _ => (x, y),
+        }
     }
 
     #[test]
-    fn a_turned_output_takes_the_pointer_in_its_own_space() {
+    fn a_turned_output_takes_the_pointer_where_the_compositor_turns_it_back() {
         // The top left of the picture, on a panel turned a quarter: its
         // bottom left corner.
         assert_eq!(to_panel(Transform::_90, (0.0, 0.0)), (0.0, 1.0));
-        assert_eq!(to_panel(Transform::_270, (0.0, 0.0)), (1.0, 0.0));
-        assert_eq!(to_panel(Transform::Flipped180, (0.25, 0.1)), (0.25, 0.9));
-        assert_eq!(to_panel(Transform::Normal, (0.25, 0.1)), (0.25, 0.1));
-        assert!(turns(Transform::_90));
-        assert!(!turns(Transform::_180));
-    }
-
-    #[test]
-    fn rectangles_scale_and_contain() {
-        let pill = Rect {
-            x: 680.0,
-            y: 12.0,
-            width: 560.0,
-            height: 52.0,
-        };
-        assert!(pill.contains(700.0, 30.0));
-        assert!(!pill.contains(679.0, 30.0));
-        assert_eq!(pill.scaled(0.5).width, 280.0);
+        // A point off every axis of symmetry, so a swapped or mirrored arm
+        // shows.
+        let point = (0.2, 0.7);
+        for transform in [
+            Transform::Normal,
+            Transform::_90,
+            Transform::_180,
+            Transform::_270,
+            Transform::Flipped,
+            Transform::Flipped90,
+            Transform::Flipped180,
+            Transform::Flipped270,
+        ] {
+            let (x, y) = compositor_places(transform, to_panel(transform, point));
+            assert!(
+                (x - point.0).abs() < 1e-12 && (y - point.1).abs() < 1e-12,
+                "{transform:?}: {:?}",
+                (x, y)
+            );
+        }
+        assert!(turns(Transform::_90) && turns(Transform::Flipped270));
+        assert!(!turns(Transform::_180) && !turns(Transform::Flipped));
     }
 }

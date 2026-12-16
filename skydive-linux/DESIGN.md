@@ -6,8 +6,7 @@ channel). It does what macOS Skydive 26.1213.1002518 does, in macOS's
 words. It differs only where Linux forces it to: portals and compositors,
 global shortcuts, and the server's `windows` keyboard profile (Ctrl
 shortcuts, a `win` key) with a context line that says the desktop is
-Linux. The evidence for every rule below is in the task notes
-(`mac-audit-2.md` and `audit-2/*.md`).
+Linux.
 
 ## Owners
 
@@ -17,11 +16,15 @@ Four owners, and nothing shared between them but channels.
 |---|---|---|
 | surfaces (`ui`) | main, GPUI | windows, views, the text being typed |
 | core (`core`) | one, tokio current-thread | `State`, `Settings`, the `Session`, the bus, both sockets |
-| hands (`hands`) | one per session, calloop | input devices, the pointer's place, user-hand judgement, glides and waits |
-| media (`session::media`) | GStreamer's | the pipeline; posts `MediaEvent`s to core |
+| hands (`hands`) | one per session, calloop | input devices, the pointer's place, the witnesses of the user's hand, glides and waits |
+| media (`media`) | GStreamer's | the pipeline; posts `MediaEvent`s to core |
 
 Core publishes an `Arc<Snapshot>` on a watch channel; the surfaces draw
 it and send `UiAction`s. The session sends `ToHands` and gets `FromHands`.
+Who has the devices is the session's `takeover::Arbiter`: the hands report
+what they see of the user, the arbiter decides, and the session carries the
+decision out as the hands' mode and the executor's gate
+(`docs/takeover.md`).
 
 ## Data flow of a command
 
@@ -31,7 +34,8 @@ data channel ─▶ wire::Incoming::decode ─▶ session::executor
       batch_seq check (starts at 1, +1)
       begin/delta  ─▶ ink previews, streamed text (off: Statsig default)
       ready        ─▶ wire::Command::decode(picture, clock)   invalid → failed/invalid_command (+client.error)
-                   ─▶ stale check (display fence, no picture, planned before the user's hand) → skipped/stale_context
+                   ─▶ stale check (display fence, no picture, planned before the user's input) → skipped/stale_context
+                   ─▶ control gate (the user has control: held ≤ 4 s; paused: interrupted/user_input)
                    ─▶ review gate  (a review running or pending refuses other commands)
                    ─▶ route: ink engine │ inspect │ hands │ stop/hangup
 results ◀─ one `computer.command.results` per command, at its end, with held_modifiers
@@ -49,26 +53,29 @@ main.rs              CLI verbs; clock::start(); seat; core thread; ui::run
 clock.rs             session clock (seconds), NTP/Unix conversions
 picture.rs           macOS picture/inspect sizes (edge 1024, 768/2048 tiles), text size, picture ↔ points
 config.rs            paths, Settings, the settings page (sections/controls) and its changes
-auth.rs              codex app-server: credentials, refresh on 401
-control.rs           control socket, ChatGPT settings socket
+sockets.rs           the control socket and ChatGPT's settings socket, as wire protocols
 core.rs              the event loop: requests, UI actions, shortcuts, session events
-state.rs             State, Snapshot, Phase
+state.rs             State, Snapshot, Phase; the pill's lines and buttons, the halo
 issue.rs             ComposerIssue: macOS's titles, details, buttons
+takeover.rs          who has the devices: the arbiter (Model, Suspect, User, Returning, Paused)
 desktop/             survey, plan, portal, outputs, describe (context), shortcuts, lock, exclude
 input/               trait Input (output points), ei, wlr, typing, keymap
-hands/               physical execution: moves, clicks, keys, text, scroll, review; the user's hand
+hands/               physical execution: moves, clicks, keys, text, scroll, review;
+  witness.rs         the cursor and seat witnesses of the user's hand; idle.rs the idle notifier
 ink/                 the ink engine: decode, per-tool state, playback, canvas, drawings
 memory/              the server's memory: records, the store (state file + journal), offer, edits, pages, attachments
+server/              the server: Service (the seam the replay harness answers), auth (codex
+                     app-server credentials), transport (offer, POST realtime/sd, error classes,
+                     tbo/primary), wire (every data channel event, both ways)
+media/               pipeline, webrtcbin, encoders, voice sender, data channel;
+                     capture (picture scaling, inspect frames, capture stamps), sei, abs_capture_time
 session/
-  mod.rs             Session: start steps, running, ending; owns media, hands, executor
-  wire.rs            every data channel event, both ways
+  mod.rs             Session: start steps, running, ending, resume; owns media, hands, executor, arbiter
   executor.rs        command lifecycle: batches, fence, gate, inspect, results, telemetry
-  transport.rs       the offer, POST realtime/sd, error classes, tbo/primary
-  media.rs           pipeline, webrtcbin, encoder, voice sender, data channel
-  capture.rs         ScreenCast branch: picture scaling, inspect frames, capture stamps
-  sei.rs             STIME and the second SEI per access unit
   link.rs, debug.rs, record.rs   debug panel figures, command words, recordings
 ui/                  shell (layer-shell | X11), views (composer, status, overlay)
+x11.rs               the X11 windows' needs without layer-shell: click-through, above, placement
+bin/                 stand tools (--features stand): skydive-stand
 ```
 
 ## Rules by area
@@ -96,11 +103,21 @@ duration `600·ln(1+d/100)/ln 7/rate` s (rate 2600 deliberate, 5200
 balanced, fast instant), exp ease, 8 ms steps. Click = 32 ms press at the
 pointer. Scroll: wheel pixels as logical pixels, unscaled. Text: 0.25 ms
 per key event. Validation at run: held key, held button, release before
-text/confirm. The user's hand ends the running command
-`interrupted/user_input` and drops the queue as `skipped/stale_context`.
-Review: glide to the target, count down, Tab continues (consumed); the
-confirm ends `succeeded` with `output.review` elapsed/continued, or
-`interrupted/review_cancelled`.
+text/confirm. Every use of the devices is stamped before and after the
+call, so the seat witness never takes the hands' own input (a text that
+waits for an input method) for the user's. Review: glide to the target,
+count down; the confirm ends `succeeded` with `output.review`
+elapsed/continued, or `interrupted/review_cancelled`.
+
+**The user's hand.** `docs/takeover.md`. The witnesses report, the arbiter
+decides: an off-trail cursor sample freezes the hands until a second sample
+or the seat confirms it (else it is dismissed), seat input is believed at
+once. A takeover cuts the running command once (`interrupted/user_input`),
+skips the queue (`skipped/stale_context`) and holds what comes until control
+returns by itself (600 ms + a quarter of the takeover, at most 3 s) or the
+user hands it back; a takeover of 20 s becomes a pause. Pause answers
+everything `interrupted/user_input` at once. A review is frozen by the hand,
+not cancelled.
 
 **Ink.** `computer.ink` decoded and validated as macOS's translator and
 parser do; per-tool state (colour, size, speed, position, gesture) for
@@ -173,15 +190,21 @@ button; SIGTERM and a 30 s wait on quit.
 - Reconnect only when the transport drops or the server asks for the
   committed snapshot; a server close is "The conversation ended" with Try
   Again.
-- Focusing the composer while the model works releases what is held,
-  answers the running command and later ones `interrupted/user_input`,
-  sends `audio_clear` and pauses the mic until focus leaves.
+- Focusing the composer pauses the model (macOS's composer pause): what is
+  held is let go, the running command and later ones are answered
+  `interrupted/user_input`, `audio_clear` is sent and the mic pauses until
+  focus leaves. The lock pauses the same way until unlock.
+- The user's hand gets states macOS does not show (Suspect, User,
+  Returning, Paused) and a pill for them: the witnesses are inexact and the
+  pointer is shared, so a takeover must be visible, end by itself and be
+  undoable. On the wire it stays macOS's codes.
 - Streaming typing is off (text is typed at `ready`); `computer.input.nack`
   is not sent.
 - Esc twice within 1 s stops ("Escape pressed twice"), with no hint pill.
-- Settings: Open/Stop/Continue shortcuts (portal bindings), Custom
+- Settings: Open/Stop/Pause/Continue shortcuts (portal bindings), Custom
   instructions, Mouse speed, Open with voice, Start with ChatGPT; a Screen
   sharing section with Forget. Debug overlay and task recordings are
-  developer keys in `settings.json`, not on the page.
+  developer keys in `settings.json`, not on the page, as are the takeover
+  figures (`takeover`).
 
 See `TODO.md` for what is not done and why.
