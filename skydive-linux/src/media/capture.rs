@@ -280,6 +280,125 @@ pub fn branch(
     )
 }
 
+/// Mend the DMA-BUF frames whose memory says it is shorter than the planes
+/// placed in it: the memory is made again over the buffer's whole file.
+/// niri says every DMA-BUF frame is one byte long (consumers are to ignore
+/// the size); where GL cannot import the buffer (niri on virgl), its upload
+/// falls back to copying a whole frame out of that one byte and crashes. A
+/// frame that cannot be mended is dropped.
+pub fn mend_short_dmabufs(pad: &gst::Pad) {
+    let mender = Mutex::new(Mender::default());
+    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let dmabuf = pad.current_caps().is_some_and(|caps| {
+            caps.features(0)
+                .is_some_and(|features| features.contains("memory:DMABuf"))
+        });
+        let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_mut().filter(|_| dmabuf) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Err(why) = holds_its_planes(buffer) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let mut mender = lock(&mender);
+        let mended = mender.mend(buffer);
+        if !mender.told {
+            mender.told = true;
+            let what = if mended.is_some() {
+                "read over their whole buffers"
+            } else {
+                "dropped"
+            };
+            eprintln!("skydive: DMA-BUF frames short of their planes ({why}): {what}");
+        }
+        match mended {
+            Some(memory) => {
+                buffer.make_mut().replace_memory(0, memory);
+                gst::PadProbeReturn::Ok
+            }
+            None => gst::PadProbeReturn::Drop,
+        }
+    });
+}
+
+/// The memories made again, one for each of the stream's buffers, kept so
+/// that GL's upload imports each buffer once, as it would the stream's own.
+#[derive(Default)]
+struct Mender {
+    allocator: Option<gstreamer_allocators::DmaBufAllocator>,
+    /// By the buffer's inode: descriptors are numbers the stream reuses.
+    made: std::collections::HashMap<u64, gst::Memory>,
+    told: bool,
+}
+
+impl Mender {
+    /// More than a stream keeps in flight: past it, buffers came anew.
+    const MOST: usize = 32;
+
+    /// The one DMA-BUF memory of a frame over its file's whole length,
+    /// where that holds the planes.
+    fn mend(&mut self, buffer: &gst::BufferRef) -> Option<gst::Memory> {
+        use gstreamer_allocators::prelude::*;
+        use std::os::fd::BorrowedFd;
+        if buffer.n_memory() != 1 {
+            return None;
+        }
+        let memory = buffer.peek_memory(0);
+        let dmabuf = memory.downcast_memory_ref::<gstreamer_allocators::DmaBufMemory>()?;
+        if memory.offset() != 0 {
+            return None;
+        }
+        // SAFETY: the memory owns the descriptor and outlives this borrow.
+        let fd = unsafe { BorrowedFd::borrow_raw(dmabuf.fd()) };
+        let inode = rustix::fs::fstat(fd).ok()?.st_ino as u64;
+        if let Some(made) = self.made.get(&inode) {
+            return Some(made.clone());
+        }
+        let length = rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0)).ok()? as usize;
+        let meta = buffer.meta::<gst_video::VideoMeta>()?;
+        planes_fit(meta.offset(), meta.stride(), meta.height(), length).ok()?;
+        let own = fd.try_clone_to_owned().ok()?;
+        let allocator = self
+            .allocator
+            .get_or_insert_with(gstreamer_allocators::DmaBufAllocator::new);
+        // SAFETY: `own` is a descriptor of this process, handed over.
+        let made = unsafe { allocator.alloc_dmabuf(own, length) }.ok()?;
+        if self.made.len() == Self::MOST {
+            self.made.clear();
+        }
+        self.made.insert(inode, made.clone());
+        Some(made)
+    }
+}
+
+/// Whether a frame's memory holds every plane its video meta places in it.
+fn holds_its_planes(buffer: &gst::BufferRef) -> Result<(), String> {
+    let size = buffer.size();
+    if buffer.n_memory() == 0 || size == 0 {
+        return Err("no memory".into());
+    }
+    let Some(meta) = buffer.meta::<gst_video::VideoMeta>() else {
+        return Ok(());
+    };
+    planes_fit(meta.offset(), meta.stride(), meta.height(), size)
+}
+
+/// Every plane starts inside `size` bytes, and a single plane of `height`
+/// rows ends inside them.
+fn planes_fit(offsets: &[usize], strides: &[i32], height: u32, size: usize) -> Result<(), String> {
+    for (plane, offset) in offsets.iter().enumerate() {
+        if *offset >= size {
+            return Err(format!("plane {plane} at {offset} of {size} bytes"));
+        }
+    }
+    if let ([offset], [stride]) = (offsets, strides) {
+        let end = offset + stride.unsigned_abs() as usize * height as usize;
+        if end > size {
+            return Err(format!("{end} bytes of frame in {size}"));
+        }
+    }
+    Ok(())
+}
+
 /// Size the frames anew in a running pipeline; `frame` is the upright
 /// stream's size, where known. The encoder takes the new frames as they
 /// come, on the same track.
@@ -507,6 +626,7 @@ impl Screen {
         let pad = capture
             .static_pad("src")
             .context("pipewiresrc has no source pad")?;
+        mend_short_dmabufs(&pad);
         abs_capture_time::stamp_captures(&pad);
         let spacing = Arc::new(AtomicU64::new(nanos(frame_rate(None))));
         pace(pipeline, spacing.clone())?;
@@ -790,6 +910,17 @@ fn pace(pipeline: &gst::Pipeline, spacing: Arc<AtomicU64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dmabuf_frame_must_hold_the_planes_it_places() {
+        // niri on virgl: a 4K XR24 frame whose memory says it is one byte.
+        let (offsets, strides) = ([0], [3840 * 4]);
+        assert!(planes_fit(&offsets, &strides, 2160, 1).is_err());
+        assert!(planes_fit(&offsets, &strides, 2160, 3840 * 4 * 2160).is_ok());
+        // Two planes: only where each starts is known.
+        assert!(planes_fit(&[0, 4096], &[64, 32], 64, 4096).is_err());
+        assert!(planes_fit(&[0, 4096], &[64, 32], 64, 6144).is_ok());
+    }
 
     #[test]
     fn a_place_in_a_turned_frame_is_put_upright_with_the_picture() {

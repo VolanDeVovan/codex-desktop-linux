@@ -331,6 +331,12 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
             let pipeline = gst::parse::launch(&format!(
                 "{screen} ! videoconvert ! pngenc snapshot=true ! filesink location=\"{file}\""
             ))?;
+            let source = pipeline
+                .downcast_ref::<gst::Bin>()
+                .and_then(|bin| bin.by_name(skydive::media::capture::SOURCE))
+                .and_then(|source| source.static_pad("src"))
+                .context("the picture's capture")?;
+            skydive::media::capture::mend_short_dmabufs(&source);
             pipeline.set_state(gst::State::Playing)?;
             let message = pipeline
                 .bus()
