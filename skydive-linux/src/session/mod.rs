@@ -382,6 +382,16 @@ fn ends_session(code: &str, kind: Option<&str>) -> bool {
         )
 }
 
+impl Drop for Session {
+    /// Over for good (a lost connection resumes in the same session): a
+    /// task still under way waits for the user, as when macOS quits.
+    fn drop(&mut self) {
+        if let Some(memory) = &mut self.memory {
+            memory.ended(memory::now());
+        }
+    }
+}
+
 impl Session {
     pub fn start(start: Start, state: &mut State) -> Self {
         let post = start.post.clone();

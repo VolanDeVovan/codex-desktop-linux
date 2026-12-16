@@ -28,7 +28,7 @@ use base64::Engine;
 use serde_json::Value;
 
 use record::{HistorySession, Invalid, Mutation};
-pub use store::{Applied, Current, Offered, Store};
+pub use store::{Applied, Current, Offered, Pause, Store};
 
 /// The largest memory update macOS assembles from chunks, and the largest
 /// set of attachment bytes it takes for one.
@@ -157,7 +157,12 @@ impl Conversation {
         let current = match (resume, self.store.current.clone()) {
             (true, Some(current)) => current,
             (true, None) => anyhow::bail!("no history session to resume"),
-            (false, _) => self.store.begin()?,
+            (false, _) => {
+                // A task still under way was left by a session that never
+                // ended: the helper crashed or was killed.
+                self.store.pause_unfinished(Pause::Crashed, now)?;
+                self.store.begin()?
+            }
         };
         let offered = self.store.offer(now);
         self.deferred = offered.deferred;
@@ -168,6 +173,14 @@ impl Conversation {
         };
         self.offer = Some(offer.clone());
         Ok(offer)
+    }
+
+    /// The session is over for good: what is under way waits for the
+    /// user to ask for it again.
+    pub fn ended(&mut self, now: f64) {
+        if let Err(err) = self.store.pause_unfinished(Pause::Quit, now) {
+            eprintln!("skydive: memory: {err:#}");
+        }
     }
 
     /// `session.created`: the server must continue the offered history
@@ -491,6 +504,42 @@ mod tests {
         assert_eq!(next.history.number, 2);
         assert_ne!(next.history.id, fresh.history.id);
         assert_eq!(next.state["tasks"][0]["id"], 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_task_left_under_way_waits_for_the_user() {
+        let (mut conversation, root) = conversation("paused");
+        conversation.offer(false, 1e9).unwrap();
+        let tasks = json!([task(1, "active"), task(2, "done")]);
+        let whole = Mutation::decode(&edit("u1", 0, tasks)).unwrap();
+        conversation.update(UpdateBody::Whole(whole)).unwrap();
+        let state = |offer: &Offer, id: usize| {
+            let task = &offer.state["tasks"][id];
+            (task["state"].clone(), task["reason"].clone())
+        };
+        // A lost connection resumes the task as it was.
+        let resumed = conversation.offer(true, 1e9).unwrap();
+        assert_eq!(state(&resumed, 0).0, "active");
+
+        // The session ends: the task is paused, on the disk.
+        conversation.ended(1_797_000_100.0);
+        let mut reopened = Conversation::over(Store::open(&root, "acct"));
+        let next = reopened.offer(false, 1_797_000_200.0).unwrap();
+        let (paused, why) = state(&next, 0);
+        assert_eq!(paused, "queued");
+        assert!(why.as_str().unwrap().contains("the user quit the app"));
+        assert_eq!(next.state["tasks"][0]["deactivated"], 1_797_000_100.0);
+        assert_eq!(state(&next, 1), (json!("done"), Value::Null));
+
+        // A session that never ended (a crash) leaves it active: the next
+        // fresh session pauses it.
+        let again = Mutation::decode(&edit("u2", 1, json!([task(1, "active")]))).unwrap();
+        reopened.update(UpdateBody::Whole(again)).unwrap();
+        let after_crash = reopened.offer(false, 1_797_000_300.0).unwrap();
+        let (paused, why) = state(&after_crash, 0);
+        assert_eq!(paused, "queued");
+        assert!(why.as_str().unwrap().contains("the app crashed"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

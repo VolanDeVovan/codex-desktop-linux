@@ -325,6 +325,24 @@ impl State {
         self.drop_tasks_but(&kept) || items != self.items.len()
     }
 
+    /// Put the tasks still under way aside, as macOS does when it quits
+    /// or comes back after a crash: queued, with the reason the model
+    /// reads, so that a new session does not take them up by itself.
+    /// Whether any was.
+    fn pause_unfinished(&mut self, reason: &str, now: f64) -> bool {
+        let mut paused = false;
+        for task in self.tasks.values_mut() {
+            if task.state == TaskState::Active {
+                task.state = TaskState::Queued;
+                task.changed = Some(now);
+                task.deactivated = Some(now);
+                task.reason = Some(reason.to_string());
+                paused = true;
+            }
+        }
+        paused
+    }
+
     /// "Reset Skydive's memory": shared notes, completed tasks and the
     /// session history go; unfinished tasks, their notes and the items
     /// those still cite stay.
@@ -386,6 +404,28 @@ impl State {
             snapshot,
             revision: self.revision,
             deferred,
+        }
+    }
+}
+
+/// Why the tasks still under way are paused, in macOS's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pause {
+    /// The session ended with a task under way.
+    Quit,
+    /// A fresh session finds a task under way: the last one never ended.
+    Crashed,
+}
+
+impl Pause {
+    fn reason(self) -> &'static str {
+        match self {
+            Pause::Quit => {
+                "This task was automatically paused because the user quit the app. Resume this task on user request."
+            }
+            Pause::Crashed => {
+                "This task was automatically paused because the app crashed. Resume this task on user request."
+            }
         }
     }
 }
@@ -670,6 +710,14 @@ impl Store {
             self.forget_unused_attachments();
         }
         self.state.offer()
+    }
+
+    /// The tasks still under way are paused (see [`Pause`]), on the disk.
+    pub fn pause_unfinished(&mut self, why: Pause, now: f64) -> Result<()> {
+        if !self.state.pause_unfinished(why.reason(), now) {
+            return Ok(());
+        }
+        self.save()
     }
 
     /// "Reset Skydive's memory".

@@ -151,7 +151,12 @@ one is `storage_failure`; a base other than the current revision is
 folded into `memory.json` (temporary file, fsync, rename) when the store
 opens, when a session begins and past 8 MiB; a line a crash cut short was
 never answered and is dropped. Items and tasks older than 30 days are
-pruned as macOS's SQL prunes them, at each offer. A dropped transport or
+pruned as macOS's SQL prunes them, at each offer. A task still active
+when the session ends, or found active by a fresh session (the helper
+died), is queued with macOS's reason ("automatically paused because the
+user quit the app" / "the app crashed. Resume this task on user
+request."), so that the next session does not take it up by itself. A
+dropped transport or
 `task_state_conflict` resumes up to three times (1, 2, 4 s); a resume the
 server refuses is "Couldn’t restore the conversation". "Reset Skydive's
 memory" (Settings → Skydive → Memory) clears every account's state while no
