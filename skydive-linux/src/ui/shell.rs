@@ -18,9 +18,10 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use super::overlay::Overlay;
 use super::views::{
     BLOSSOM_SIZE, BUTTON_TEXT, CARD_DETAIL_TEXT, CARD_LINE, CARD_PADDING, CARD_WIDTH,
-    COMPACT_HEIGHT, COMPOSER_HEIGHT, Composer, Overlay, STATUS_GAP, STATUS_HEIGHT, STATUS_PADDING,
+    COMPACT_HEIGHT, COMPOSER_HEIGHT, Composer, STATUS_GAP, STATUS_HEIGHT, STATUS_PADDING,
     STATUS_TEXT, STOP_DIAMETER, Status, TOP_OFFSET, button_width,
 };
 use super::{Act, Shown, UiAction};

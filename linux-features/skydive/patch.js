@@ -16,7 +16,7 @@ const { listWebviewScriptAssets } = require("../../scripts/patches/lib/assets.js
 // - sidebar: the Skydive button right of the profile, as on macOS.
 
 const HANDLER_NAME = "linux-skydive";
-const RUNTIME_VERSION = "codex-linux-skydive-v2";
+const RUNTIME_VERSION = "codex-linux-skydive-v3";
 
 function warn(message, patchName) {
   console.warn(`WARN: ${message} - skipping ${patchName}`);
@@ -119,7 +119,7 @@ function runtimeEntryServicesModule(source) {
 function webviewRuntimeSource(servicesModule) {
   return inlineSource("webview-runtime.js")
     .replace("__SERVICES__", () => servicesModule)
-    .replace("__GLYPHS__", () => JSON.stringify(LAUNCHER_GLYPHS))
+    .replace("__GLYPH__", () => JSON.stringify(LAUNCHER_GLYPH))
     .replace("__SETTINGS_PATH__", () => JSON.stringify(SETTINGS_PATH));
 }
 
@@ -244,19 +244,20 @@ function extractedPatchStatus(result, warnings) {
   return result.changed > 0 ? "applied" : "already-applied";
 }
 
-// The glyphs: a six-petal blossom with a pointer in it (Skydive's mark), a
-// chevron while the composer is shown, a stop button while a task runs.
+// The glyph: a six-petal blossom with a pointer in it (Skydive's mark) while
+// Skydive is closed, a chevron while the composer is shown, a stop disc while
+// a task runs. All three are drawn at once and the svg's
+// `data-skydive-state` picks one; the webview runtime's style cross-fades
+// them with macOS's blur and scale, 350 ms (160 ms while returning).
 const BLOSSOM =
   "M6.76 4.38A3.3 3.3 0 0 1 13.24 4.38A3.3 3.3 0 0 1 16.48 10A3.3 3.3 0 0 1 13.24 15.62" +
   "A3.3 3.3 0 0 1 6.76 15.62A3.3 3.3 0 0 1 3.52 10A3.3 3.3 0 0 1 6.76 4.38Z";
 const POINTER = "M7.05 6.55 13.35 9.2 10.75 10.75 9.2 13.35Z";
-const LAUNCHER_GLYPHS = {
-  closed: `<path d="${BLOSSOM}${POINTER}" fill="light-dark(#303238, white)" fill-opacity=".44" fill-rule="evenodd"/>`,
-  visible: '<path d="M5.5 8 10 12.5 14.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
-  working:
-    '<path d="M10 1.75a8.25 8.25 0 1 1 0 16.5a8.25 8.25 0 1 1 0-16.5ZM8 7h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z" ' +
-    'fill="currentColor" fill-rule="evenodd"/>',
-};
+const LAUNCHER_GLYPH =
+  `<g class="sd-blossom"><path d="${BLOSSOM}${POINTER}" fill="light-dark(#303238, white)" fill-opacity=".44" fill-rule="evenodd"/></g>` +
+  '<path class="sd-fade sd-chevron" d="M5 7.5 10 12.5 15 7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>' +
+  '<path class="sd-fade sd-stop" d="M10 1.25a8.75 8.75 0 1 1 0 17.5 8.75 8.75 0 1 1 0-17.5Z M7.8 6.8h4.4q1 0 1 1v4.4q0 1-1 1H7.8q-1 0-1-1V7.8q0-1 1-1Z" ' +
+  'fill="currentColor" fill-rule="evenodd"/>';
 const NAV_GLYPH =
   `<path d="${BLOSSOM}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>` +
   `<path d="${POINTER}" fill="currentColor"/>`;
@@ -415,25 +416,53 @@ const applySettingsPatch = extractedPatch("Skydive settings section", SETTINGS_N
 // meter and update button as `trailing`; the button joins `trailing`. It is
 // drawn with the footer's own icon button, tooltip and context menu (the
 // ones of the update button beside it; the glyph is scaled to two thirds of
-// the button the way macOS's own class does), and takes its state and actions from
-// the webview runtime's `codexLinuxSkydiveLauncher`. Without the runtime it
-// renders nothing.
+// the button the way macOS's own class does), reports a failed open or stop
+// with the footer module's own danger toast, as macOS does, and takes its
+// state and actions from the webview runtime's `codexLinuxSkydiveLauncher`.
+// Without the runtime it renders nothing.
 const LAUNCHER = "codexLinuxSkydiveLauncher";
 const LAUNCHER_NEEDLES = ["alignTrailingWithRows:!0", `function ${LAUNCHER}(`];
 
-function launcherSource({ jsx, react, tooltip, button, menu }) {
+function launcherSource({ jsx, react, tooltip, button, menu, toast }) {
   const j = `(0,${jsx}.jsx)`;
+  // The toast scope is a hook: it is read on every render, before the
+  // early return.
+  const scope = toast ? `let skydiveToasts=${toast.hook}.g(${toast.scope}.u);` : "";
+  const report = toast ? `(skydiveTitle,skydiveMessage)=>skydiveToasts.get(${toast.toasts}.I).danger(skydiveTitle,{description:skydiveMessage})` : "";
   return (
     `;function ${LAUNCHER}Subscribe(e){let t=globalThis.${LAUNCHER};return t?t.subscribe(e):()=>{}}` +
     `function ${LAUNCHER}Snapshot(){let e=globalThis.${LAUNCHER};return e?e.snapshot():null}` +
-    `function ${LAUNCHER}(){let e=(0,${react}.useSyncExternalStore)(${LAUNCHER}Subscribe,${LAUNCHER}Snapshot);` +
+    `function ${LAUNCHER}(){${scope}let e=(0,${react}.useSyncExternalStore)(${LAUNCHER}Subscribe,${LAUNCHER}Snapshot);` +
     `return null==e?null:${j}(${menu},{items:e.menu,children:${j}("div",{className:"contents",children:` +
     `${j}(${tooltip},{side:"top",content:e.label,children:${j}(${button},{"data-skydive-launcher":!0,pill:!0,selected:!1,` +
-    `"aria-label":e.label,"aria-expanded":e.expanded,disabled:e.pending,disabledTone:"relaxed",onClick:e.activate,` +
-    `children:${j}("svg",{"aria-hidden":"true","data-no-autosize":!0,width:"100%",height:"100%",viewBox:"0 0 20 20",` +
+    `"aria-label":e.label,"aria-expanded":e.expanded,disabled:e.pending,disabledTone:"relaxed",onClick:()=>e.activate(${report}),` +
+    `children:${j}("svg",{"aria-hidden":"true","data-no-autosize":!0,"data-skydive-state":e.state,` +
+    `"data-returning":String("returning"===e.state),width:"100%",height:"100%",viewBox:"0 0 20 20",` +
     `style:{overflow:"visible",scale:"0.666667"},` +
     `dangerouslySetInnerHTML:{__html:e.icon}})})})})})}`
   );
+}
+
+// The toasts the footer module raises elsewhere:
+// `<scope>=<hook>.g(<store>.u)` and later `<scope>.get(<toasts>.I).danger(`.
+// Optional: without it a failure shows in the button's label for a while.
+function toastReferences(body, imports) {
+  const calls = [...body.matchAll(new RegExp(`(?<![\\w$.])(${ID})\\.get\\((${ID})\\.I\\)\\.danger\\(`, "g"))];
+  const toasts = new Set(calls.map((call) => call[2]));
+  if (toasts.size !== 1) return null;
+  const tally = new Map();
+  for (const call of calls) {
+    const assignment = new RegExp(`(?<![\\w$.])${escapeRegExp(call[1])}=(${ID})\\.g\\((${ID})\\.u\\)`, "g");
+    const before = [...body.slice(0, call.index).matchAll(assignment)].at(-1);
+    if (before == null) continue;
+    const key = `${before[1]} ${before[2]}`;
+    tally.set(key, (tally.get(key) ?? 0) + 1);
+  }
+  const best = [...tally].sort((x, y) => y[1] - x[1])[0];
+  if (best == null) return null;
+  const [hook, scope] = best[0].split(" ");
+  const references = { hook, scope, toasts: [...toasts][0] };
+  return imported(imports, ...Object.values(references)) ? references : null;
 }
 
 function sidebarButtonContract(assets) {
@@ -467,10 +496,12 @@ function sidebarButtonContract(assets) {
     unique(wrapperBody, new RegExp(`\\(0,${j}\\.jsx\\)\\((${REF}),\\{items:${ID},children:${ID}\\}\\)`, "g"));
   const reactNames = new Set([...body.matchAll(new RegExp(`\\(0,(${ID})\\.use(?:State|Effect|SyncExternalStore)\\)\\(`, "g"))].map((match) => match[1]));
   if (!update || !tooltip || !menu || reactNames.size !== 1) throw Error("could not resolve the sidebar footer's button, tooltip and menu");
+  const imports = moduleImports(body, module.params[2]);
   const references = { jsx, react: [...reactNames][0], tooltip: tooltip[1], button: update[2], menu: menu[1] };
-  if (!imported(moduleImports(body, module.params[2]), ...Object.values(references))) {
+  if (!imported(imports, ...Object.values(references))) {
     throw Error("could not resolve the sidebar footer's imports");
   }
+  references.toast = toastReferences(body, imports);
   const insertAt = site.index + site[0].length - "]})})".length;
   return [
     { asset, start: insertAt, end: insertAt, text: `,${mounted}` },

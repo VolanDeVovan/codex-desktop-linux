@@ -3,6 +3,9 @@
    file is injected into the main bundle as text; it has no line comments
    and every statement ends with a semicolon or a brace. */
 var codexLinuxSkydiveRuntime = null;
+function codexLinuxSkydiveIdle() {
+  return { visible: false, working: false, returning: false, settingsReady: false, canReopen: false };
+}
 function codexLinuxSkydiveHost() {
   if (codexLinuxSkydiveRuntime) return codexLinuxSkydiveRuntime;
   const net = require(`node:net`);
@@ -21,9 +24,11 @@ function codexLinuxSkydiveHost() {
     sequence: 0,
     pending: new Map(),
     waiters: [],
-    launcher: { visible: false, working: false, settingsReady: false, canReopen: false },
+    launcher: codexLinuxSkydiveIdle(),
     version: 0,
     watchers: new Set(),
+    stopping: null,
+    graceMs: 30000,
   };
   function changed() {
     state.version += 1;
@@ -81,6 +86,7 @@ function codexLinuxSkydiveHost() {
       const launcher = {
         visible: message.visible === true,
         working: message.working === true,
+        returning: message.returning === true,
         settingsReady: message.settingsReady === true,
         canReopen: message.canReopen === true,
       };
@@ -103,7 +109,7 @@ function codexLinuxSkydiveHost() {
     const gone = () => {
       if (state.client !== socket) return;
       state.client = null;
-      state.launcher = { visible: false, working: false, settingsReady: false, canReopen: false };
+      state.launcher = codexLinuxSkydiveIdle();
       changed();
       for (const [sequence, waiting] of state.pending) {
         clearTimeout(waiting.timer);
@@ -174,6 +180,7 @@ function codexLinuxSkydiveHost() {
     }
   }
   function ensure() {
+    if (state.stopping) return Promise.reject(Error(`ChatGPT is quitting`));
     if (state.client) return Promise.resolve();
     if (!state.starting) {
       state.starting = (async () => {
@@ -197,14 +204,16 @@ function codexLinuxSkydiveHost() {
     state.client.write(JSON.stringify({ sequence: 0, ...message }) + `\n`);
     return { ok: true };
   }
-  async function ask(message) {
+  /* As macOS: 10 s for a read, 120 s for a change, which may wait on the
+     desktop's own dialogs. */
+  async function ask(message, timeoutMs) {
     await ensure();
     const sequence = ++state.sequence;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         state.pending.delete(sequence);
         reject(Error(`The Skydive helper did not answer`));
-      }, 6000);
+      }, timeoutMs);
       state.pending.set(sequence, { resolve, reject, timer });
       state.client.write(JSON.stringify({ sequence, ...message }) + `\n`);
     });
@@ -239,7 +248,7 @@ function codexLinuxSkydiveHost() {
           message.id = body.id;
           message.value = String(body.value ?? ``);
         }
-        const reply = await ask(message);
+        const reply = await ask(message, message.id == null ? 10000 : 120000);
         return typeof reply.error === `string` ? { error: reply.error } : { sections: reply.sections ?? [] };
       }
       case `open`:
@@ -262,11 +271,55 @@ function codexLinuxSkydiveHost() {
     try {
       state.server?.close();
     } catch {}
+    state.server = null;
     try {
       if (state.dir) fs.rmSync(state.dir, { recursive: true, force: true });
     } catch {}
+    state.dir = null;
   }
-  codexLinuxSkydiveRuntime = { ensure, handle, installed, shutdown, startsWithChatGPT, state };
+  function running() {
+    const child = state.child;
+    return child != null && child.exitCode == null && child.signalCode == null;
+  }
+  /* Quitting with the helper running: close the socket, ask the helper to
+     stop, and kill it if it is still there after the grace period. Once
+     only; every later call gets the same promise. */
+  function stop() {
+    if (state.stopping) return state.stopping;
+    state.stopping = (async () => {
+      const child = running() ? state.child : null;
+      try {
+        state.client?.end();
+      } catch {}
+      if (child) {
+        const exited = new Promise((resolve) => {
+          if (child.exitCode != null || child.signalCode != null) resolve();
+          else child.once(`exit`, () => resolve());
+        });
+        const waitFor = (ms) => {
+          let timer;
+          return Promise.race([
+            exited.then(() => true),
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(false), ms);
+            }),
+          ]).finally(() => clearTimeout(timer));
+        };
+        try {
+          child.kill(`SIGTERM`);
+        } catch {}
+        if (!(await waitFor(state.graceMs))) {
+          try {
+            child.kill(`SIGKILL`);
+          } catch {}
+          await waitFor(2000);
+        }
+      }
+      shutdown();
+    })();
+    return state.stopping;
+  }
+  codexLinuxSkydiveRuntime = { ensure, handle, installed, running, shutdown, startsWithChatGPT, state, stop };
   return codexLinuxSkydiveRuntime;
 }
 async function codexLinuxSkydiveFetch(requestId, request, signal) {
@@ -296,7 +349,21 @@ function codexLinuxSkydiveBoot() {
     if (process.platform !== `linux` || process.type !== `browser`) return;
     const { app } = require(`electron`);
     if (!app?.whenReady) return;
-    app.on(`will-quit`, () => codexLinuxSkydiveRuntime?.shutdown());
+    let released = false;
+    app.on(`will-quit`, (event) => {
+      const host = codexLinuxSkydiveRuntime;
+      if (host == null) return;
+      if (released || (!host.running() && host.state.stopping == null)) {
+        host.shutdown();
+        return;
+      }
+      event?.preventDefault?.();
+      if (host.state.stopping) return;
+      host.stop().finally(() => {
+        released = true;
+        app.quit();
+      });
+    });
     app.whenReady().then(() => {
       const host = codexLinuxSkydiveHost();
       if (host.installed() && host.startsWithChatGPT()) host.ensure().catch(() => {});

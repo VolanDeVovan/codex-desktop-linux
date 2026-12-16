@@ -17,7 +17,8 @@ const USAGE: &str = "usage:
 
 fn main() -> Result<()> {
     // SAFETY: the first thing the process does, before any thread.
-    unsafe { skydive::capture::gl_without_display() };
+    unsafe { skydive::session::capture::gl_without_display() };
+    skydive::clock::start();
     let mut args = std::env::args().skip(1);
     let verb = args.next().unwrap_or_default();
     match verb.as_str() {

@@ -18,8 +18,9 @@ use crate::config::{self, Change, Settings};
 use crate::control::{self, FromChatGpt, Request, Seat};
 use crate::desktop::exclude;
 use crate::desktop::lock::{self, Locker, Watched};
-use crate::desktop::shortcuts::{self, Shortcut};
+use crate::desktop::shortcuts::{self, Desk, Shortcut};
 use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
+use crate::issue;
 use crate::session::{Outcome, Post, Session, SessionEvent, Start, media};
 use crate::state::{DebugKind, Dismiss, HISTORY_KEPT, Phase, Snapshot, State};
 use crate::ui::UiAction;
@@ -39,7 +40,6 @@ enum StopReason {
     /// Nobody watching and nothing to do.
     Hidden,
     Sleep,
-    ReconnectCancelled,
     Quit,
 }
 
@@ -52,14 +52,12 @@ impl StopReason {
             StopReason::ChatGpt => "Stopped from ChatGPT",
             StopReason::Hidden => "Composer hidden",
             StopReason::Sleep => "System going to sleep",
-            StopReason::ReconnectCancelled => "Reconnect cancelled",
             StopReason::Quit => "Skydive quit",
         }
     }
 }
 
-/// The composer's recall and the first-run card's "seen", kept between
-/// runs.
+/// The composer's recall, kept between runs.
 mod kept {
     use crate::config::state_dir;
 
@@ -76,15 +74,6 @@ mod kept {
             let _ = std::fs::write(state_dir().join("history.json"), text);
         }
     }
-
-    pub fn welcomed() -> bool {
-        state_dir().join("welcomed").exists()
-    }
-
-    pub fn keep_welcomed() {
-        let _ = std::fs::create_dir_all(state_dir());
-        let _ = std::fs::write(state_dir().join("welcomed"), "");
-    }
 }
 
 pub enum Event {
@@ -98,11 +87,12 @@ pub enum Event {
     PortalOwner(bool),
     /// One of Skydive's global shortcuts was pressed.
     Shortcut(Shortcut),
-    /// The desktop bound Skydive's global shortcuts to these keys.
-    Shortcuts(shortcuts::Bound),
+    /// What the desktop does with Skydive's global shortcuts.
+    Shortcuts(Desk),
     /// The desktop locked or unlocked, or goes to sleep.
     Watched(Watched),
-    /// The surfaces are gone: the display connection died.
+    /// The surfaces are gone (the display connection died), or the
+    /// process was asked to end (SIGTERM).
     Quit,
 }
 
@@ -143,6 +133,10 @@ struct Core {
     lockers: Vec<Locker>,
     /// The desktop leaves Skydive's surfaces out of captures.
     own_hidden: bool,
+    /// Asks the shortcuts portal for its dialog.
+    configure: Option<mpsc::UnboundedSender<()>>,
+    /// The next session offers without `dot_id` (Try Default).
+    default_model: bool,
     leaving: bool,
 }
 
@@ -154,7 +148,6 @@ pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)
     let state = State {
         debug: settings.debug_overlay,
         history: kept::history(),
-        welcome: !kept::welcomed(),
         ..State::default()
     };
     let (snapshots, shown) = watch::channel(Arc::new(state.snapshot(Instant::now())));
@@ -175,6 +168,8 @@ pub fn start(seat: Seat, first: Option<String>, chatgpt: Option<(String, String)
         last_escape: None,
         lockers: Vec::new(),
         own_hidden: false,
+        configure: None,
+        default_model: false,
         leaving: false,
     };
     let thread = std::thread::Builder::new()
@@ -212,6 +207,16 @@ impl Core {
         if let Some((path, token)) = chatgpt {
             self.attach(path, token, true);
         }
+        // ChatGPT quits the helper with SIGTERM: the session says goodbye
+        // and lets go of what it holds first.
+        let sender = self.sender.clone();
+        tokio::task::spawn_local(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                terminate.recv().await;
+                let _ = sender.send(Event::Quit);
+            }
+        });
         self.look().await;
         self.watch_desktop();
         if let Some(bus) = &self.bus {
@@ -279,11 +284,14 @@ impl Core {
         };
         let (bound, pressed) = (self.sender.clone(), self.sender.clone());
         let shortcut_bus = bus.clone();
+        let (configure, asked) = mpsc::unbounded_channel();
+        self.configure = Some(configure);
         tokio::task::spawn_local(async move {
             let served = shortcuts::serve(
                 shortcut_bus,
-                move |keys| {
-                    let _ = bound.send(Event::Shortcuts(keys));
+                asked,
+                move |desk| {
+                    let _ = bound.send(Event::Shortcuts(desk));
                 },
                 move |shortcut| {
                     let _ = pressed.send(Event::Shortcut(shortcut));
@@ -352,13 +360,9 @@ impl Core {
                 Shortcut::Stop => self.stop(StopReason::Shortcut),
                 Shortcut::Continue => self.continue_review(),
             },
-            Event::Shortcuts(bound) => {
-                self.state.shortcuts = shortcuts::describe(&bound);
-                self.state.continue_keys = bound
-                    .iter()
-                    .find(|(shortcut, keys)| *shortcut == Shortcut::Continue && !keys.is_empty())
-                    .map(|(_, keys)| keys.clone());
-                self.settings.shortcuts = self.state.shortcuts.clone();
+            Event::Shortcuts(desk) => {
+                self.state.continue_keys = desk.keys(Shortcut::Continue).map(str::to_string);
+                self.settings.shortcuts = desk;
             }
             Event::Watched(Watched::Sleep(true)) => {
                 self.state
@@ -404,8 +408,12 @@ impl Core {
     /// After every event: what follows from the new state, and telling the
     /// surfaces and ChatGPT about it.
     fn settle(&mut self) {
+        if let Some(session) = &mut self.session
+            && let Some(outcome) = session.composer_focus(self.state.focused, &mut self.state)
+        {
+            self.ended(outcome);
+        }
         if let Some(session) = &mut self.session {
-            session.composer_focus(self.state.focused, &mut self.state);
             // Nothing to do and nobody watching.
             if !self.state.open
                 && self.state.phase == Phase::Ready
@@ -509,11 +517,28 @@ impl Core {
                     config::restore::forget(Route::Portal);
                     config::restore::forget(Route::Wlr);
                 }
+                // As on macOS, not while a session holds the memory.
+                Ok(Change::ResetMemory) if self.session.is_some() => {
+                    return Some(failed(anyhow::anyhow!(
+                        "Settings changed. Try again after the session ends."
+                    )));
+                }
+                Ok(Change::ResetMemory) => {
+                    if let Err(err) = crate::memory::store::reset_all(&crate::memory::root()) {
+                        return Some(failed(err));
+                    }
+                    self.state.log.add(DebugKind::User, "memory reset");
+                }
+                Ok(Change::ConfigureShortcuts) => {
+                    if let Some(configure) = &self.configure {
+                        let _ = configure.send(());
+                    }
+                }
                 Err(err) => return Some(failed(err)),
             }
         } else if request["refresh"].as_bool() == Some(true) {
             self.settings = Settings {
-                shortcuts: self.state.shortcuts.clone(),
+                shortcuts: self.settings.shortcuts.clone(),
                 ..Settings::load()
             };
             self.state.debug = self.settings.debug_overlay;
@@ -572,7 +597,11 @@ impl Core {
             "phase": format!("{:?}", self.state.phase),
             "status": self.state.status(Instant::now()),
             "drawings": self.state.ink.len(),
-            "video": [self.state.video.0, self.state.video.1],
+            "display": [self.state.display.0, self.state.display.1],
+            "issue": self.state.issue.as_ref().map(|issue| json!({
+                "title": issue.title,
+                "detail": issue.detail,
+            })),
             "chatgpt": self.chatgpt.is_some(),
             "session": self.session.as_ref().map(Session::report),
             // The debug panel's connection figures, for the stands.
@@ -591,19 +620,14 @@ impl Core {
             UiAction::VoiceOff => self.set_voice(false).await,
             UiAction::Stop => self.stop(StopReason::Composer),
             UiAction::Hide => self.hide(),
+            // As on macOS, the model is not told: it sees the next picture.
             UiAction::ClearDrawings => {
-                let had = !self.state.ink.is_empty();
+                self.state.log.add(DebugKind::User, "drawings cleared");
                 self.clear_drawings();
-                if had && let Some(session) = &mut self.session {
-                    session.drawings_cleared(&mut self.state);
-                }
             }
-            UiAction::Erase(id) => {
-                if self.state.ink.remove(id)
-                    && let Some(session) = &mut self.session
-                {
-                    session.drawing_erased(&mut self.state);
-                }
+            // As on macOS, the model is not told: it sees the next picture.
+            UiAction::Erase(ids) => {
+                self.state.ink.remove(&ids);
                 if self.state.ink.is_empty() && self.session.is_none() {
                     self.state.shared = None;
                 }
@@ -616,25 +640,14 @@ impl Core {
                 }
             }
             UiAction::Dismiss(what) => match what {
-                Dismiss::Guardian => self.state.guardian = None,
+                Dismiss::Issue => self.state.issue = None,
                 Dismiss::SlowConnection => self.state.slow_dismissed = true,
-                Dismiss::Usage => {
-                    if let Some(usage) = &mut self.state.usage {
-                        usage.dismissed = true;
-                    }
-                }
-                Dismiss::Welcome => {
-                    self.state.welcome = false;
-                    kept::keep_welcomed();
-                }
+                Dismiss::Usage => self.state.usage_dismissed = true,
             },
+            UiAction::Issue(action) => self.issue_action(action).await,
             UiAction::Placed(pills) => {
-                if let Some(outcome) = self
-                    .session
-                    .as_mut()
-                    .and_then(|session| session.placed(pills))
-                {
-                    self.ended(outcome);
+                if let Some(session) = &mut self.session {
+                    session.placed(pills);
                 }
             }
         }
@@ -650,9 +663,6 @@ impl Core {
             self.state.focused = false;
             return;
         }
-        if matches!(self.state.phase, Phase::Error(_)) {
-            self.state.phase = Phase::Idle;
-        }
         if self.settings.open_with_voice && !was_open && !self.state.voice {
             return self.voice(true);
         }
@@ -662,10 +672,8 @@ impl Core {
     fn hide(&mut self) {
         self.state.open = false;
         self.state.focused = false;
-        if matches!(self.state.phase, Phase::Error(_)) {
-            self.state.phase = Phase::Idle;
-        }
         if !self.state.live() {
+            self.state.issue = None;
             self.clear_drawings();
         }
         if self.state.voice {
@@ -692,23 +700,39 @@ impl Core {
         }
     }
 
-    /// Esc in the composer: it cancels a reconnect; twice in a row it
-    /// stops a task; once without a task it gives the keyboard back.
+    /// Esc in the composer: twice within a second it stops a task, as on
+    /// macOS; once without a task it gives the keyboard back.
     fn escape(&mut self) {
         let again = self
             .last_escape
             .take()
             .is_some_and(|at| at.elapsed() < ESCAPE_AGAIN);
-        if self.state.reconnect.is_some() {
-            self.stop(StopReason::ReconnectCancelled);
-            self.state.notify("Reconnect cancelled");
-        } else if !self.state.busy() {
+        if !self.state.busy() {
             self.unfocus();
         } else if again {
             self.stop(StopReason::EscapeTwice);
         } else {
             self.last_escape = Some(Instant::now());
-            self.state.notify("Press Esc again to stop");
+        }
+    }
+
+    /// A button of the composer's issue.
+    async fn issue_action(&mut self, action: issue::Action) {
+        let Some(issue) = self.state.issue.take() else {
+            return;
+        };
+        match action {
+            issue::Action::TryAgain | issue::Action::CheckAccess => {}
+            issue::Action::TryDefault => self.default_model = true,
+        }
+        match (issue.unsent, &mut self.session) {
+            (Some(text), Some(session)) => session.submit(text, &mut self.state),
+            (Some(text), None) => self.submit(&text).await,
+            (None, Some(_)) => {}
+            (None, None) => {
+                self.state.open = true;
+                self.begin(None);
+            }
         }
     }
 
@@ -781,6 +805,7 @@ impl Core {
                 record: self.settings.save_task_recordings,
                 debug: self.settings.debug_overlay,
                 own_hidden: self.own_hidden,
+                dot: !std::mem::take(&mut self.default_model),
                 post,
             },
             &mut self.state,
@@ -795,9 +820,6 @@ impl Core {
         {
             self.ended(outcome);
         }
-        if matches!(self.state.phase, Phase::Error(_)) {
-            self.state.phase = Phase::Idle;
-        }
     }
 
     /// The session is over: drop it, which closes everything it had open,
@@ -805,37 +827,38 @@ impl Core {
     fn ended(&mut self, outcome: Outcome) {
         self.session = None;
         let state = &mut self.state;
-        state.phase = match outcome {
-            Ok(()) => {
-                state.log.add(DebugKind::Session, "session ended");
-                Phase::Idle
-            }
+        state.phase = Phase::Idle;
+        match outcome {
+            Ok(()) => state.log.add(DebugKind::Session, "session ended"),
             Err(failure) => {
-                eprintln!("skydive: {}: {:#}", failure.words, failure.cause);
+                eprintln!("skydive: {}: {:#}", failure.issue.title, failure.cause);
                 state.log.add(
                     DebugKind::Session,
-                    format!("session ended: {} ({:#})", failure.words, failure.cause),
+                    format!(
+                        "session ended: {} ({:#})",
+                        failure.issue.title, failure.cause
+                    ),
                 );
-                Phase::Error(failure.words.to_string())
+                state.open = true;
+                state.fail(failure.issue);
             }
-        };
+        }
         state.voice = false;
         state.muted = false;
         state.mic_level = 0.0;
         state.link.clear();
         state.keys = None;
-        state.paused = None;
-        state.resting = false;
-        state.reconnect = None;
         state.slow_connection = false;
         state.slow_dismissed = false;
+        state.using_credits = false;
+        state.usage_dismissed = false;
         state.title.clear();
         state.review = None;
         state.safety_check = false;
         state.pointer = None;
+        state.user_pointer = None;
         state.clicked = None;
         state.focused = state.focused && state.open;
-        state.ink_previews.clear();
         // Drawings stay where they are until the user clears them or hides
         // Skydive.
         if state.ink.is_empty() {
@@ -845,7 +868,6 @@ impl Core {
 
     fn clear_drawings(&mut self) {
         self.state.ink.clear();
-        self.state.ink_previews.clear();
         if self.session.is_none() {
             self.state.shared = None;
         }

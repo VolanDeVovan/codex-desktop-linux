@@ -6,7 +6,8 @@
 
 use serde_json::Value;
 
-use crate::ink;
+use super::wire::{Incoming, Op};
+use crate::state::{DebugKind, DebugLog};
 
 /// The longest text the panel quotes.
 const QUOTED: usize = 60;
@@ -72,28 +73,80 @@ fn raw(command: &Value) -> String {
     }
 }
 
-/// A drawing of the ink profile, in words.
-fn ink_words(command: &Value) -> Option<String> {
-    let pair = |(x, y): ink::Point| format!("{}, {}", number(x.into()), number(y.into()));
-    Some(match ink::Op::from_command(command).ok()? {
-        ink::Op::Clear => "clear the ink".into(),
-        ink::Op::Text(text) => format!("write {} at {}", quote(&text.text), pair(text.at)),
-        ink::Op::Stroke(stroke) => {
-            let tool = match stroke.tool {
-                ink::Tool::Pen => "pen",
-                ink::Tool::Marker => "marker",
-                ink::Tool::Eraser => "erase",
-            };
-            let first = pair(*stroke.points.first()?);
-            match stroke.points.len() {
-                1 => format!("{tool} at {first}"),
-                n => format!(
-                    "{tool} {first} → {} ({n} points)",
-                    pair(*stroke.points.last()?)
-                ),
+/// What the server said, in the debug log. A command is logged as it
+/// came, before it runs; its result marks it later.
+pub fn log_incoming(text: &str, incoming: &Incoming, log: &mut DebugLog) {
+    match incoming {
+        Incoming::Created { .. } => log.add(DebugKind::Server, "session created"),
+        Incoming::Closed(reason) => log.add(
+            DebugKind::Server,
+            format!("the server closed the session ({reason:?})"),
+        ),
+        Incoming::Label { title, .. } => log.add(
+            DebugKind::Server,
+            format!("title: {}", title.as_deref().unwrap_or("")),
+        ),
+        Incoming::SafetyStarted { .. } => log.add(DebugKind::Server, "safety check…"),
+        Incoming::SafetyFinished {
+            outcome,
+            explanation,
+            ..
+        } => log.add(
+            DebugKind::Server,
+            format!(
+                "safety check: {outcome:?}{}",
+                explanation
+                    .as_ref()
+                    .map_or(String::new(), |why| format!(" ({why})"))
+            ),
+        ),
+        Incoming::ToolCall { .. } => log.add(DebugKind::Server, "a tool call (not declared)"),
+        Incoming::Accepted { .. } => log.add(DebugKind::Server, "request accepted"),
+        Incoming::Error { code, message, .. } => {
+            log.add(DebugKind::Server, format!("error {code}: {message}"))
+        }
+        Incoming::InspectStarted { .. } => log.add(DebugKind::Server, "the model looks closer"),
+        Incoming::Commands { updates, .. } => {
+            for update in updates {
+                match &update.op {
+                    Op::Ready { command, .. } => log.command(&update.command_id, describe(command)),
+                    Op::Cancelled => log.add(
+                        DebugKind::Model,
+                        "a command was taken back before it was whole",
+                    ),
+                    Op::Begin { .. } | Op::Delta { .. } => {}
+                }
             }
         }
-    })
+        Incoming::MemoryUpdate(body) => log.add(
+            DebugKind::Server,
+            match body {
+                crate::memory::UpdateBody::Whole(edit) => format!(
+                    "memory: edit on revision {}: {} tasks, {} files, {} items",
+                    edit.base_revision,
+                    edit.upsert_tasks.len(),
+                    edit.upsert_files.len(),
+                    edit.upsert_items.len()
+                ),
+                crate::memory::UpdateBody::Chunk { index, count, .. } => {
+                    format!("memory: edit chunk {}/{count}", index + 1)
+                }
+            },
+        ),
+        Incoming::HistoryRequest { page_index, .. } => log.add(
+            DebugKind::Server,
+            format!("memory: history page {page_index} asked"),
+        ),
+        Incoming::AttachmentRequest { .. }
+        | Incoming::AttachmentChunk { .. }
+        | Incoming::AttachmentUnavailable { .. } => {
+            log.add(DebugKind::Server, "memory: attachment")
+        }
+        Incoming::Ignored(kind) => {
+            let _ = text;
+            log.add(DebugKind::Server, kind.clone());
+        }
+    }
 }
 
 /// What a command asks for, in words.
@@ -157,12 +210,13 @@ pub fn describe(command: &Value) -> String {
             "wait until {}",
             command["timestamp"]
                 .as_f64()
-                .map_or("?".into(), |at| format!("{} ms", number(at)))
+                .map_or("?".into(), |at| format!("{} s", number(at)))
         ),
         "computer.inspect" => "look closer".into(),
-        "computer.ink" | "computer.annotations.clear" => {
-            ink_words(command).unwrap_or_else(|| format!("ink ? {}", raw(command)))
+        "computer.ink" => {
+            crate::ink::words(command).unwrap_or_else(|| format!("ink ? {}", raw(command)))
         }
+        "computer.annotations.clear" => "clear the drawings".into(),
         _ => format!(
             "{} {}",
             if kind.is_empty() { "?" } else { kind },
@@ -223,13 +277,13 @@ mod tests {
                 "write “total” at 10, 20",
             ),
             (
-                json!({"type":"computer.wait","timestamp":1765000000000_u64}),
-                "wait until 1765000000000 ms",
+                json!({"type":"computer.wait","timestamp":130.5}),
+                "wait until 130.5 s",
             ),
             (json!({"type":"computer.inspect"}), "look closer"),
             (
                 json!({"type":"computer.annotations.clear"}),
-                "clear the ink",
+                "clear the drawings",
             ),
             (json!({"type":"computer.stop"}), "end of turn"),
         ];

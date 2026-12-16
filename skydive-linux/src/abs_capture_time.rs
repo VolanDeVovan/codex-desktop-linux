@@ -6,8 +6,6 @@
 //! GStreamer has no element for it; this one is registered at startup and
 //! found by URI when the caps after the payloader name it.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use gstreamer as gst;
 use gstreamer::glib;
 use gstreamer::prelude::*;
@@ -15,10 +13,11 @@ use gstreamer::subclass::prelude::*;
 use gstreamer_rtp as gst_rtp;
 use gstreamer_rtp::subclass::prelude::*;
 
-pub const URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time";
+use crate::clock::{self, NTP_UNIX_OFFSET_S};
 
-/// Seconds between the NTP epoch (1900) and the Unix epoch.
-const NTP_UNIX_OFFSET: u64 = 2_208_988_800;
+pub use crate::clock::{ntp_ms_of_unix_ms, unix_ms_of_ntp_ms};
+
+pub const URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time";
 
 /// Caps of the reference timestamp that carries the capture time (Unix
 /// epoch) from the capture source to the payloader; encoders copy the meta.
@@ -28,58 +27,82 @@ fn unix_caps() -> &'static gst::Caps {
     &CAPS
 }
 
-/// Stamp every buffer leaving `pad` with the wall time it left. Timestamps
-/// downstream cannot be used: video encoders shift PTS by 1000 hours.
+/// The same moment on the session clock (`clock::Seconds`), for the SEI.
+fn monotonic_caps() -> &'static gst::Caps {
+    static CAPS: std::sync::LazyLock<gst::Caps> =
+        std::sync::LazyLock::new(|| gst::Caps::new_empty_simple("timestamp/x-skydive-session"));
+    &CAPS
+}
+
+/// Stamp every buffer leaving `pad` with the wall time it left, and the
+/// session clock's. Timestamps downstream cannot be used: video encoders
+/// shift PTS by 1000 hours.
 pub fn stamp_captures(pad: &gst::Pad) {
     pad.add_probe(gst::PadProbeType::BUFFER, |_, info| {
         if let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_mut() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos() as u64;
-            stamp(buffer.make_mut(), now);
+            let buffer = buffer.make_mut();
+            stamp(buffer, clock::unix_ns_now());
+            stamp_session(buffer, session_us_now());
         }
         gst::PadProbeReturn::Ok
     });
 }
 
-/// Say that a frame was captured at this wall time (Unix, ns).
-pub fn stamp(buffer: &mut gst::BufferRef, unix_ns: u64) {
-    while let Some(meta) = buffer.meta_mut::<gst::ReferenceTimestampMeta>() {
-        if meta.remove().is_err() {
-            break;
-        }
-    }
+/// The session clock now, in microseconds.
+pub fn session_us_now() -> u64 {
+    (clock::Seconds::now().0 * 1e6) as u64
+}
+
+fn replace(buffer: &mut gst::BufferRef, caps: &gst::Caps, time: u64) {
+    buffer.foreach_meta_mut(|mut meta| {
+        let ours = meta
+            .downcast_ref::<gst::ReferenceTimestampMeta>()
+            .is_some_and(|meta| meta.reference().is_subset(caps));
+        std::ops::ControlFlow::Continue(if ours {
+            gst::buffer::BufferMetaForeachAction::Remove
+        } else {
+            gst::buffer::BufferMetaForeachAction::Keep
+        })
+    });
     gst::ReferenceTimestampMeta::add(
         buffer,
-        unix_caps(),
-        gst::ClockTime::from_nseconds(unix_ns),
+        caps,
+        gst::ClockTime::from_nseconds(time),
         gst::ClockTime::NONE,
     );
 }
 
-/// When a frame was captured (Unix, ns), as `stamp` said.
-pub fn captured_at(buffer: &gst::BufferRef) -> Option<u64> {
+/// Say that a frame was captured at this wall time (Unix, ns).
+pub fn stamp(buffer: &mut gst::BufferRef, unix_ns: u64) {
+    replace(buffer, unix_caps(), unix_ns);
+}
+
+/// Say that a frame was captured at this point of the session clock (µs).
+pub fn stamp_session(buffer: &mut gst::BufferRef, session_us: u64) {
+    replace(buffer, monotonic_caps(), session_us);
+}
+
+fn read(buffer: &gst::BufferRef, caps: &gst::Caps) -> Option<u64> {
     buffer
         .iter_meta::<gst::ReferenceTimestampMeta>()
-        .find(|meta| meta.reference().is_subset(unix_caps()))
+        .find(|meta| meta.reference().is_subset(caps))
         .map(|meta| meta.timestamp().nseconds())
 }
 
-/// The Unix time (ms) of an NTP time in ms, as the server gives the
-/// capture time of the frame a command was based on
-/// (`input_video_capture_ntp_ms`).
-pub fn unix_ms_of_ntp_ms(ntp_ms: u64) -> u64 {
-    ntp_ms.saturating_sub(NTP_UNIX_OFFSET * 1000)
+/// When a frame was captured (Unix, ns), as `stamp` said.
+pub fn captured_at(buffer: &gst::BufferRef) -> Option<u64> {
+    read(buffer, unix_caps())
 }
 
-/// The NTP time (ms) of a Unix time in ms, as telemetry gives it.
-pub fn ntp_ms_of_unix_ms(unix_ms: u64) -> u64 {
-    unix_ms + NTP_UNIX_OFFSET * 1000
+/// When a frame was captured on the session clock (µs).
+pub fn captured_session_us(buffer: &gst::BufferRef) -> Option<u64> {
+    read(buffer, monotonic_caps())
 }
 
-fn ntp64(unix_ns: u64) -> u64 {
-    let secs = unix_ns / 1_000_000_000 + NTP_UNIX_OFFSET;
+/// NTP 64-bit time (seconds since 1900 << 32 | fraction) of a Unix time
+/// in ns.
+pub fn ntp64(unix_ns: u64) -> u64 {
+    let secs = unix_ns / 1_000_000_000 + NTP_UNIX_OFFSET_S;
     let frac = ((unix_ns % 1_000_000_000) << 32) / 1_000_000_000;
     (secs << 32) | frac
 }
@@ -126,6 +149,16 @@ mod imp {
             8
         }
 
+        /// Nothing is read: the helper only sends.
+        fn read(
+            &self,
+            _flags: gst_rtp::RTPHeaderExtensionFlags,
+            _input: &[u8],
+            _output: &mut gst::BufferRef,
+        ) -> Result<(), gst::LoggableError> {
+            Ok(())
+        }
+
         fn write(
             &self,
             input: &gst::BufferRef,
@@ -161,7 +194,7 @@ pub fn register() -> Result<(), glib::BoolError> {
 mod tests {
     #[test]
     fn ntp64_of_unix_epoch() {
-        assert_eq!(super::ntp64(0), super::NTP_UNIX_OFFSET << 32);
+        assert_eq!(super::ntp64(0), super::NTP_UNIX_OFFSET_S << 32);
         assert_eq!(super::ntp64(500_000_000) & 0xffff_ffff, 1 << 31);
     }
 }

@@ -3,9 +3,10 @@
 //! through xdg-desktop-portal-gnome from its next release). The defaults are
 //! macOS's: Ctrl+Space opens Skydive, Ctrl+Shift+Period stops it. The
 //! desktop asks the user once and keeps them; the user may pick other keys
-//! there. A desktop without the portal (sway and other wlroots desktops,
-//! niri 26.04) binds the CLI instead: `codex-skydive-linux toggle`, `stop`
-//! and `continue`.
+//! there, or from the settings page where the portal has
+//! ConfigureShortcuts (version 2). A desktop without the portal (sway and
+//! other wlroots desktops, niri 26.04) binds the CLI instead:
+//! `codex-skydive-linux toggle`, `stop` and `continue`.
 
 use anyhow::{Context as _, Result};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
@@ -61,17 +62,45 @@ impl Shortcut {
 /// describes them (empty: bound to nothing yet).
 pub type Bound = Vec<(Shortcut, String)>;
 
+/// What the desktop does with Skydive's shortcuts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Desk {
+    /// No GlobalShortcuts portal (or not asked yet): the CLI is bound in
+    /// the desktop's own settings.
+    #[default]
+    Absent,
+    /// The portal bound them. `configurable`: it has ConfigureShortcuts
+    /// (version 2), where the user changes them in the desktop's dialog.
+    Portal { configurable: bool, bound: Bound },
+}
+
+impl Desk {
+    /// The keys a shortcut is bound to, in the desktop's words.
+    pub fn keys(&self, shortcut: Shortcut) -> Option<&str> {
+        match self {
+            Desk::Absent => None,
+            Desk::Portal { bound, .. } => bound
+                .iter()
+                .find(|(bound, keys)| *bound == shortcut && !keys.is_empty())
+                .map(|(_, keys)| keys.as_str()),
+        }
+    }
+}
+
 /// Bind Skydive's shortcuts, then pass on every press for as long as the
-/// returned future runs. `bound` hears what the desktop agreed to, again
-/// whenever the user changes it there.
+/// returned future runs. `told` hears what the desktop agreed to, again
+/// whenever the user changes it there; a message on `configure` opens the
+/// desktop's dialog for them (portal version 2).
 pub async fn serve(
     bus: Bus,
-    bound: impl Fn(Bound) + 'static,
+    mut configure: tokio::sync::mpsc::UnboundedReceiver<()>,
+    told: impl Fn(Desk) + 'static,
     pressed: impl Fn(Shortcut) + 'static,
 ) -> Result<()> {
     let portal = GlobalShortcuts::with_connection(bus.connection().clone())
         .await
         .context("the desktop has no GlobalShortcuts portal")?;
+    let configurable = portal.version() >= 2;
     let session = portal
         .create_session(Default::default())
         .await
@@ -89,8 +118,9 @@ pub async fn serve(
         .context("GlobalShortcuts: BindShortcuts")?
         .response()
         .context("the shortcuts were not bound")?;
-    let describe = |shortcuts: &[ashpd::desktop::global_shortcuts::Shortcut]| -> Bound {
-        shortcuts
+    let desk = |shortcuts: &[ashpd::desktop::global_shortcuts::Shortcut]| Desk::Portal {
+        configurable,
+        bound: shortcuts
             .iter()
             .filter_map(|shortcut| {
                 Some((
@@ -98,13 +128,12 @@ pub async fn serve(
                     shortcut.trigger_description().to_string(),
                 ))
             })
-            .collect()
+            .collect(),
     };
-    bound(describe(response.shortcuts()));
+    told(desk(response.shortcuts()));
 
     // The portal signals this connection only, and it has this one
     // session; the session lives as long as this future.
-    let _session = session;
     let mut activated = portal.receive_activated().await?;
     let mut changed = portal.receive_shortcuts_changed().await?;
     loop {
@@ -114,27 +143,62 @@ pub async fn serve(
                     pressed(shortcut);
                 }
             }
-            Some(change) = changed.next() => bound(describe(change.shortcuts())),
+            Some(change) = changed.next() => told(desk(change.shortcuts())),
+            Some(()) = configure.recv() => {
+                if configurable
+                    && let Err(err) = portal
+                        .configure_shortcuts(&session, None, Default::default())
+                        .await
+                {
+                    eprintln!("skydive: GlobalShortcuts: ConfigureShortcuts: {err}");
+                }
+            }
             else => return Ok(()),
         }
     }
 }
 
-/// How the settings page and the README name a shortcut's keys.
-pub fn describe(bound: &Bound) -> Option<String> {
-    let named = |shortcut: Shortcut| {
-        bound
-            .iter()
-            .find(|(bound, keys)| *bound == shortcut && !keys.is_empty())
-            .map(|(_, keys)| keys.clone())
-    };
-    let parts: Vec<String> = Shortcut::ALL
-        .into_iter()
-        .filter_map(|shortcut| {
-            named(shortcut).map(|keys| format!("{}: {keys}", shortcut.description()))
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
+impl Shortcut {
+    /// The settings page's control id.
+    pub fn control(self) -> &'static str {
+        match self {
+            Shortcut::Open => "launcherShortcut",
+            Shortcut::Stop => "stopShortcut",
+            Shortcut::Continue => "continueShortcut",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.description()
+    }
+
+    /// The CLI command a desktop without the portal binds.
+    pub fn command(self) -> &'static str {
+        match self {
+            Shortcut::Open => "codex-skydive-linux toggle",
+            Shortcut::Stop => "codex-skydive-linux stop",
+            Shortcut::Continue => "codex-skydive-linux continue",
+        }
+    }
+
+    /// What macOS binds, in words.
+    pub fn macos(self) -> &'static str {
+        match self {
+            Shortcut::Open => "Control Space",
+            Shortcut::Stop => "Control Shift Period",
+            Shortcut::Continue => "Tab during a review",
+        }
+    }
+
+    pub fn all() -> [Shortcut; 3] {
+        Self::ALL
+    }
+
+    pub fn of_control(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|shortcut| shortcut.control() == id)
+    }
 }
 
 #[cfg(test)]
@@ -147,15 +211,17 @@ mod tests {
         assert_eq!(Shortcut::Stop.preferred(), Some("CTRL+SHIFT+period"));
         for shortcut in Shortcut::ALL {
             assert_eq!(Shortcut::named(shortcut.id()), Some(shortcut));
+            assert_eq!(Shortcut::of_control(shortcut.control()), Some(shortcut));
         }
-        let bound = vec![
-            (Shortcut::Open, "Ctrl+Space".to_string()),
-            (Shortcut::Continue, String::new()),
-        ];
-        assert_eq!(
-            describe(&bound).as_deref(),
-            Some("Open Skydive: Ctrl+Space")
-        );
-        assert_eq!(describe(&Vec::new()), None);
+        let desk = Desk::Portal {
+            configurable: true,
+            bound: vec![
+                (Shortcut::Open, "Ctrl+Space".to_string()),
+                (Shortcut::Continue, String::new()),
+            ],
+        };
+        assert_eq!(desk.keys(Shortcut::Open), Some("Ctrl+Space"));
+        assert_eq!(desk.keys(Shortcut::Continue), None);
+        assert_eq!(Desk::Absent.keys(Shortcut::Open), None);
     }
 }

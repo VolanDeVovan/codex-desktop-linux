@@ -31,9 +31,10 @@ anyhow = "1"
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast", "clipboard", "global_shortcuts"] }
 reis = "0.7"
 calloop = "0.14"
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util", "process"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
 futures-util = "0.3"
 base64 = "0.22"
+flate2 = "1"
 gstreamer = { version = "0.24", features = ["v1_24"] }
 gstreamer-sdp = { version = "0.24", features = ["v1_24"] }
 gstreamer-webrtc = { version = "0.24", features = ["v1_24"] }
@@ -46,8 +47,8 @@ xkbcommon = "0.8"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
 raw-window-handle = "0.6"
-# GPUI's own identity of a display.
-uuid = { version = "1", features = ["v5"] }
+# GPUI's own identity of a display (v5); client event ids (v4).
+uuid = { version = "1", features = ["v4", "v5"] }
 x11rb = { version = "0.13", features = ["shape", "randr"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

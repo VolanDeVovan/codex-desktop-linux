@@ -52,7 +52,7 @@ impl Record {
         if !enabled {
             return Self(None);
         }
-        match open(&directory(), crate::hands::now_ms() / 1000) {
+        match open(&directory(), crate::clock::unix_ms_now() / 1000) {
             Ok(file) => Self(Some((file, Instant::now()))),
             Err(err) => {
                 eprintln!("skydive: no task recording: {err}");

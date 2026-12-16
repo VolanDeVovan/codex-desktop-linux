@@ -47,7 +47,7 @@ use xkbcommon::xkb;
 
 use super::keymap::Keymap;
 use super::typing::{self, Board, Means, Step};
-use super::{Button, Down, Input, KeyboardState, Keysym};
+use super::{Button, Down, Input, KEY_EVENT_GAP, KeyboardState, Keysym};
 use crate::desktop::describe::{Keyboard, Typing};
 use crate::desktop::outputs::{SharedOutput, to_panel, turns};
 
@@ -116,13 +116,12 @@ pub struct Wlr {
     codes: Vec<u32>,
     down: Down,
     shared: SharedOutput,
-    video: (u32, u32),
     start: Instant,
 }
 
 impl Wlr {
     /// Take the devices. Blocks for a few round trips.
-    pub fn open(connection: &Connection, shared: &SharedOutput, video: (u32, u32)) -> Result<Self> {
+    pub fn open(connection: &Connection, shared: &SharedOutput) -> Result<Self> {
         let (globals, mut queue) = registry_queue_init::<State>(connection)?;
         let handle = queue.handle();
         let mut state = State::default();
@@ -209,7 +208,6 @@ impl Wlr {
             codes: Vec::new(),
             down: Down::default(),
             shared: shared.clone(),
-            video,
             start: Instant::now(),
         };
         input.upload()?;
@@ -480,8 +478,8 @@ impl Input for Wlr {
         let (u, v) = to_panel(
             self.shared.transform,
             (
-                x / self.video.0.max(1) as f64,
-                y / self.video.1.max(1) as f64,
+                x / self.shared.logical.width.max(1.0),
+                y / self.shared.logical.height.max(1.0),
             ),
         );
         // The extent is the unit of the fractions; the logical size is as
@@ -523,13 +521,13 @@ impl Input for Wlr {
     }
 
     fn scroll(&mut self, dx: f64, dy: f64) -> Result<()> {
-        // Axis values are logical pixels. A continuous source is taken as
-        // that many pixels; a wheel would be counted in notches.
-        let scale = self.shared.logical.width / self.video.0.max(1) as f64;
+        // Axis values are logical pixels, positive down and right. A
+        // continuous source is taken as that many pixels; a wheel would be
+        // counted in notches.
         self.pointer.axis_source(wl_pointer::AxisSource::Continuous);
         for (axis, value) in [
-            (wl_pointer::Axis::HorizontalScroll, dx * scale),
-            (wl_pointer::Axis::VerticalScroll, dy * scale),
+            (wl_pointer::Axis::HorizontalScroll, dx),
+            (wl_pointer::Axis::VerticalScroll, dy),
         ] {
             if value != 0.0 {
                 self.pointer.axis(self.time(), axis, value);
@@ -571,15 +569,15 @@ impl Input for Wlr {
         self.run(steps, Duration::ZERO)
     }
 
-    fn text(&mut self, text: &str, gap: Duration) -> Result<()> {
+    fn text(&mut self, text: &str) -> Result<()> {
         match self.method()? {
             Some(method) => {
-                let typed = self.commit(&method, text, gap);
+                let typed = self.commit(&method, text, KEY_EVENT_GAP);
                 method.destroy();
                 self.flush()?;
                 typed
             }
-            None => self.keys(text, gap),
+            None => self.keys(text, KEY_EVENT_GAP),
         }
     }
 

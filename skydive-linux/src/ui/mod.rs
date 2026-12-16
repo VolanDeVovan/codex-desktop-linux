@@ -7,6 +7,7 @@
 //! user did as `UiAction`s. A view redraws when the snapshot changes, and
 //! asks for frames only while something in it moves.
 
+mod overlay;
 mod shell;
 mod views;
 
@@ -36,12 +37,16 @@ pub enum UiAction {
     VoiceOff,
     Stop,
     Hide,
+    /// The status pill's "Erase drawings" (GNOME, where the overlay takes
+    /// no clicks).
     ClearDrawings,
+    /// A button of the composer's issue.
+    Issue(crate::issue::Action),
     /// The microphone off and on again, voice going on.
     ToggleMute,
     Dismiss(Dismiss),
-    /// The × of the drawing with this number.
-    Erase(u64),
+    /// The × of a drawing: its marks, by number.
+    Erase(Vec<u64>),
     /// Where the pills are on the shared output, in its logical pixels;
     /// None when they could not be put on that output.
     Placed(Option<Vec<Rect>>),

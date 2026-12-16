@@ -1,97 +1,182 @@
-//! The session's media: the screen and the microphone up over WebRTC, the
-//! model's voice down, and the data channel the two sides talk on.
+//! The session's media: the screen and the microphone up over WebRTC, and
+//! the data channel the two sides talk on. Nothing comes down but the data
+//! channel: the model's voice is never played.
 //!
 //! One GStreamer pipeline, owned by the session and built whole before it
-//! plays: nothing is added to it or taken from it while it runs. The
-//! microphone is in it from the start, muted until the user speaks to
-//! Skydive, with echo cancellation against the model's voice. Its threads
-//! tell the session what happens by posting events; nothing here waits on
-//! the session.
+//! plays: nothing is added to it or taken from it while it runs (but a
+//! sink for whatever the server sends down). Its threads tell the session
+//! what happens by posting events; nothing here waits on the session.
 //!
-//! The video follows libwebrtc's screen-share behaviour as macOS has it:
-//! frames as the screen changes, a constant bitrate starting at the 2 Mbit/s
-//! macOS starts its estimate at, keyframes only when the server asks for one
-//! (a PLI or FIR becomes a force-key-unit event at the encoder), lost
-//! packets sent again (NACK/RTX), and the bitrate following the loss the
-//! server reports.
+//! # API
+//!
+//! - `init()` once per process; `Media::start(setup, post)` builds and
+//!   plays the pipeline, or says why not (`NoMedia`).
+//! - `set_answer(sdp)` gives the server's answer to the `Offer`.
+//! - `send(&json)` / `send_raw(text)`: one message down the data channel;
+//!   `send_raw` sends the text exactly as given (the session's
+//!   `{"type":"audio_clear"}` literal).
+//! - `set_voice(on)`: the microphone's sender. Off, no RTP goes out at all
+//!   (macOS's inactive sender); on, the mic's audio from that moment on.
+//!   Turning it off drops what is pending. The session sends
+//!   `audio_clear` itself.
+//! - `set_points(points)`: the shared output's logical size changed.
+//! - `inspect(size)` / `inspect_done()`: frames at the inspect size on the
+//!   same track, until done.
+//! - `picture()`, `frame_size()`, `equipment()`, `voice()`.
+//! - `close()`: end the stream (EOS); `Eos` follows. Dropping `Media`
+//!   stops the pipeline at once.
+//!
+//! # Events (`MediaEvent`)
+//!
+//! - `Stream(size)`: the stream's upright pixels, first and on change.
+//! - `Picture { picture, captured_ntp_ms }`: the first frame of a picture
+//!   was sent: the session's first, and after every stream or display
+//!   change. The display fence lifts here.
+//! - `Inspecting { size, captured_ntp_ms }`: the first frame at the
+//!   inspect size, captured at or after `inspect()`.
+//! - `Cursor(x, y)`: the pointer in picture pixels (streams that report it).
+//! - `Offer(sdp)`: once, when ICE gathering is complete.
+//! - `ChannelOpen`, `Message(text)`, `ChannelClosed`.
+//! - `ConnectionFailed(why)`: the peer connection or ICE failed or closed.
+//! - `Level(0..1)`: the microphone's loudness, whether or not it is sent.
+//! - `Stats(Counters)`: once a second, for the debug panel.
+//! - `Error { part, text }`, `Eos`.
+//!
+//! # Video
+//!
+//! As macOS's VideoToolbox sender: H.264 constrained baseline offered as
+//! `profile-level-id=42e01f;packetization-mode=1;level-asymmetry-allowed=1`
+//! with RTX, NACK, PLI, FIR, REMB and transport-cc; no keyframe of the
+//! encoder's own accord (keyframes when the server asks, or when the
+//! picture changes size); BT.601 full range; at most 60 frames a second;
+//! the bitrate starts at 2 Mbit/s and never exceeds macOS's cap
+//! `max(4·W·H, 500000) · max(fps, 60)/60 · quality`. The frames carry the
+//! abs-capture-time RTP extension and, in-band, macOS's two SEI messages
+//! (`sei`, put in by `capture`).
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 
-use crate::capture::{self, CursorImage, Scaler, Seen};
+use super::capture::{self, CursorImage, Scaler, Screen, Seen};
 use crate::desktop::Stream;
-use crate::desktop::outputs::Picture;
+use crate::picture::{Display, Picture};
 
+/// What the media tells the session.
+#[derive(Debug)]
 pub enum MediaEvent {
-    /// The screen share delivered its first picture, this size as the
-    /// stream has it.
-    FirstFrame(Option<(u32, u32)>),
-    /// Where a frame shows the pointer, in content pixels.
+    Stream((u32, u32)),
+    Picture {
+        picture: Picture,
+        captured_ntp_ms: u64,
+    },
+    Inspecting {
+        size: (u32, u32),
+        captured_ntp_ms: u64,
+    },
     Cursor(f64, f64),
-    /// The monitor's frames changed size (upright): mode, scale or turn.
-    Resized((u32, u32)),
-    /// The offer, with every ICE candidate in it.
     Offer(String),
     ChannelOpen,
     Message(String),
     ChannelClosed,
-    /// How loud the microphone is, 0 to 1, after echo cancellation.
+    ConnectionFailed(String),
     Level(f32),
-    /// How loud the model's voice is as it is played, 0 to 1.
-    ModelLevel(f32),
-    /// The connection's counters, once a second.
     Stats(Counters),
-    /// A part of the pipeline failed.
     Error {
         part: Part,
         text: String,
     },
-    /// The pipeline has let out its last data after `finish`.
     Eos,
 }
 
-/// The parts of the pipeline whose failure means different things.
+/// Where a pipeline error came from.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Part {
     /// The screen share.
     Capture,
     Microphone,
-    /// The connection to the model.
+    /// Anything else: encoding, the connection.
     Call,
 }
 
 const MICROPHONE: &str = "microphone";
-/// The `level` elements on the microphone and on the model's voice.
 const MIC_LEVEL: &str = "miclevel";
-const MODEL_LEVEL: &str = "modellevel";
-/// The mute switch of the microphone, and the encoder.
-const MIC_VOLUME: &str = "micvolume";
+const OPUS: &str = "opus";
 const ENCODER: &str = "encoder";
-/// The start of the model's voice, and the speaker it ends in.
-const VOICE: &str = "voice";
-const SPEAKER: &str = "speaker";
-/// How often the connection's counters are read.
+/// The encoder's access units, where the SEI goes in.
+const ENCODED: &str = "encoded";
 const STATS_EVERY: Duration = Duration::from_secs(1);
-/// How long webrtcbin's jitter buffer holds the model's voice.
+/// The receive jitter buffer; nothing is received but RTCP.
 const JITTER_MS: u32 = 100;
-
-/// The video bitrate: where macOS starts its estimate, and the range the
-/// loss controller keeps to.
+/// macOS's start of the bandwidth estimate.
 pub const START_KBPS: u32 = 2000;
 const LEAST_KBPS: u32 = 300;
-const MOST_KBPS: u32 = 4000;
-/// The fewest video packets a share of losses is taken from: a still
-/// screen sends a few a second, and one late report would read as a
-/// disaster.
+/// macOS's quality factor in the bitrate cap.
+pub const QUALITY: f64 = 1.0;
+/// Packets the loss is measured over.
 const LOSS_SAMPLE: u64 = 50;
+pub const VIDEO_PT: u32 = 98;
+pub const AUDIO_PT: u32 = 111;
+
+/// The RTP header extensions, by macOS's ids where macOS has them. The
+/// others macOS offers (abs-send-time, toffset, video-orientation,
+/// playout-delay, video-content-type, video-timing, rid) have no
+/// GStreamer element to write them; ssrc-audio-level has one, which
+/// offers itself with `vad=on` and needs a level meta the Opus encoder
+/// drops, so it is left out too. abs-capture-time macOS does not offer;
+/// the server reads it.
+const TWCC: (u32, &str) = (
+    3,
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+);
+const MID: (u32, &str) = (4, "urn:ietf:params:rtp-hdrext:sdes:mid");
+const COLOR_SPACE: (u32, &str) = (
+    8,
+    "http://www.webrtc.org/experiments/rtp-hdrext/color-space",
+);
+const ABS_CAPTURE_TIME: u32 = 9;
+
+/// The video's caps after the payloader: feedback and extensions added
+/// (the profile and level are set where webrtcbin takes the caps,
+/// `offered`).
+pub fn video_rtp_caps() -> String {
+    format!(
+        "application/x-rtp,media=video,encoding-name=H264,payload={VIDEO_PT},clock-rate=90000,\
+         packetization-mode=(string)1,rtcp-fb-transport-cc=(boolean)true,extmap-{}=(string){},extmap-{}=(string){},\
+         extmap-{}=(string){},extmap-{ABS_CAPTURE_TIME}=(string){}",
+        TWCC.0,
+        TWCC.1,
+        MID.0,
+        MID.1,
+        COLOR_SPACE.0,
+        COLOR_SPACE.1,
+        crate::abs_capture_time::URI,
+    )
+}
+
+/// The microphone's caps as offered: Opus with macOS's fmtp.
+pub fn audio_rtp_caps() -> String {
+    format!(
+        "application/x-rtp,media=audio,encoding-name=OPUS,payload={AUDIO_PT},clock-rate=48000,\
+         minptime=(string)10,useinbandfec=(string)1,rtcp-fb-transport-cc=(boolean)true,\
+         extmap-{}=(string){},extmap-{}=(string){}",
+        TWCC.0, TWCC.1, MID.0, MID.1,
+    )
+}
+
+/// macOS's bitrate cap, bit/s: `max(4·W·H, 500000) · max(fps, 60)/60 ·
+/// quality`, truncated.
+pub fn bitrate_cap((width, height): (u32, u32), fps: f64, quality: f64) -> u32 {
+    let pixels = 4.0 * width as f64 * height as f64;
+    (pixels.max(500_000.0) * fps.max(60.0) / 60.0 * quality) as u32
+}
 
 /// What has gone over the connection so far, by webrtcbin's statistics and
 /// the pipeline's own counts.
@@ -104,6 +189,7 @@ pub struct Counters {
     pub keyframes: u64,
     pub audio_sent: u64,
     pub video_sent: u64,
+    /// What the server sends down (and is not played).
     pub audio_received: u64,
     /// Keyframe and retransmission requests from the server.
     pub keyframe_requests: u64,
@@ -183,9 +269,7 @@ impl Counters {
 /// The share of video packets lost since the last measure, once enough
 /// have gone for one; the measure moves on then.
 fn interval_loss(sample: &Mutex<(u64, u64)>, counters: &Counters) -> Option<f64> {
-    let mut last = sample
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut last = lock(sample);
     let sent = counters.video_packets.saturating_sub(last.0);
     if sent < LOSS_SAMPLE {
         return None;
@@ -207,8 +291,8 @@ fn number(stat: &gst::StructureRef, field: &str) -> u64 {
 
 /// The next video bitrate from the loss the server reported, as libwebrtc's
 /// loss-based estimate does: back off under heavy loss, hold under some,
-/// grow slowly while the link is clean.
-pub fn next_bitrate(kbps: u32, loss: f64) -> u32 {
+/// grow slowly while the link is clean; never above `most`.
+pub fn next_bitrate(kbps: u32, loss: f64, most: u32) -> u32 {
     let next = if loss > 0.10 {
         kbps as f64 * (1.0 - 0.5 * loss)
     } else if loss < 0.02 {
@@ -216,10 +300,11 @@ pub fn next_bitrate(kbps: u32, loss: f64) -> u32 {
     } else {
         kbps as f64
     };
-    (next.round() as u32).clamp(LEAST_KBPS, MOST_KBPS)
+    (next.round() as u32).clamp(LEAST_KBPS, most.max(LEAST_KBPS))
 }
 
 /// Why there is no pipeline.
+#[derive(Debug)]
 pub enum NoMedia {
     /// GStreamer has no H.264 encoder at all.
     NoEncoder,
@@ -240,15 +325,17 @@ pub fn init() -> Result<()> {
     crate::abs_capture_time::register().context("registering the capture-time element")
 }
 
-/// The H.264 encoders, best first. Each is set for real time: constant
-/// bitrate, no B-frames, no lookahead, and no keyframe of its own accord
-/// (the longest interval the encoder takes): keyframes come when the server
-/// asks. `SKYDIVE_ENCODER` picks one by name, for trouble-shooting.
+/// The H.264 encoders, best first (the software ones first on the stands,
+/// built with `stand`). Each is set for real time: constant bitrate, no
+/// B-frames, no lookahead, and no keyframe of its own accord (the longest
+/// interval the encoder takes): keyframes come when the server asks.
+/// `SKYDIVE_ENCODER` picks one by name, for trouble-shooting.
 ///
 /// The parameter sets must come once before a keyframe: twice (NVENC's
 /// `repeat-sequence-header`, or x264's and openh264's own with the
 /// payloader's) and the server decodes nothing, asks for a keyframe every
-/// second, and the model never answers.
+/// second, and the model never answers. `sei::insert` sees to it for
+/// every encoder; the payloader adds none (`config-interval=0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoder {
     Nvidia,
@@ -259,12 +346,21 @@ pub enum Encoder {
 }
 
 impl Encoder {
-    const ALL: [Encoder; 4] = [
-        Encoder::Nvidia,
-        Encoder::VaApi,
-        Encoder::X264,
-        Encoder::OpenH264,
-    ];
+    const ALL: [Encoder; 4] = if cfg!(feature = "stand") {
+        [
+            Encoder::X264,
+            Encoder::OpenH264,
+            Encoder::Nvidia,
+            Encoder::VaApi,
+        ]
+    } else {
+        [
+            Encoder::Nvidia,
+            Encoder::VaApi,
+            Encoder::X264,
+            Encoder::OpenH264,
+        ]
+    };
 
     pub fn element(self) -> &'static str {
         match self {
@@ -299,10 +395,10 @@ impl Encoder {
             ),
             Encoder::X264 => format!(
                 "tune=zerolatency speed-preset=ultrafast bitrate={kbps} vbv-buf-capacity=500 \
-                 key-int-max=7200 bframes=0 b-adapt=false rc-lookahead=0 cabac=false"
+                 key-int-max=7200 bframes=0 b-adapt=false rc-lookahead=0 cabac=false aud=false"
             ),
             Encoder::OpenH264 => format!(
-                "usage-type=camera rate-control=bitrate bitrate={} gop-size=4294967295 \
+                "usage-type=screen rate-control=bitrate bitrate={} gop-size=4294967295 \
                  enable-frame-skip=false",
                 kbps * 1000
             ),
@@ -315,17 +411,6 @@ impl Encoder {
     /// changed, so the software encoders keep the one they start with.
     fn follows_the_connection(self) -> bool {
         matches!(self, Encoder::Nvidia | Encoder::VaApi)
-    }
-
-    /// How often the payloader puts the parameter sets before a keyframe
-    /// (`config-interval`): before every one, for the encoders that send
-    /// them once; never, for those that repeat them in-band, since the
-    /// server decodes nothing with them twice.
-    fn parameter_sets(self) -> i32 {
-        match self {
-            Encoder::Nvidia | Encoder::VaApi => -1,
-            Encoder::X264 | Encoder::OpenH264 => 0,
-        }
     }
 
     /// The raw format the encoder takes.
@@ -345,36 +430,54 @@ impl Encoder {
     }
 }
 
-/// Whether PulseAudio (or PipeWire's) answers: without it there is neither
-/// a microphone, nor the model's voice, nor the cues.
+/// BT.601 matrix, full range, sRGB transfer, BT.709 primaries: macOS's
+/// capture format (420f, ITU-R 601, sRGB).
+pub const COLORIMETRY: &str = "1:4:7:1";
+
+/// Whether PulseAudio (or PipeWire's) answers: without it there is no
+/// microphone.
 fn sound_server() -> bool {
-    gst::ElementFactory::make("pulsesink")
+    gst::ElementFactory::make("pulsesrc")
         .build()
-        .is_ok_and(|sink| {
-            let ok = sink.set_state(gst::State::Ready).is_ok();
-            let _ = sink.set_state(gst::State::Null);
+        .is_ok_and(|source| {
+            let ok = source.set_state(gst::State::Ready).is_ok();
+            let _ = source.set_state(gst::State::Null);
             ok
         })
 }
 
 /// What the pipeline is built around.
 pub struct Setup<'a> {
-    pub session: u64,
     pub pipewire: OwnedFd,
     pub stream: &'a Stream,
-    pub picture: Picture,
+    /// The shared output's logical size, upright.
+    pub points: (f64, f64),
+    /// Where the stream reports the pointer instead of drawing it.
     pub cursor: Option<CursorImage>,
 }
 
-/// What the pipeline turned out to have, for the debug panel.
+/// What the pipeline was made with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Equipment {
     pub encoder: Encoder,
     pub scaler: Scaler,
-    /// A microphone is in the pipeline.
+    /// There is a sound server, and so a microphone.
     pub microphone: bool,
-    /// The microphone goes through echo cancellation.
-    pub echo_cancel: bool,
+}
+
+/// The microphone's sender: closed, nothing goes; open, what was captured
+/// from `since` on (pipeline running time, ns).
+#[derive(Default)]
+struct Gate {
+    open: AtomicBool,
+    since: AtomicU64,
+}
+
+impl Gate {
+    fn passes(&self, pts: Option<gst::ClockTime>) -> bool {
+        self.open.load(Ordering::Acquire)
+            && pts.is_none_or(|pts| pts.nseconds() >= self.since.load(Ordering::Acquire))
+    }
 }
 
 pub struct Media {
@@ -382,20 +485,50 @@ pub struct Media {
     rtc: gst::Element,
     channel: gst_webrtc::WebRTCDataChannel,
     equipment: Equipment,
-    /// The picture the pipeline makes now; the capture probes read it.
-    picture: Arc<Mutex<Picture>>,
-    /// The microphone is let through; the cue's thread reads it too.
-    listening: Arc<AtomicBool>,
-    /// Ends the reading of the counters.
+    screen: Arc<Screen>,
+    gate: Arc<Gate>,
     stats: Arc<AtomicBool>,
     _cursor: Option<CursorImage>,
-    /// The portal's PipeWire remote; the pipeline reads it by number.
-    _pipewire: OwnedFd,
+    _pipewire: Option<OwnedFd>,
+}
+
+/// What a pipeline is assembled from.
+struct Parts {
+    /// The screen branch's text, ending in raw frames of `guess`.
+    screen: String,
+    guess: (u32, u32),
+    points: (f64, f64),
+    /// The microphone's source element.
+    source: String,
+    equipment: Equipment,
+    cursor: Option<CursorImage>,
+    pipewire: Option<OwnedFd>,
+}
+
+/// The pipeline's text around the screen branch and the microphone.
+fn description(screen: &str, microphone: &str, encoder: Encoder) -> String {
+    let video = encoder.description(START_KBPS);
+    let raw = encoder.input();
+    format!(
+        "webrtcbin name=rtc bundle-policy=max-bundle latency={JITTER_MS} \
+         {microphone} ! audioconvert ! audioresample \
+           ! audio/x-raw,format=S16LE,rate=48000,channels=1 \
+           ! level name={MIC_LEVEL} interval=60000000 post-messages=true \
+           ! opusenc name={OPUS} bitrate=32000 frame-size=20 inband-fec=true packet-loss-percentage=10 \
+           ! rtpopuspay pt={AUDIO_PT} ! {audio} ! rtc. \
+         {screen} ! videoconvert ! video/x-raw,format={raw},colorimetry={COLORIMETRY} ! {video} \
+           ! capsfilter name={ENCODED} \
+               caps=\"video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au\" \
+           ! rtph264pay config-interval=0 pt={VIDEO_PT} aggregate-mode=zero-latency \
+           ! {video_rtp} ! rtc.",
+        audio = audio_rtp_caps(),
+        video_rtp = video_rtp_caps(),
+    )
 }
 
 impl Media {
     /// Build the pipeline around the shared monitor and set it going. The
-    /// first events to come are `FirstFrame` and `Offer`, in either order.
+    /// first events to come are `Picture` and `Offer`, in either order.
     pub fn start(
         setup: Setup,
         post: impl Fn(MediaEvent) + Send + Sync + 'static,
@@ -403,85 +536,111 @@ impl Media {
         let post: Post = Arc::new(post);
         let encoder = Encoder::find().ok_or(NoMedia::NoEncoder)?;
         let scaler = capture::scaler();
+        // The size before the stream's own is known: the portal's.
+        let guess = Picture::of(Display {
+            pixels: setup.stream.size,
+            points: setup.points,
+        })
+        .size;
         let screen = capture::branch(
             setup.pipewire.as_fd(),
             setup.stream,
-            &setup.picture,
+            guess,
             setup.cursor.as_ref(),
             scaler,
         );
-        let speaker = sound_server();
-        let echo_cancel = speaker && gst::ElementFactory::find("webrtcdsp").is_some();
-        // The echo probe is found by name across the process.
-        let probe = format!("echo{}", setup.session);
-        let (microphone, playback) = if speaker {
-            let (dsp, probe_element) = if echo_cancel {
-                (
-                    format!("! webrtcdsp probe={probe} "),
-                    format!("! webrtcechoprobe name={probe} "),
-                )
-            } else {
-                (String::new(), String::new())
-            };
-            (
-                format!(
-                    "pulsesrc name={MICROPHONE} do-timestamp=true \
-                     ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=48000,channels=1 \
-                     {dsp}! level name={MIC_LEVEL} interval=60000000 post-messages=true \
-                     ! volume name={MIC_VOLUME} mute=true"
-                ),
-                format!(
-                    "rtpopusdepay name={VOICE} ! opusdec plc=true ! audioconvert ! audioresample \
-                     ! audio/x-raw,format=S16LE,rate=48000 {probe_element}\
-                     ! level name={MODEL_LEVEL} interval=60000000 post-messages=true \
-                     ! pulsesink name={SPEAKER} buffer-time=60000"
-                ),
-            )
+        let microphone = sound_server();
+        let source = if microphone {
+            format!("pulsesrc name={MICROPHONE} do-timestamp=true")
         } else {
-            (
-                "audiotestsrc is-live=true wave=silence".to_string(),
-                format!("rtpopusdepay name={VOICE} ! fakesink"),
-            )
+            "audiotestsrc is-live=true wave=silence".to_string()
         };
-        let abs_capture_time = crate::abs_capture_time::URI;
-        let video = encoder.description(START_KBPS);
-        let raw = encoder.input();
-        let parameter_sets = encoder.parameter_sets();
-        let description = format!(
-            "webrtcbin name=rtc bundle-policy=max-bundle latency={JITTER_MS} \
-             {microphone} ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
-               ! opusenc bitrate=32000 frame-size=20 inband-fec=true packet-loss-percentage=10 \
-               ! rtpopuspay pt=111 \
-               ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111 ! rtc. \
-             {playback} \
-             {screen} ! videoconvert ! video/x-raw,format={raw} ! {video} \
-               ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream \
-               ! rtph264pay config-interval={parameter_sets} pt=102 aggregate-mode=zero-latency \
-               ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000,packetization-mode=(string)1,extmap-1=(string){abs_capture_time} \
-               ! rtc."
-        );
-        let pipeline = gst::parse::launch(&description)
+        Self::assemble(
+            Parts {
+                screen,
+                guess,
+                points: setup.points,
+                source,
+                equipment: Equipment {
+                    encoder,
+                    scaler,
+                    microphone,
+                },
+                cursor: setup.cursor,
+                pipewire: Some(setup.pipewire),
+            },
+            post,
+        )
+    }
+
+    /// Build and play the pipeline from its parts.
+    fn assemble(parts: Parts, post: Post) -> Result<Self, NoMedia> {
+        let Parts {
+            screen,
+            guess,
+            points,
+            source,
+            equipment,
+            cursor,
+            pipewire,
+        } = parts;
+        let encoder = equipment.encoder;
+        let pipeline = gst::parse::launch(&description(&screen, &source, encoder))
             .context("building the pipeline")?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow!("the pipeline description is not a pipeline"))?;
         let rtc = pipeline
             .by_name("rtc")
             .context("the pipeline's webrtcbin")?;
+        // Both ways in the offer, as macOS's, with lost video packets sent
+        // again. Said before webrtcbin starts, so that it is in the one
+        // offer.
+        set_up_transceivers(&rtc);
+        let encoder_element = pipeline.by_name(ENCODER).context("the encoder")?;
+        let encoder_out = encoder_element
+            .static_pad("src")
+            .context("the encoder's output")?;
+        let encoded = pipeline
+            .by_name(ENCODED)
+            .and_then(|filter| filter.static_pad("src"))
+            .context("the encoder's access units")?;
 
         let seen = post.clone();
-        let frames = Arc::new(AtomicU64::new(0));
-        let picture = Arc::new(Mutex::new(setup.picture));
-        capture::watch(&pipeline, picture.clone(), frames.clone(), move |what| {
-            seen(match what {
-                Seen::FirstFrame(size) => MediaEvent::FirstFrame(size),
-                Seen::Cursor(x, y) => MediaEvent::Cursor(x, y),
-                Seen::Resized(size) => MediaEvent::Resized(size),
-            })
-        })?;
-        let sent = count_sent(&pipeline)?;
+        let screen = Arc::new(Screen::watch(
+            &pipeline,
+            encoder_out.clone(),
+            &encoded,
+            points,
+            guess,
+            move |what| {
+                seen(match what {
+                    Seen::Stream(size) => MediaEvent::Stream(size),
+                    Seen::Picture {
+                        picture,
+                        captured_ntp_ms,
+                    } => MediaEvent::Picture {
+                        picture,
+                        captured_ntp_ms,
+                    },
+                    Seen::Inspecting {
+                        size,
+                        captured_ntp_ms,
+                    } => MediaEvent::Inspecting {
+                        size,
+                        captured_ntp_ms,
+                    },
+                    Seen::Cursor(x, y) => MediaEvent::Cursor(x, y),
+                })
+            },
+        )?);
+        let sent = count_sent(&encoder_out);
+        let gate = Arc::new(Gate::default());
+        gate_microphone(&pipeline, gate.clone())?;
+        rewrite_rtp_caps(&rtc);
         watch_bus(&pipeline, post.clone())?;
-        play_remote_audio(&pipeline, &rtc)?;
+        drain_downlink(&pipeline, &rtc);
         negotiate(&rtc, post.clone());
+        watch_connection(&rtc, post.clone());
 
         // The data channel can be made once the element is READY, and has
         // to be there before the offer is.
@@ -512,32 +671,26 @@ impl Media {
         let closed = post.clone();
         channel.connect_on_close(move |_| closed(MediaEvent::ChannelClosed));
 
-        // The screen goes one way, with lost packets sent again. Said
-        // before the pipeline plays, so that it is in the one offer and
-        // does not ask for a second.
-        set_up_video(&rtc);
         let stats = poll_stats(
             &rtc,
-            pipeline.by_name(ENCODER).context("the encoder")?,
+            encoder_element,
             encoder,
-            Probes { frames, sent },
+            Probes {
+                screen: screen.clone(),
+                sent,
+            },
             post.clone(),
         );
         let media = Self {
             pipeline,
             rtc,
             channel,
-            equipment: Equipment {
-                encoder,
-                scaler,
-                microphone: speaker,
-                echo_cancel,
-            },
-            picture,
-            listening: Arc::new(AtomicBool::new(false)),
+            equipment,
+            screen,
+            gate,
             stats,
-            _cursor: setup.cursor,
-            _pipewire: setup.pipewire,
+            _cursor: cursor,
+            _pipewire: pipewire,
         };
         // On failure `media` is dropped, which takes the pipeline down.
         media
@@ -552,9 +705,9 @@ impl Media {
     }
 
     /// Give the server's answer to the offer.
-    pub fn answer(&self, sdp: &str) -> Result<()> {
+    pub fn set_answer(&self, sdp: &str) -> Result<()> {
         let sdp = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes())
-            .map_err(|_| anyhow!("realtime/sd: the answer is not valid SDP"))?;
+            .map_err(|_| anyhow!("the answer is not valid SDP"))?;
         let answer =
             gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, sdp);
         self.rtc
@@ -562,65 +715,66 @@ impl Media {
         Ok(())
     }
 
-    /// One message down the data channel.
-    pub fn send(&self, text: &str) {
-        if let Err(err) = self.channel.send_string_full(Some(text)) {
-            eprintln!("skydive: data channel: {err}");
-        }
+    /// One message down the data channel, as compact JSON.
+    pub fn send(&self, message: &serde_json::Value) -> Result<()> {
+        self.send_raw(&message.to_string())
     }
 
-    pub fn listening(&self) -> bool {
-        self.listening.load(Ordering::Relaxed)
+    /// One message down the data channel, exactly this text.
+    pub fn send_raw(&self, text: &str) -> Result<()> {
+        self.channel
+            .send_string_full(Some(text))
+            .map_err(|err| anyhow!("data channel: {err}"))
     }
 
-    /// Let the microphone through to the model, or mute it. The microphone
-    /// runs all along; only its sound is held back. A rising cue plays
-    /// before the microphone opens and a falling one after it closes, so
-    /// neither reaches the model.
-    pub fn set_listening(&mut self, on: bool) -> Result<()> {
-        if on == self.listening() {
-            return Ok(());
+    /// One binary message down the data channel (a page of the history
+    /// stream).
+    pub fn send_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.channel
+            .send_data_full(Some(&gst::glib::Bytes::from(bytes)))
+            .map_err(|err| anyhow!("data channel: {err}"))
+    }
+
+    /// Whether the microphone is sent.
+    pub fn voice(&self) -> bool {
+        self.gate.open.load(Ordering::Acquire)
+    }
+
+    /// Send the microphone from now on, or nothing at all. Turning it off
+    /// drops what was captured and not yet sent; turning it on sends only
+    /// what is captured from now.
+    pub fn set_voice(&self, on: bool) -> Result<()> {
+        if on && !self.equipment.microphone {
+            bail!("no microphone: no sound server");
         }
-        if !self.equipment.microphone {
-            return Err(anyhow!("there is no sound server"));
+        if on && !self.voice() {
+            let now = self
+                .pipeline
+                .current_running_time()
+                .map_or(0, gst::ClockTime::nseconds);
+            self.gate.since.store(now, Ordering::Release);
         }
-        let volume = self
-            .pipeline
-            .by_name(MIC_VOLUME)
-            .context("the microphone's mute")?;
-        self.listening.store(on, Ordering::Relaxed);
-        if !on {
-            volume.set_property("mute", true);
-        }
-        cue(on, volume, self.listening.clone());
+        self.gate.open.store(on, Ordering::Release);
         Ok(())
     }
 
-    /// Drop the model's voice that is still to be played: the user spoke
-    /// over it.
-    pub fn silence_model(&self) {
-        let Some(pad) = self
-            .pipeline
-            .by_name(SPEAKER)
-            .and_then(|speaker| speaker.static_pad("sink"))
-        else {
-            return;
-        };
-        pad.send_event(gst::event::FlushStart::new());
-        pad.send_event(gst::event::FlushStop::new(false));
+    /// The shared output's logical size changed.
+    pub fn set_points(&self, points: (f64, f64)) {
+        self.screen.set_points(points);
     }
 
-    /// The monitor changed shape: make the new picture from here on.
-    pub fn refit(&self, picture: Picture) {
-        *self
-            .picture
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = picture;
-        capture::refit(&self.pipeline, &picture);
+    /// Frames at `size` until `inspect_done`; `Inspecting` tells the first.
+    pub fn inspect(&self, size: (u32, u32)) {
+        self.screen.inspect(size);
     }
 
-    /// Let the pipeline run dry; `Eos` follows.
-    pub fn finish(&self) {
+    pub fn inspect_done(&self) {
+        self.screen.inspect_done();
+    }
+
+    /// End the stream: `Eos` comes when everything is out.
+    pub fn close(&self) {
+        let _ = self.set_voice(false);
         self.pipeline.send_event(gst::event::Eos::new());
     }
 }
@@ -628,10 +782,77 @@ impl Media {
 impl Drop for Media {
     fn drop(&mut self) {
         self.stats.store(true, Ordering::Relaxed);
+        let _ = self.pipeline.set_state(gst::State::Null);
         if let Some(bus) = self.pipeline.bus() {
             bus.unset_sync_handler();
         }
-        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Let the encoded microphone through only while the gate is open and only
+/// what was captured since it opened: closed, no RTP goes out at all.
+/// The encoder keeps running, so the RTP sequence has no holes.
+fn gate_microphone(pipeline: &gst::Pipeline, gate: Arc<Gate>) -> Result<()> {
+    let pad = pipeline
+        .by_name(OPUS)
+        .and_then(|opus| opus.static_pad("src"))
+        .context("the microphone's encoder")?;
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let pts = info.buffer().and_then(|buffer| buffer.pts());
+        if gate.passes(pts) {
+            gst::PadProbeReturn::Ok
+        } else {
+            gst::PadProbeReturn::Drop
+        }
+    });
+    Ok(())
+}
+
+/// What macOS offers for H.264, whatever the encoder's SPS says: its
+/// level follows the picture's size (3.1 for the picture, 3.2 or more for
+/// an inspection), which the payloader would put in its caps and which
+/// would refuse the larger size.
+const PROFILE_LEVEL_ID: &str = "42e01f";
+
+/// The caps as webrtcbin is to offer them: the payloaders' fields macOS
+/// does not offer (the H.264 parameter sets, which change with the
+/// picture's size, and Opus's `sprop-*`) are taken out, and H.264 is
+/// macOS's constrained baseline 3.1 with level asymmetry, so a new size is
+/// no new negotiation and the fmtp lines are macOS's.
+pub fn offered(caps: &mut gst::StructureRef) {
+    caps.remove_fields([
+        "sprop-parameter-sets",
+        "sprop-stereo",
+        "sprop-maxcapturerate",
+    ]);
+    if caps.get::<&str>("encoding-name") == Ok("H264") {
+        caps.set("profile-level-id", PROFILE_LEVEL_ID);
+        caps.set("level-asymmetry-allowed", "1");
+        caps.set("packetization-mode", "1");
+    }
+}
+
+/// Have every caps event that reaches webrtcbin be `offered`.
+fn rewrite_rtp_caps(rtc: &gst::Element) {
+    for pad in rtc.sink_pads() {
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+            let Some(gst::PadProbeData::Event(event)) = info.data.as_mut() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let gst::EventView::Caps(caps) = event.view() else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let mut caps = caps.caps().to_owned();
+            caps.make_mut().iter_mut().for_each(offered);
+            *event = gst::event::Caps::new(&caps);
+            gst::PadProbeReturn::Ok
+        });
     }
 }
 
@@ -660,11 +881,7 @@ fn watch_bus(pipeline: &gst::Pipeline, post: Post) -> Result<()> {
             gst::MessageView::Eos(_) => post(MediaEvent::Eos),
             gst::MessageView::Element(element) => {
                 if let Some(level) = level(element) {
-                    let from = element.src().map(|src| src.name());
-                    post(match from.as_deref() {
-                        Some(MODEL_LEVEL) => MediaEvent::ModelLevel(level),
-                        _ => MediaEvent::Level(level),
-                    });
+                    post(MediaEvent::Level(level));
                 }
             }
             _ => {}
@@ -686,31 +903,22 @@ fn level(element: &gst::message::Element) -> Option<f32> {
     Some(((db + 50.0) / 40.0).clamp(0.0, 1.0) as f32)
 }
 
-/// The model's voice: webrtcbin's audio pad goes into the playback branch
-/// that is in the pipeline from the start, so the echo probe on it is there
-/// before the microphone's echo canceller looks for it.
-fn play_remote_audio(pipeline: &gst::Pipeline, rtc: &gst::Element) -> Result<()> {
-    let voice = pipeline
-        .by_name(VOICE)
-        .and_then(|depay| depay.static_pad("sink"))
-        .context("the playback branch")?;
+/// Whatever the server sends down goes nowhere: the model's voice is
+/// never played (macOS does not play it either).
+fn drain_downlink(pipeline: &gst::Pipeline, rtc: &gst::Element) {
     let pipeline = pipeline.downgrade();
     rtc.connect_pad_added(move |_, pad| {
         if pad.direction() != gst::PadDirection::Src {
             return;
         }
-        let opus = pad
-            .current_caps()
-            .is_some_and(|caps| caps.to_string().contains("OPUS"));
-        if opus && !voice.is_linked() {
-            let _ = pad.link(&voice);
-            return;
-        }
-        // Nothing else is expected; whatever it is, it is not played.
         let Some(pipeline) = pipeline.upgrade() else {
             return;
         };
-        let Ok(sink) = gst::ElementFactory::make("fakesink").build() else {
+        let Ok(sink) = gst::ElementFactory::make("fakesink")
+            .property("sync", false)
+            .property("async", false)
+            .build()
+        else {
             return;
         };
         if pipeline.add(&sink).is_ok()
@@ -720,12 +928,11 @@ fn play_remote_audio(pipeline: &gst::Pipeline, rtc: &gst::Element) -> Result<()>
             let _ = pad.link(&input);
         }
     });
-    Ok(())
 }
 
 /// Make the one offer of the session, and hand it over when ICE gathering
 /// is done: the server answers one HTTP request and takes no candidates
-/// afterwards.
+/// afterwards. Later negotiation webrtcbin asks for is not done.
 fn negotiate(rtc: &gst::Element, post: Post) {
     let offered = AtomicBool::new(false);
     rtc.connect("on-negotiation-needed", false, move |values| {
@@ -741,6 +948,7 @@ fn negotiate(rtc: &gst::Element, post: Post) {
                     .ok()
             });
             if let Some(offer) = offer {
+                let offer = with_remb(&offer);
                 described
                     .emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
             }
@@ -767,6 +975,60 @@ fn negotiate(rtc: &gst::Element, post: Post) {
     });
 }
 
+/// The offer with `goog-remb` feedback on the video, as macOS offers it:
+/// webrtcbin writes its own feedback lines and leaves that one out. The
+/// server's REMB reports are received and not acted on.
+fn with_remb(offer: &gst_webrtc::WebRTCSessionDescription) -> gst_webrtc::WebRTCSessionDescription {
+    let mut sdp = offer.sdp().to_owned();
+    for media in sdp.medias_mut() {
+        if media.media() != Some("video") {
+            continue;
+        }
+        let h264: Vec<String> = media
+            .attributes()
+            .filter(|attribute| attribute.key() == "rtpmap")
+            .filter_map(|attribute| attribute.value())
+            .filter(|value| value.contains("H264/"))
+            .filter_map(|value| value.split(' ').next().map(str::to_string))
+            .collect();
+        for pt in h264 {
+            let line = format!("{pt} goog-remb");
+            let present = media
+                .attributes()
+                .any(|attribute| attribute.key() == "rtcp-fb" && attribute.value() == Some(&line));
+            if !present {
+                media.add_attribute("rtcp-fb", Some(&line));
+            }
+        }
+    }
+    gst_webrtc::WebRTCSessionDescription::new(offer.type_(), sdp)
+}
+
+/// Tell the session, once, that the connection is gone: the peer
+/// connection or ICE failed, or the peer connection closed.
+fn watch_connection(rtc: &gst::Element, post: Post) {
+    use gst_webrtc::{WebRTCICEConnectionState as Ice, WebRTCPeerConnectionState as Peer};
+    let told = Arc::new(AtomicBool::new(false));
+    let (peer_told, peer_post) = (told.clone(), post.clone());
+    rtc.connect_notify(Some("connection-state"), move |rtc, _| {
+        let why = match rtc.property::<Peer>("connection-state") {
+            Peer::Failed => "the peer connection failed",
+            Peer::Closed => "the peer connection closed",
+            _ => return,
+        };
+        if !peer_told.swap(true, Ordering::SeqCst) {
+            peer_post(MediaEvent::ConnectionFailed(why.into()));
+        }
+    });
+    rtc.connect_notify(Some("ice-connection-state"), move |rtc, _| {
+        if rtc.property::<Ice>("ice-connection-state") == Ice::Failed
+            && !told.swap(true, Ordering::SeqCst)
+        {
+            post(MediaEvent::ConnectionFailed("ICE failed".into()));
+        }
+    });
+}
+
 /// Frames and keyframes out of the encoder.
 #[derive(Clone)]
 struct Sent {
@@ -774,11 +1036,7 @@ struct Sent {
     keyframes: Arc<AtomicU64>,
 }
 
-fn count_sent(pipeline: &gst::Pipeline) -> Result<Sent> {
-    let pad = pipeline
-        .by_name(ENCODER)
-        .and_then(|encoder| encoder.static_pad("src"))
-        .context("the encoder's output")?;
+fn count_sent(pad: &gst::Pad) -> Sent {
     let sent = Sent {
         frames: Arc::new(AtomicU64::new(0)),
         keyframes: Arc::new(AtomicU64::new(0)),
@@ -793,18 +1051,19 @@ fn count_sent(pipeline: &gst::Pipeline) -> Result<Sent> {
         }
         gst::PadProbeReturn::Ok
     });
-    Ok(sent)
+    sent
 }
 
 /// The pipeline's own counts the statistics are read with.
 struct Probes {
-    frames: Arc<AtomicU64>,
+    screen: Arc<Screen>,
     sent: Sent,
 }
 
 /// Read the connection's counters once a second, from a thread of its own,
 /// until the flag is raised or the element is gone; and set the video
-/// bitrate by the loss they report.
+/// bitrate by the loss they report, within macOS's cap for the size the
+/// frames are made at.
 fn poll_stats(
     rtc: &gst::Element,
     encoder_element: gst::Element,
@@ -841,7 +1100,9 @@ fn poll_stats(
                     encoder_element.clone(),
                     sample.clone(),
                 );
-                let frames = probes.frames.load(Ordering::Relaxed);
+                let frames = probes.screen.frames();
+                let most =
+                    bitrate_cap(probes.screen.size(), capture::frame_rate(None), QUALITY) / 1000;
                 let frames_sent = probes.sent.frames.load(Ordering::Relaxed);
                 let keyframes = probes.sent.keyframes.load(Ordering::Relaxed);
                 let promise = gst::Promise::with_change_func(move |reply| {
@@ -854,10 +1115,11 @@ fn poll_stats(
                     counters.keyframes = keyframes;
                     counters.loss = interval_loss(&sample, &counters);
                     let kbps = target.load(Ordering::Relaxed);
-                    if let Some(loss) = counters.loss
-                        && encoder.follows_the_connection()
-                    {
-                        let next = next_bitrate(kbps, loss);
+                    if encoder.follows_the_connection() {
+                        let next = match counters.loss {
+                            Some(loss) => next_bitrate(kbps, loss, most),
+                            None => kbps.min(most),
+                        };
                         if next != kbps
                             && let Some(element) = encoder_element.upgrade()
                         {
@@ -877,95 +1139,30 @@ fn poll_stats(
     stop
 }
 
-/// The video transceiver sends only, and resends what the server reports
-/// lost.
-fn set_up_video(rtc: &gst::Element) {
-    for index in 0.. {
-        let Some(transceiver) = rtc
-            .emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&index])
+/// Both transceivers send and receive, as macOS offers them; the video
+/// resends what the server reports lost.
+fn set_up_transceivers(rtc: &gst::Element) {
+    for pad in rtc.sink_pads() {
+        let Some(transceiver) =
+            pad.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")
         else {
-            break;
+            continue;
         };
-        let kind: gst_webrtc::WebRTCKind = transceiver.property("kind");
-        if kind == gst_webrtc::WebRTCKind::Video {
-            transceiver.set_property(
-                "direction",
-                gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly,
-            );
+        transceiver.set_property(
+            "direction",
+            gst_webrtc::WebRTCRTPTransceiverDirection::Sendrecv,
+        );
+        // The transceiver's kind is known once caps have come; what is
+        // linked to the pad says it before.
+        let video = pad
+            .peer_query_caps(None)
+            .structure(0)
+            .is_some_and(|caps| caps.get::<&str>("media") == Ok("video"));
+        if video {
             transceiver.set_property("do-nack", true);
         }
     }
 }
 
-/// A short tone when voice turns on (rising) or off (falling), played on
-/// its own. Once it is over the microphone's mute is set to what is wanted
-/// by then.
-fn cue(on: bool, volume: gst::Element, listening: Arc<AtomicBool>) {
-    let (first, second) = if on { (660, 880) } else { (880, 660) };
-    std::thread::spawn(move || {
-        for freq in [first, second] {
-            let Ok(tone) = gst::parse::launch(&format!(
-                "audiotestsrc num-buffers=4 samplesperbuffer=1024 freq={freq} volume=0.08 \
-                 ! audioconvert ! pulsesink"
-            )) else {
-                break;
-            };
-            if tone.set_state(gst::State::Playing).is_ok()
-                && let Some(bus) = tone.bus()
-            {
-                // Four buffers are 85 ms; the limit is for a sink that stalls.
-                let _ = bus.timed_pop_filtered(
-                    gst::ClockTime::from_mseconds(500),
-                    &[gst::MessageType::Eos, gst::MessageType::Error],
-                );
-            }
-            let _ = tone.set_state(gst::State::Null);
-        }
-        volume.set_property("mute", !listening.load(Ordering::Relaxed));
-    });
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loss_is_measured_over_enough_packets() {
-        let sample = Mutex::new((0, 0));
-        let counters = |video_packets, video_lost| Counters {
-            video_packets,
-            video_lost,
-            ..Counters::default()
-        };
-        // A still screen: a few packets, one of them reported lost.
-        assert_eq!(interval_loss(&sample, &counters(10, 1)), None);
-        assert_eq!(interval_loss(&sample, &counters(100, 1)), Some(0.01));
-        assert_eq!(interval_loss(&sample, &counters(140, 30)), None);
-        assert_eq!(interval_loss(&sample, &counters(200, 26)), Some(0.25));
-    }
-
-    #[test]
-    fn the_bitrate_follows_the_loss() {
-        // Clean: up by a twentieth, to the ceiling.
-        assert_eq!(next_bitrate(2000, 0.0), 2101);
-        assert_eq!(next_bitrate(3990, 0.01), MOST_KBPS);
-        // Some loss: held.
-        assert_eq!(next_bitrate(2000, 0.05), 2000);
-        // Heavy loss: down by half the share lost, to the floor.
-        assert_eq!(next_bitrate(2000, 0.2), 1800);
-        assert_eq!(next_bitrate(400, 0.9), LEAST_KBPS);
-    }
-
-    #[test]
-    fn every_encoder_is_set_for_real_time() {
-        gst::init().unwrap();
-        for encoder in Encoder::ALL {
-            if gst::ElementFactory::find(encoder.element()).is_none() {
-                continue;
-            }
-            // Every property named exists and takes its value.
-            let description = encoder.description(START_KBPS);
-            gst::parse::launch(&description).unwrap_or_else(|err| panic!("{description}: {err}"));
-        }
-    }
-}
+mod tests;

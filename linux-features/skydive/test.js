@@ -107,6 +107,7 @@ socket.on("data", (chunk) => {
     buffer = buffer.slice(end + 1);
     if (message.sequence === 0) {
       if (message.open) socket.write(JSON.stringify({ sequence: -1, visible: true, working: false, settingsReady: true, canReopen: true }) + "\\n");
+      if (message.hide) socket.write(JSON.stringify({ sequence: -1, visible: false, working: false, returning: true, settingsReady: true, canReopen: true }) + "\\n");
       continue;
     }
     if (message.id === "bad") { socket.write(JSON.stringify({ sequence: message.sequence, error: "This setting is no longer available." }) + "\\n"); continue; }
@@ -114,18 +115,46 @@ socket.on("data", (chunk) => {
     socket.write(JSON.stringify({ sequence: message.sequence, sections: [{ title: "Skydive", controls: [{ id: "customInstructions", kind: "text", value: instructions, args: process.argv.slice(2), codex: process.env.CODEX_CLI_PATH }] }] }) + "\\n");
   }
 });
-socket.on("close", () => process.exit(0));
+const stubborn = process.env.SKYDIVE_TEST_STUBBORN === "1";
+const fs = require("node:fs");
+const note = (line) => process.env.SKYDIVE_TEST_NOTES && fs.appendFileSync(process.env.SKYDIVE_TEST_NOTES, line + "\\n");
+process.on("SIGTERM", () => {
+  note("SIGTERM");
+  if (!stubborn) process.exit(0);
+});
+if (stubborn) setInterval(() => {}, 1000);
+socket.on("close", () => {
+  note("closed");
+  if (!stubborn) process.exit(0);
+});
 `;
 
-async function withHost(run) {
+async function withHost(run, env = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-skydive-test-"));
   const resources = path.join(root, "resources");
   fs.mkdirSync(path.join(resources, "native"), { recursive: true });
   fs.writeFileSync(path.join(resources, "native", "codex-skydive-linux"), FAKE_HELPER, { mode: 0o755 });
   const quit = [];
   const scripts = [];
+  const quitting = { prevented: 0, requits: 0 };
+  let requit = () => {};
+  // Emits will-quit as Electron does: a handler may prevent it and call
+  // app.quit() again later.
+  const willQuit = () => {
+    let prevented = false;
+    for (const fn of quit) fn({ preventDefault: () => (prevented = true) });
+    if (prevented) quitting.prevented += 1;
+    return prevented;
+  };
   const electron = {
-    app: { on: (name, fn) => name === "will-quit" && quit.push(fn), whenReady: () => new Promise(() => {}) },
+    app: {
+      on: (name, fn) => name === "will-quit" && quit.push(fn),
+      whenReady: () => new Promise(() => {}),
+      quit: () => {
+        quitting.requits += 1;
+        if (!willQuit()) requit();
+      },
+    },
     BrowserWindow: {
       getFocusedWindow: () => null,
       getAllWindows: () => [
@@ -144,7 +173,7 @@ async function withHost(run) {
     platform: "linux",
     type: "browser",
     resourcesPath: resources,
-    env: { ...process.env, HOME: root, XDG_RUNTIME_DIR: root, XDG_STATE_HOME: path.join(root, "state"), XDG_CONFIG_HOME: path.join(root, "config") },
+    env: { ...process.env, HOME: root, XDG_RUNTIME_DIR: root, XDG_STATE_HOME: path.join(root, "state"), XDG_CONFIG_HOME: path.join(root, "config"), ...env },
   };
   delete fakeProcess.env.CODEX_CLI_PATH;
   delete fakeProcess.env.CODEX_SKYDIVE_LINUX_HELPER;
@@ -158,10 +187,15 @@ async function withHost(run) {
     const reply = await fetch("request-1", { method, body: JSON.stringify(body) }, new AbortController().signal);
     return reply.response ? reply.response.json() : reply;
   };
+  const quitApp = () =>
+    new Promise((resolve) => {
+      requit = resolve;
+      if (!willQuit()) resolve();
+    });
   try {
-    await run({ call, host, root, scripts });
+    await run({ call, host, root, scripts, quitApp, quitting });
   } finally {
-    for (const fn of quit) fn();
+    await quitApp();
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
@@ -172,7 +206,7 @@ test("main runtime starts the helper and relays settings over the socket", async
       version: 0,
       installed: true,
       running: false,
-      launcher: { visible: false, working: false, settingsReady: false, canReopen: false },
+      launcher: { visible: false, working: false, returning: false, settingsReady: false, canReopen: false },
     });
     const first = await call({ action: "settings", refresh: true });
     const [control] = first.sections[0].controls;
@@ -204,6 +238,11 @@ test("main runtime starts the helper and relays settings over the socket", async
     assert.ok(after.version > before.version);
     assert.equal((await call({ action: "state", since: before.version })).version, after.version);
 
+    // The composer flying back to the button.
+    assert.deepEqual(await call({ action: "hide" }), { ok: true });
+    const back = await call({ action: "state", since: after.version });
+    assert.deepEqual([back.launcher.visible, back.launcher.returning], [false, true]);
+
     assert.equal((await call({ action: "nope" })).error, "Unknown Skydive request");
     assert.equal((await call({ action: "state" }, "GET")).error, "Skydive requests require POST");
   });
@@ -233,6 +272,50 @@ test("main runtime trusts only the helper that knows the token", async () => {
     assert.match(scripts[0], /navigate-to-route.*"\/settings\/native-companion"/);
     friend.destroy();
   });
+});
+
+test("main runtime lets the helper finish before ChatGPT quits", async () => {
+  const notes = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "codex-skydive-notes-")), "notes");
+  try {
+    await withHost(async ({ call, host, quitApp, quitting }) => {
+      await call({ action: "settings", refresh: true });
+      const child = host().state.child;
+      assert.equal(host().running(), true);
+      await quitApp();
+      // Quit waited for the helper: socket closed, SIGTERM, exit, then the
+      // real quit.
+      assert.equal(quitting.prevented, 1);
+      assert.equal(quitting.requits, 1);
+      assert.notEqual(child.exitCode ?? child.signalCode, null);
+      assert.equal(host().state.dir, null);
+      assert.equal(host().stop(), host().stop());
+      assert.match((await call({ action: "settings", refresh: true })).error, /quitting/);
+      await quitApp();
+      assert.equal(quitting.prevented, 1);
+    }, { SKYDIVE_TEST_NOTES: notes });
+    assert.match(fs.readFileSync(notes, "utf8"), /SIGTERM|closed/);
+  } finally {
+    fs.rmSync(path.dirname(notes), { recursive: true, force: true });
+  }
+});
+
+test("main runtime kills a helper that outlives the grace period", async () => {
+  const notes = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "codex-skydive-notes-")), "notes");
+  try {
+    await withHost(async ({ call, host, quitApp, quitting }) => {
+      await call({ action: "settings", refresh: true });
+      const child = host().state.child;
+      host().state.graceMs = 300;
+      const started = Date.now();
+      await quitApp();
+      assert.ok(Date.now() - started >= 300);
+      assert.equal(child.signalCode, "SIGKILL");
+      assert.equal(quitting.prevented, 1);
+    }, { SKYDIVE_TEST_STUBBORN: "1", SKYDIVE_TEST_NOTES: notes });
+    assert.match(fs.readFileSync(notes, "utf8"), /SIGTERM/);
+  } finally {
+    fs.rmSync(path.dirname(notes), { recursive: true, force: true });
+  }
 });
 
 test("main runtime reports a missing helper", async () => {
@@ -312,80 +395,313 @@ function fakeDom() {
   return { Element, defined, document, customElements: { get: (tag) => defined[tag], define: (tag, cls) => (defined[tag] = cls) } };
 }
 
-test("settings element draws the helper's controls and saves changes", async () => {
+// Timers the test runs by hand: the page refetches every 2 s.
+function fakeTimers() {
+  let next = 0;
+  const timers = new Map();
+  return {
+    setTimeout: (fn, ms = 0) => (timers.set(++next, { fn, ms }), next),
+    clearTimeout: (id) => timers.delete(id),
+    run(ms) {
+      for (const [id, timer] of [...timers]) {
+        if (timer.ms !== ms) continue;
+        timers.delete(id);
+        timer.fn();
+      }
+    },
+    count: (ms) => [...timers.values()].filter((timer) => timer.ms === ms).length,
+  };
+}
+
+function loadRuntime(services, extra = {}) {
   const dom = fakeDom();
+  const timers = fakeTimers();
+  const scope = { customElements: dom.customElements };
+  const source = applyRuntimeEntryPatch(runtimeEntryFixture()).split("\n").at(-1);
+  const posted = [];
+  new Function("globalThis", "document", "customElements", "HTMLElement", "v", "TextEncoder", "window", "setTimeout", "clearTimeout", source)(
+    scope, dom.document, dom.customElements, dom.Element, () => services, TextEncoder,
+    { postMessage: (...args) => posted.push(args) }, timers.setTimeout, timers.clearTimeout, ...Object.values(extra),
+  );
+  return { dom, timers, scope, posted };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+function all(root, predicate) {
+  const hits = [];
+  const walk = (element) => {
+    if (predicate(element)) hits.push(element);
+    element.children.forEach(walk);
+  };
+  walk(root);
+  return hits;
+}
+
+test("settings element draws every control kind the way macOS does", async () => {
   const requests = [];
-  let instructions = "This is niri.";
+  const values = {
+    launcherShortcut: "Ctrl+Alt+S",
+    customInstructions: "This is niri.",
+    mouseSpeed: "balanced",
+    opensWithVoice: "false",
+    voice: "Ember",
+    zoom: "1.5",
+  };
+  let refuse = null;
+  let hold = null;
   const sections = () => [
     {
       title: "Skydive",
       controls: [
-        { id: "customInstructions", label: "Custom instructions", kind: "text", value: instructions, enabled: true, maximum: 32 },
-        { id: "openWithVoice", label: "Open with voice", kind: "toggle", value: "false", enabled: true },
-        { id: "mouseSpeed", label: "Mouse speed", kind: "choice", value: "balanced", enabled: true, choices: [{ value: "fast", label: "Fast" }, { value: "balanced", label: "Balanced" }] },
-        { id: "shortcuts", label: "Shortcuts", kind: "info", value: "codex-skydive-linux toggle", enabled: true },
+        { id: "launcherShortcut", label: "Open Skydive", kind: "shortcut", value: values.launcherShortcut, shortcutLabel: values.launcherShortcut ? "Ctrl Alt S" : null, shortcutAction: "clear", enabled: true },
+        { id: "stopShortcut", label: "Stop Skydive", kind: "info", value: "Set in System Settings", enabled: true },
+        { id: "customInstructions", label: "Custom instructions", hint: "What Skydive should know", kind: "text", value: values.customInstructions, enabled: true, maximum: 32 },
+        {
+          id: "mouseSpeed", label: "Mouse speed", kind: "choice", value: values.mouseSpeed, enabled: true,
+          choices: [{ value: "deliberate", label: "Deliberate", caption: "Slow and steady" }, { value: "balanced", label: "Balanced" }, { value: "fast", label: "Fast" }],
+        },
+        { id: "voice", label: "Voice", kind: "choice", value: values.voice, enabled: true, clearActionID: "forgetVoice", choices: [{ value: "Ember", label: "Ember" }] },
+        { id: "forgetVoice", label: "Forget voice", kind: "action", value: "Forget", isDeleteAction: true, enabled: true },
+        { id: "opensWithVoice", label: "Open with voice", kind: "toggle", value: values.opensWithVoice, enabled: true },
+        { id: "zoom", label: "Zoom", kind: "slider", value: values.zoom, minimum: 1, maximum: 3, step: 0.5, enabled: true },
       ],
     },
+    {
+      title: "Memory",
+      controls: [{
+        id: "resetMemory", label: "Reset Skydive's memory", kind: "action", value: "Reset", isDeleteAction: true, enabled: true,
+        confirm: { title: "Reset Skydive's memory?", message: "This permanently deletes shared notes.", button: "Reset" },
+      }],
+    },
+    { title: "Screen sharing", controls: [{ id: "forgetScreenShare", label: "Screen sharing permission", kind: "action", value: "Forget", isDeleteAction: true, enabled: true }] },
   ];
   const services = {
     appServices: {
       httpFetch: {
         fetch: async (id, request) => {
           const body = JSON.parse(request.body);
-          requests.push([request.url, body]);
-          if (body.id === "customInstructions") instructions = body.value;
-          return { response: Response.json(body.id === "openWithVoice" ? { error: "No microphone" } : { sections: sections() }) };
+          requests.push(body);
+          if (hold) await hold;
+          if (body.id != null && body.id === refuse) return { response: Response.json({ error: "No microphone" }) };
+          if (body.id in values) values[body.id] = body.value;
+          return { response: Response.json({ sections: sections() }) };
         },
       },
     },
   };
-  const source = applyRuntimeEntryPatch(runtimeEntryFixture()).split("\n").at(-1);
-  const scope = { customElements: dom.customElements };
-  new Function("globalThis", "document", "customElements", "HTMLElement", "v", "TextEncoder", source)(
-    scope, dom.document, dom.customElements, dom.Element, () => services, TextEncoder,
-  );
-  const SettingsElement = dom.defined["codex-linux-skydive-settings"];
-  assert.ok(SettingsElement);
-  const root = new SettingsElement("codex-linux-skydive-settings");
+  const { dom, timers } = loadRuntime(services);
+  const root = new dom.defined["codex-linux-skydive-settings"]("codex-linux-skydive-settings");
   root.connectedCallback();
   root.connectedCallback();
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
   await settle();
-  assert.deepEqual(requests, [["vscode://codex/linux-skydive", { action: "settings", refresh: true }]]);
-  for (const label of ["Custom instructions", "Open with voice", "Mouse speed", "codex-skydive-linux toggle"]) {
-    assert.ok(root.text().includes(label), label);
-  }
-  // The page frame carries the title; macOS's page has no Open row either.
-  assert.ok(!root.text().includes("Open Skydive"));
-  assert.equal(root.find((element) => element.className === "cls-sd-title"), null);
+  assert.deepEqual(requests, [{ action: "settings", refresh: true }]);
 
-  // Custom instructions: Save is live only for a changed text within the limit.
+  // Every titled section has its header.
+  assert.deepEqual(all(root, (element) => element.className === "cls-sd-title").map((element) => element.textContent), ["Skydive", "Memory", "Screen sharing"]);
+  for (const text of ["Open Skydive", "Ctrl Alt S", "Set in System Settings", "Custom instructions", "What Skydive should know", "Slow and steady", "Balanced ▾"]) {
+    assert.ok(root.text().includes(text), text);
+  }
+  const row = (id) => root.find((element) => element.attributes["data-settings-search-entry"] === id);
+  // Every change is followed by a refetch; the change is the last request
+  // with an id.
+  const changed = () => requests.findLast((body) => "id" in body);
+  const button = (scope, label) => scope.find((element) => element.tagName === "button" && element.text().trim() === label);
+
+  // The page refetches every 2 s while it is shown, without refresh.
+  assert.equal(timers.count(2000), 1);
+  timers.run(2000);
+  await settle();
+  assert.deepEqual(requests.at(-1), { action: "settings" });
+
+  // A choice: a menu of labelled items with captions.
+  const speed = row("mouseSpeed");
+  const menu = speed.find((element) => element.attributes.role === "menu");
+  assert.equal(menu.hidden, true);
+  button(speed, "Balanced ▾").listeners.click();
+  assert.equal(menu.hidden, false);
+  const item = speed.find((element) => element.attributes.role === "menuitemradio" && element.text().includes("Fast"));
+  item.listeners.click();
+  await settle();
+  assert.deepEqual(changed(), { action: "settings", id: "mouseSpeed", value: "fast" });
+  assert.ok(row("mouseSpeed").text().includes("Fast ▾"));
+
+  // A choice's delete action sits beside it, not in a row of its own.
+  assert.equal(row("forgetVoice"), null);
+  const forgetVoice = row("voice").find((element) => element.attributes["data-action-id"] === "forgetVoice");
+  assert.ok(forgetVoice.find((element) => element.className === "cls-sd-trash"));
+  forgetVoice.listeners.click();
+  await settle();
+  assert.deepEqual(changed(), { action: "settings", id: "forgetVoice", value: "" });
+
+  // An action: its value as the label, a trash icon when it deletes.
+  const forget = button(row("forgetScreenShare"), "Forget");
+  assert.ok(forget.find((element) => element.className === "cls-sd-trash"));
+  forget.listeners.click();
+  await settle();
+  assert.deepEqual(changed(), { action: "settings", id: "forgetScreenShare", value: "" });
+
+  // An action with a confirmation asks first; Cancel sends nothing.
+  const confirmDialog = () => root.find((element) => element.attributes.role === "alertdialog");
+  const sent = requests.length;
+  button(row("resetMemory"), "Reset").listeners.click();
+  assert.ok(confirmDialog().text().includes("Reset Skydive's memory?"));
+  assert.ok(confirmDialog().text().includes("This permanently deletes shared notes."));
+  button(confirmDialog(), "Cancel").listeners.click();
+  await settle();
+  assert.equal(confirmDialog(), null);
+  assert.equal(requests.slice(sent).some((body) => "id" in body), false);
+  button(row("resetMemory"), "Reset").listeners.click();
+  // A refetch while it asks keeps it open.
+  timers.run(2000);
+  await settle();
+  button(confirmDialog(), "Reset").listeners.click();
+  await settle();
+  assert.deepEqual(changed(), { action: "settings", id: "resetMemory", value: "" });
+  assert.equal(confirmDialog(), null);
+
+  // A slider commits when the pointer lets go, or on key up or blur.
+  const slider = row("zoom").find((element) => element.tagName === "input");
+  assert.deepEqual([slider.attributes.min, slider.attributes.max, slider.attributes.step, slider.value], ["1", "3", "0.5", "1.5"]);
+  slider.value = "2";
+  slider.listeners.input();
+  const before = requests.length;
+  slider.listeners.keyup();
+  await settle();
+  assert.deepEqual(requests.slice(before).find((body) => "id" in body), { action: "settings", id: "zoom", value: "2" });
+
+  // A shortcut: recorded as an accelerator with the key's code, cleared
+  // with an empty value.
+  const recorder = button(row("launcherShortcut"), "Ctrl Alt S");
+  recorder.listeners.click();
+  assert.equal(recorder.textContent, "Press a shortcut…");
+  recorder.listeners.keydown({ key: "Control", ctrlKey: true, code: "ControlLeft", preventDefault() {} });
+  recorder.listeners.keydown({ key: "k", ctrlKey: true, shiftKey: true, code: "KeyK", preventDefault() {} });
+  await settle();
+  assert.deepEqual(changed(), { action: "settings", id: "launcherShortcut", value: JSON.stringify({ accelerator: "Ctrl+Shift+K", code: "KeyK" }) });
+  button(row("launcherShortcut"), "Clear").listeners.click();
+  await settle();
+  assert.deepEqual(changed(), { action: "settings", id: "launcherShortcut", value: "" });
+  assert.ok(row("launcherShortcut").text().includes("Record Shortcut"));
+
+  // A change in flight disables every control.
+  let release;
+  hold = new Promise((resolve) => (release = resolve));
+  row("opensWithVoice").find((element) => element.attributes.role === "switch").listeners.click();
+  await settle();
+  assert.equal(row("opensWithVoice").find((element) => element.attributes.role === "switch").disabled, true);
+  assert.equal(button(row("forgetScreenShare"), "Forget").disabled, true);
+  hold = null;
+  release();
+  await settle();
+  assert.deepEqual(requests.find((body) => body.id === "opensWithVoice"), { action: "settings", id: "opensWithVoice", value: "true" });
+  assert.equal(row("opensWithVoice").find((element) => element.attributes.role === "switch").attributes["aria-checked"], "true");
+
+  // A refused change: a red alert with the reason and Dismiss.
+  refuse = "opensWithVoice";
+  row("opensWithVoice").find((element) => element.attributes.role === "switch").listeners.click();
+  await settle();
+  const alert = root.find((element) => element.attributes.role === "alert");
+  assert.ok(alert.text().includes("No microphone"));
+  button(alert, "Dismiss").listeners.click();
+  assert.equal(root.find((element) => element.attributes.role === "alert"), null);
+  refuse = null;
+
+  // Text: Edit… opens an editor page titled by the label.
+  button(row("customInstructions"), "Edit…").listeners.click();
   const area = root.find((element) => element.tagName === "textarea");
-  const save = () => root.find((element) => element.tagName === "button" && element.textContent === "Save");
+  assert.equal(area.attributes.rows, "13");
+  assert.ok(root.text().includes("Custom instructions") && root.text().includes("What Skydive should know"));
+  const save = () => button(root, "Save");
   assert.equal(area.value, "This is niri.");
   assert.equal(save().disabled, true);
-  area.value = "x".repeat(33);
+  area.value = "é".repeat(17);
   area.listeners.input();
-  assert.equal(save().disabled, true);
+  assert.equal(save().disabled, true, "34 bytes is over the limit");
   area.value = "Mod+T opens a terminal.";
   area.listeners.input();
   assert.equal(save().disabled, false);
+
+  // Back with unsaved changes asks first.
+  const dialog = root.find((element) => element.attributes.role === "alertdialog");
+  assert.equal(dialog.hidden, true);
+  button(root, "Back").listeners.click();
+  assert.equal(dialog.hidden, false);
+  for (const text of ["Discard changes?", "You have unsaved changes. If you leave now, your changes will be lost.", "Keep editing", "Discard changes"]) {
+    assert.ok(dialog.text().includes(text), text);
+  }
+  button(dialog, "Keep editing").listeners.click();
+  assert.equal(dialog.hidden, true);
+
+  // A refresh while editing leaves the editor alone.
+  timers.run(2000);
+  await settle();
+  assert.equal(root.find((element) => element.tagName === "textarea"), area);
+
   save().listeners.click();
   await settle();
-  assert.deepEqual(requests.at(-1)[1], { action: "settings", id: "customInstructions", value: "Mod+T opens a terminal." });
-  assert.equal(root.find((element) => element.tagName === "textarea").value, "Mod+T opens a terminal.");
+  assert.deepEqual(requests.findLast((body) => body.id === "customInstructions"), { action: "settings", id: "customInstructions", value: "Mod+T opens a terminal." });
+  assert.equal(root.find((element) => element.tagName === "textarea"), null);
+  assert.ok(row("customInstructions"));
 
-  // A refused change shows the helper's reason in its row.
-  root.find((element) => element.attributes.role === "switch").listeners.click();
+  // Discarding drops the draft.
+  button(row("customInstructions"), "Edit…").listeners.click();
+  const again = root.find((element) => element.tagName === "textarea");
+  assert.equal(again.value, "Mod+T opens a terminal.");
+  again.value = "draft";
+  again.listeners.input();
+  button(root, "Back").listeners.click();
+  button(root.find((element) => element.attributes.role === "alertdialog"), "Discard changes").listeners.click();
+  assert.equal(root.find((element) => element.tagName === "textarea"), null);
+  assert.equal(values.customInstructions, "Mod+T opens a terminal.");
+
+  // Leaving the page stops the refetching.
+  root.disconnectedCallback();
+  timers.run(2000);
+  const count = requests.length;
   await settle();
-  assert.deepEqual(requests.at(-1)[1], { action: "settings", id: "openWithVoice", value: "true" });
-  assert.ok(root.text().includes("No microphone"));
+  assert.equal(requests.length, count);
+});
+
+test("settings element retries a failed load once, then offers Retry", async () => {
+  let failing = true;
+  const requests = [];
+  const services = {
+    appServices: {
+      httpFetch: {
+        fetch: async (id, request) => {
+          requests.push(JSON.parse(request.body));
+          if (failing) return { type: "fetch-response", responseType: "error", error: "The Skydive helper did not start" };
+          return { response: Response.json({ sections: [{ title: "Skydive", controls: [{ id: "opensWithVoice", label: "Open with voice", kind: "toggle", value: "false", enabled: true }] }] }) };
+        },
+      },
+    },
+  };
+  const { dom, timers } = loadRuntime(services);
+  const root = new dom.defined["codex-linux-skydive-settings"]("codex-linux-skydive-settings");
+  root.connectedCallback();
+  await settle();
+  assert.equal(root.find((element) => element.attributes.role === "alert"), null);
+  timers.run(1000);
+  await settle();
+  assert.equal(requests.length, 2);
+  const alert = root.find((element) => element.attributes.role === "alert");
+  assert.ok(alert.text().includes("The Skydive helper did not start"));
+  assert.equal(timers.count(2000), 0);
+  failing = false;
+  alert.find((element) => element.tagName === "button" && element.textContent === "Retry").listeners.click();
+  await settle();
+  assert.deepEqual(requests.at(-1), { action: "settings", refresh: true });
+  assert.equal(root.find((element) => element.attributes.role === "alert"), null);
+  assert.ok(root.text().includes("Open with voice"));
+  root.disconnectedCallback();
 });
 
 test("sidebar button state follows the helper and its click does the matching action", async () => {
   const requests = [];
   const states = [];
   let answer = null;
+  let refuse = null;
   const reply = (body) => ({ response: Response.json(body) });
   const services = {
     appServices: {
@@ -393,6 +709,7 @@ test("sidebar button state follows the helper and its click does the matching ac
         fetch: (id, request) => {
           const body = JSON.parse(request.body);
           requests.push(body);
+          if (body.action === refuse) return Promise.resolve({ type: "fetch-response", responseType: "error", error: "No display" });
           if (body.action !== "state") return Promise.resolve(reply({ ok: true }));
           // The main process answers a state request once the version moves.
           return new Promise((resolve) => {
@@ -403,63 +720,85 @@ test("sidebar button state follows the helper and its click does the matching ac
       },
     },
   };
-  const dom = fakeDom();
-  const posted = [];
-  const scope = { customElements: dom.customElements };
-  const source = applyRuntimeEntryPatch(runtimeEntryFixture()).split("\n").at(-1);
-  new Function("globalThis", "document", "customElements", "HTMLElement", "v", "TextEncoder", "window", source)(
-    scope, dom.document, dom.customElements, dom.Element, () => services, TextEncoder, { postMessage: (...args) => posted.push(args) },
-  );
+  const { scope, posted, timers } = loadRuntime(services);
   const launcher = scope.codexLinuxSkydiveLauncher;
   assert.equal(launcher.snapshot(), null);
   let renders = 0;
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
   const report = (version, launcherState, installed = true) => {
     answer({ version, installed, running: true, launcher: { settingsReady: true, canReopen: true, ...launcherState } });
   };
   const unsubscribe = launcher.subscribe(() => renders++);
   try {
-  await settle();
-  assert.deepEqual(requests.at(-1), { action: "state", since: -1 });
-  report(1, { visible: false, working: false });
-  await settle();
-  let shown = launcher.snapshot();
-  assert.equal(shown.label, "Open Skydive");
-  assert.equal(shown.expanded, false);
-  assert.match(shown.icon, /fill-rule="evenodd"/);
-  assert.deepEqual(requests.at(-1), { action: "state", since: 1 });
-  assert.ok(renders > 0);
+    await settle();
+    assert.deepEqual(requests.at(-1), { action: "state", since: -1 });
+    report(1, { visible: false, working: false });
+    await settle();
+    let shown = launcher.snapshot();
+    assert.equal(shown.state, "closed");
+    assert.equal(shown.label, "Open Skydive");
+    assert.equal(shown.expanded, false);
+    for (const layer of ["sd-blossom", "sd-chevron", "sd-stop"]) assert.ok(shown.icon.includes(layer), layer);
+    assert.match(shown.icon, /M5 7\.5 10 12\.5 15 7\.5/);
+    assert.match(shown.icon, /M10 1\.25a8\.75 8\.75/);
+    assert.deepEqual(requests.at(-1), { action: "state", since: 1 });
+    assert.ok(renders > 0);
 
-  await shown.activate();
-  assert.ok(requests.some((body) => body.action === "open"));
-  report(2, { visible: true, working: false });
-  await settle();
-  shown = launcher.snapshot();
-  assert.equal(shown.label, "Hide Skydive");
-  assert.equal(shown.expanded, true);
-  await shown.activate();
-  assert.ok(requests.some((body) => body.action === "hide"));
+    await shown.activate();
+    assert.ok(requests.some((body) => body.action === "open"));
+    report(2, { visible: true, working: false });
+    await settle();
+    shown = launcher.snapshot();
+    assert.equal(shown.state, "visible");
+    assert.equal(shown.label, "Hide Skydive");
+    assert.equal(shown.expanded, true);
+    await shown.activate();
+    assert.ok(requests.some((body) => body.action === "hide"));
 
-  report(3, { visible: true, working: true });
-  await settle();
-  shown = launcher.snapshot();
-  assert.equal(shown.label, "Stop Skydive");
-  assert.equal(shown.expanded, undefined);
-  await shown.activate();
-  assert.ok(requests.some((body) => body.action === "stop"));
+    report(3, { visible: false, working: false, returning: true });
+    await settle();
+    shown = launcher.snapshot();
+    assert.deepEqual([shown.state, shown.label, shown.expanded], ["returning", "Open Skydive", false]);
 
-  // The context menu opens Settings → Skydive.
-  assert.deepEqual(shown.menu.map((item) => item.message.defaultMessage), ["Skydive settings"]);
-  shown.menu[0].onSelect();
-  assert.deepEqual(posted, [[{ type: "navigate-to-route", path: "/settings/native-companion" }, "*"]]);
+    // Working wins over everything else.
+    report(4, { visible: true, working: true, returning: true });
+    await settle();
+    shown = launcher.snapshot();
+    assert.equal(shown.state, "working");
+    assert.equal(shown.label, "Stop Skydive");
+    assert.equal(shown.expanded, undefined);
+    await shown.activate();
+    assert.ok(requests.some((body) => body.action === "stop"));
 
-  // No helper installed: no button.
-  report(4, { visible: false, working: false }, false);
-  await settle();
-  assert.equal(launcher.snapshot(), null);
+    // A failed stop: the bundle's danger toast when it has one.
+    refuse = "stop";
+    const toasts = [];
+    await shown.activate((title, description) => toasts.push([title, description]));
+    assert.deepEqual(toasts, [["Couldn’t stop Skydive", "No display"]]);
+    assert.equal(launcher.snapshot().label, "Stop Skydive");
+    // Without one, the label says so for a while.
+    await shown.activate({ type: "click" });
+    assert.equal(launcher.snapshot().label, "Couldn’t stop Skydive");
+    timers.run(4000);
+    assert.equal(launcher.snapshot().label, "Stop Skydive");
+    refuse = null;
+
+    // The context menu opens Settings → Skydive.
+    assert.deepEqual(shown.menu.map((entry) => entry.message.defaultMessage), ["Skydive settings"]);
+    shown.menu[0].onSelect();
+    assert.deepEqual(posted, [[{ type: "navigate-to-route", path: "/settings/native-companion" }, "*"]]);
+
+    // Only once the helper's settings are ready.
+    report(5, { visible: false, working: false, settingsReady: false });
+    await settle();
+    assert.deepEqual(launcher.snapshot().menu, []);
+
+    // No helper installed: no button.
+    report(6, { visible: false, working: false }, false);
+    await settle();
+    assert.equal(launcher.snapshot(), null);
   } finally {
     unsubscribe();
-    report(5, { visible: false, working: false });
+    report(7, { visible: false, working: false });
   }
 });
 
@@ -477,7 +816,9 @@ const UPSTREAM_ASSETS = {
     'Vis1(e,t,n){var Z=n("GaA7");function f(e,t$,tJ,t1,t0){switch(e.slug){case"family":return{visible:!1,error:!1,pending:!1};case"native-companion":return{visible:t$&&tJ?.settingsReady===!0,pending:Z.appServices?.nightlyCompanion!=null&&(t1||t$&&null==tJ)};case"appshots":return{visible:t0,pending:t1}}}n.d(t,{},{f})}};',
   "async/276681.js":
     'export const __webpack_modules__={n74t(e,t,n){var i=n("v4LA");let o=i.e(async()=>(await Promise.all([n.e(4635),n.e(526419)]).then(()=>n("WBaX"))).GeneralSettings),c={"native-companion":o,gateways:i.e(async()=>(await n.e(978336).then(()=>n("xlEW"))).GatewaysSettings)};n.d(t,{},{c})},' +
-    'FTWy(e,t,n){var r=n("YTz9"),d=n("AVZA"),vx=n("IOau"),t9=n("lIR5"),l5=n("rmk3"),te=n("WO5N"),vS=n("ztkB");' +
+    'FTWy(e,t,n){var r=n("YTz9"),d=n("AVZA"),vx=n("IOau"),t9=n("lIR5"),l5=n("rmk3"),te=n("WO5N"),vS=n("ztkB"),c=n("fo2r"),s=n("RqCy"),p=n("OWtl"),rG=n("SGsN");' +
+    // Toasts as the footer module raises them.
+    'function vT(e){let g=s.g(p.u),h=c.g(p.u);return()=>{g.get(rG.I).danger("a",{description:e}),g.get(rG.I).danger("b",{}),h.get(rG.I).danger("c",{})}}' +
     'function vI(e){let n=e.label,w=e.onClick,_=!1,T=null,k=n;let f=(0,r.jsx)(v_,{children:(0,r.jsx)(vx.i,{pill:!0,"aria-label":n,disabled:_,"aria-busy":_,onClick:w,children:T})});return(0,r.jsx)(t9.m,{side:"top",content:k,children:f})}' +
     'function v_(e){let{children:s}=e,[o]=(0,d.useState)(0),n=[{id:"remind-me-in-one-hour",message:te.z({id:"appHeader.remindMeInOneHour",defaultMessage:"Remind me in one hour"}),onSelect:()=>{}}];return(0,r.jsx)(l5.t,{items:n,children:s})}' +
     'function vw(e){let{profile:c,usage:d}=e,h=null;return(0,r.jsx)(vS,{alignTrailingWithRows:!0,leading:c,trailing:(0,r.jsxs)(r.Fragment,{children:[d,h]})})}' +
@@ -585,7 +926,11 @@ test("the sidebar footer gets the Skydive button right of the profile, once", ()
       lIR5: { m: "Tooltip" },
       rmk3: { t: "ContextMenu" },
       ztkB: { j: "FooterRow" },
+      RqCy: { g: (store) => ({ get: (key) => ({ danger: (title, options) => toasts.push([store, key, title, options]) }) }) },
+      OWtl: { u: "store" },
+      SGsN: { I: "toasts" },
     };
+    const toasts = [];
     const footer = runModule(patched["async/276681.js"], "FTWy", imports).vw({ profile: "profile", usage: "usage" });
     const [, , launcher] = footer.props.trailing.props.children;
     assert.equal(footer.props.leading, "profile");
@@ -594,11 +939,12 @@ test("the sidebar footer gets the Skydive button right of the profile, once", ()
     delete globalThis.codexLinuxSkydiveLauncher;
     assert.equal(launcher.type(), null);
 
-    const activate = () => {};
+    const activated = [];
+    const activate = (...args) => activated.push(args);
     const menu = [{ id: "skydive-settings" }];
     globalThis.codexLinuxSkydiveLauncher = {
       subscribe: () => () => {},
-      snapshot: () => ({ label: "Open Skydive", expanded: false, pending: false, menu, icon: "<path/>", activate }),
+      snapshot: () => ({ state: "returning", label: "Open Skydive", expanded: false, pending: false, menu, icon: "<path/>", activate }),
     };
     try {
       const tree = launcher.type();
@@ -611,9 +957,46 @@ test("the sidebar footer gets the Skydive button right of the profile, once", ()
       assert.equal(button.props["aria-label"], "Open Skydive");
       assert.equal(button.props["data-skydive-launcher"], true);
       assert.equal(button.props.pill, true);
-      assert.equal(button.props.onClick, activate);
-      assert.equal(button.props.children.props.dangerouslySetInnerHTML.__html, "<path/>");
-      assert.equal(button.props.children.props.style.scale, "0.666667");
+      assert.equal(button.props["aria-expanded"], false);
+      const svg = button.props.children;
+      assert.equal(svg.props.dangerouslySetInnerHTML.__html, "<path/>");
+      assert.equal(svg.props.style.scale, "0.666667");
+      assert.equal(svg.props["data-skydive-state"], "returning");
+      assert.equal(svg.props["data-returning"], "true");
+      // A failure reaches the footer's own danger toast.
+      button.props.onClick({ type: "click" });
+      assert.equal(activated.length, 1);
+      activated[0][0]("Couldn\u2019t open Skydive", "No display");
+      assert.deepEqual(toasts, [["store", "toasts", "Couldn\u2019t open Skydive", { description: "No display" }]]);
+    } finally {
+      delete globalThis.codexLinuxSkydiveLauncher;
+    }
+  });
+});
+
+test("the sidebar button falls back to its label when the footer has no toasts", () => {
+  const drifted = { ...UPSTREAM_ASSETS, "async/276681.js": UPSTREAM_ASSETS["async/276681.js"].replace(/\.danger\(/g, ".warning(") };
+  withWebview(drifted, ({ root, read }) => {
+    assert.deepEqual(applySidebarButtonPatch(root), { matched: true, changed: 1 });
+    const patched = read()["async/276681.js"];
+    assert.ok(!patched.includes("skydiveToasts"));
+    const imports = {
+      YTz9: jsxRuntime,
+      AVZA: { useSyncExternalStore: (subscribe, snapshot) => (subscribe(() => {})(), snapshot()) },
+      IOau: { i: "IconButton" },
+      lIR5: { m: "Tooltip" },
+      rmk3: { t: "ContextMenu" },
+    };
+    const footer = runModule(patched, "FTWy", imports).vw({ profile: "profile", usage: "usage" });
+    const [, , launcher] = footer.props.trailing.props.children;
+    const activated = [];
+    globalThis.codexLinuxSkydiveLauncher = {
+      subscribe: () => () => {},
+      snapshot: () => ({ state: "closed", label: "Open Skydive", expanded: false, pending: false, menu: [], icon: "", activate: (...args) => activated.push(args) }),
+    };
+    try {
+      launcher.type().props.children.props.children.props.children.props.onClick({ type: "click" });
+      assert.deepEqual(activated, [[]]);
     } finally {
       delete globalThis.codexLinuxSkydiveLauncher;
     }

@@ -26,8 +26,8 @@ change or refuse this client at any time.
 - GStreamer with the base, good and bad plugin sets, `libnice`, and the
   PipeWire plugin. Its GL elements scale the screen on the GPU through EGL
   without a display; without them, or without a GPU, the CPU scales.
-- PipeWire with PulseAudio compatibility for the microphone and the voice,
-  and GStreamer's `webrtcdsp` for echo cancellation. Without a sound server
+- PipeWire with PulseAudio compatibility for the microphone. As on macOS,
+  the model answers in the status pill, not aloud. Without a sound server
   Skydive works typed.
 
 Skydive looks at the desktop every time it is opened and every time a
@@ -71,16 +71,18 @@ installed.
 
 Where the desktop has the GlobalShortcuts portal (KDE Plasma, GNOME 48 and
 later, Hyprland), Skydive asks it once for its shortcuts with the macOS keys
-as the defaults, and the desktop keeps them; change them in its keyboard
-shortcut settings. The settings page shows the keys the desktop chose.
-Elsewhere (sway and other wlroots desktops, niri) bind these commands to
-keys in the desktop's settings:
+as the defaults, and the desktop keeps them. The settings page shows the
+keys the desktop chose; where the portal can (version 2), a click there
+opens the desktop's dialog to change them, elsewhere they are changed in
+the desktop's keyboard shortcut settings. Without the portal (sway and
+other wlroots desktops, niri) bind these commands to keys in the desktop's
+settings:
 
-| Command | What it does | Default key |
+| Command | What it does | macOS key |
 |---|---|---|
 | `codex-skydive-linux toggle` | Show the composer and give it the keyboard; again to hide | Control+Space |
 | `codex-skydive-linux stop` | Stop the task | Control+Shift+Period |
-| `codex-skydive-linux continue` | Let a review go on before its countdown ends | none |
+| `codex-skydive-linux continue` | Let a review go on before its countdown ends | Tab, during a review |
 
 macOS continues a review with Tab while one counts down. A desktop's
 shortcuts are there all the time, and Tab for good would be no Tab
@@ -93,34 +95,44 @@ itself. The helper belongs to the desktop session it was started in and
 leaves when that session ends; the next `toggle` starts a new one.
 
 In the composer: type and press Return; Up and Down bring back earlier
-requests; Esc clears the text, then leaves the keyboard to the applications,
-twice within a second stops the task; Control+D switches to voice, where
-the status pill has **Mute**. Speaking over the model, or typing a request
-while it speaks, cuts its voice short. On niri the composer takes the keyboard the way a launcher does: the desktop's own focus keys and
-a click elsewhere take it back. The first time, a card says how to open and
-stop Skydive.
+requests; Esc clears the text, then leaves the keyboard to the
+applications; Esc twice within a second stops the task, as on macOS.
+Control+D switches to voice, where the status pill has **Mute**. While the
+composer has the keyboard the microphone pauses, the model's pending voice
+is dropped and its actions are answered as the user's input, as on macOS.
+On niri the composer takes the keyboard the way a launcher does: the
+desktop's own focus keys and a click elsewhere take it back.
 
 Your hand comes first, as on macOS. Moving the pointer stops what the model
 does with the pointer (moves, clicks, drags, scrolls, reviews); a key or a
-button of yours stops everything but letting go. The rest of the model's
-reply is skipped, everything it holds is let go, the status pill says
-"Paused while you use the mouse" for a moment, and commands the model
-planned on a picture taken before your input are skipped as stale. While
-the composer has the keyboard the model's actions are answered as
-interrupted.
+button of yours stops everything but letting go. What the model holds is
+let go, and commands it planned on a picture taken before your input are
+skipped as stale. The model learns of it from those results only, as on
+macOS: it is told nothing in words.
 
 The model's keyboard is a keyboard of its own: it carries your keymap and
 follows it when you change it, and its modifiers and layout go out only with
 its own keys. Keys of yours, your desktop's shortcuts and your layout switch
 keep working while it types or holds a key, and whatever a command pressed
-is let go when the command ends, when it is interrupted and when the session
-ends. Text and a review wait until the model lets go of what it holds.
+is let go when it is interrupted and when the session ends. Text and a
+review wait until the model lets go of what it holds.
 
-The status pill says "Working" while the model acts and stops saying it a few
-seconds after the model has gone quiet. It also carries the safety check's
-verdict with its explanation and a slow connection: lost packets, or the
-model acting on pictures more than a few seconds old. (Reconnecting and
-usage notices are not there yet.)
+The status pill says what the model is doing in its own words, "Working"
+until it has some, and stops a few seconds after the model has gone quiet.
+It says "Checking this action for safety…" while the server checks an
+action, and the composer's issues in macOS's words: "Connection lost", "The
+conversation ended", "Couldn’t connect to Skydive", "Action blocked by
+auto-review", "Slow connection", "Out of usage" and the others, with
+macOS's buttons (Try Again resends what you typed and did not get
+through; Try Default starts again without the account's own model). When
+the connection drops in the middle of a conversation Skydive reconnects and
+picks the conversation up where it was, up to three times; when it cannot,
+it says "Couldn’t restore the conversation".
+
+Skydive remembers: what you asked, what it did and the notes the model
+keeps go back to the server at the start of every session, so a new session
+knows the earlier ones. The memory is kept for 30 days under
+`$XDG_STATE_HOME/codex-skydive-linux/memory/`, one folder per account.
 
 When the screen locks (logind's `LockedHint`, KDE's and GNOME's screen
 savers) the model's input stops until it unlocks; a locker that tells
@@ -137,25 +149,30 @@ is stopped from the desktop.
 
 Skydive shares one screen. KDE Plasma does not ask which in a session that
 also gives the input: with more than one monitor it shares them all as one
-picture, and the session ends with "Couldn’t tell which screen is shared".
+picture, and the session ends with "Couldn’t capture your screen".
 
-The model sees the screen as macOS shows it: a 1024×640 picture with the
-monitor fitted in and black bars where its shape differs, sent when the
-screen changes (up to 30 frames a second, about one a second while it
-stands still). When the shared monitor changes its mode, scale or
+The model sees the screen as macOS shows it: the display scaled to macOS's
+picture size for its pixels and points (1024 wide for most, larger for
+wide or low-density displays, never upscaled past what the display has),
+and a larger picture while it inspects a detail (`computer.inspect`), up to
+60 frames a second. When the shared monitor changes its mode, scale or
 rotation mid-task, the picture follows, what the model still had to do is
-dropped, and the model is told, in macOS's words, to look again before it
-repeats anything.
+skipped as stale, and the drawing tools start over.
 
 Before an action that cannot be taken back the model may ask for a review:
 the pointer goes to the place, the status pill counts the seconds down, and
 then the model acts. The continue shortcut lets it act at once; touching the
-mouse or the keyboard in that time takes the task back.
+mouse or the keyboard in that time takes the review back.
 
-While the model rests, every drawing has a × at its corner that erases it,
-and **Clear** on the status pill erases them all, also while the model works
-(not on GNOME, where the overlay takes no clicks: **Clear** only). The
-model is told either way.
+The model draws with macOS's ink tools: seven pens, a background marker,
+an eraser, a lasso that copies, cuts and pastes, and text labels, each at
+its own speed. While the model rests, a drawing shows a × by its top-left
+when the pointer is over it, as on macOS. Ink within 24 points of other
+ink is one drawing, so a cross drawn with two strokes has one ×. Outside a
+session, where the pointer cannot be seen, every drawing shows its ×. On
+GNOME the overlay takes no clicks, so the status pill has **Erase
+drawings** instead. The model is not told when the user erases drawings,
+as on macOS.
 
 The native packages and the Nix package install a desktop file,
 `io.github.volandevovan.CodexSkydiveLinux.desktop`, so that the portal knows
@@ -167,45 +184,37 @@ Skydive by name in its dialogs.
 route), in the Integrations group of the settings navigation; also the
 sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
 
+- **Open Skydive**, **Stop Skydive**, **Continue a review now**: the
+  shortcuts, as above.
 - **Custom instructions**: your own words for the model, sent at the start
   of every session the same way the macOS app does. Empty until you write
   something. What the model has to know about the desktop itself (that it is
-  Linux, which keys the keyboard profile has, how text gets typed here, where
-  Skydive's own controls are) is worked out at the start of every session
-  and sent along; it is not kept here.
-- **Open with voice**, **Mouse speed**, **Start with ChatGPT**.
-- **Save task recordings**, off by default: keeps the last 20 sessions under
-  `$XDG_STATE_HOME/codex-skydive-linux/sessions/` (what the model was told,
-  what you typed and what it did).
-- **Debug overlay**, off by default: a panel in the bottom-right corner of
-  the overlay that lists, while Skydive is open or a task runs, every
-  command the model sends in words (`move to 512, 300`, `click left`,
-  `type “…”`, `press enter`, `scroll dy -600`, a review, a drawing, or an
-  unknown command as it came), what became of it (`✓`, `✗` with the code the
-  model got, `✋ interrupted`, `safety…` while a check holds it), your
-  requests and hands on the machine, and the session's steps and the
-  server's messages. Coordinates are in the model's picture (1024×640).
-  Above the log, once a second while a session runs: the connection state
-  with its round trip and packet loss; the monitor's size and its size in
-  the picture, whether the GPU or the CPU scales it and which encoder
-  encodes it, and the frames captured and sent per second (a still screen
-  sends about one a second); the video's bitrate against the target the
-  connection allows, keyframes sent and asked for, packets sent again; the
-  microphone (off until you speak to Skydive, its level, echo
-  cancellation); the audio going up and the model's voice coming down; how
-  long after its picture the model's last command came; and the data
-  channel's message counts with the time since the server last said
-  anything. A figure that would explain a slow or silent model is orange. The log also has when
-  you and the model start and stop speaking, and how long the model took
-  to answer a request.
-  Above the log: what the model's keyboard holds and what it last told the
-  compositor (modifiers, layout, whose keymap). The log also has every time
-  your hand stopped the model, what the model was told about it, and why a
-  session stopped ("Escape pressed twice", "Stop shortcut pressed", …).
-  Takes effect at once; the model is told about the panel in sessions
-  started while it is on, since the panel is in its picture too.
+  Linux, which keys the keyboard profile has, how text gets typed here,
+  whether Skydive's own pills are in its picture) is worked out at the
+  start of every session and sent along; it is not kept here.
+- **Mouse speed**, **Open with voice**, **Start with ChatGPT**.
+- **Memory → Reset Skydive's memory → Reset**: deletes the shared notes,
+  completed tasks and session history after asking, as macOS does. It is
+  refused while a session runs.
+- **Screen sharing → Screen sharing choice → Forget**.
 
 The settings live in `~/.config/codex-skydive-linux/settings.json`.
+
+### Developer
+
+Two keys of `settings.json` have no control on the page:
+
+- `"debug_overlay": true`: a panel in the bottom-right corner of the
+  overlay that lists, while Skydive is open or a task runs, every command
+  the model sends in words, what became of it (`✓`, `✗` with the code the
+  model got, or the status and code), your requests and hands on the
+  machine, the session's steps and the server's messages; above it, once a
+  second, the connection's figures and what the model's keyboard holds.
+  The model is told about the panel in sessions started while it is on,
+  since the panel is in its picture.
+- `"save_task_recordings": true`: keeps the last 20 sessions under
+  `$XDG_STATE_HOME/codex-skydive-linux/sessions/` (the context, every
+  message in and out, and why the session stopped).
 
 ## Where it differs from macOS
 
@@ -214,8 +223,9 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   early: a hand on the mouse is the user taking over.
 - Skydive's own surfaces are in the picture the model gets, except on KDE
   Plasma 6.6 and later, where a KWin script keeps them out of every capture.
-  The model is told which, and a click of the model on Skydive's controls is
-  refused. niri from its next release can hide them with a layer rule:
+  The model is told which, and a click of the model on Skydive's pills is
+  refused (`failed/invalid_command`). niri from its next release can hide
+  them with a layer rule:
 
   ```kdl
   layer-rule {
@@ -224,12 +234,8 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   }
   ```
 - The service knows two keyboard profiles, macOS and Windows; Linux gets the
-  Windows one (`win` is Super), and the model is told what is different.
-- The service takes no input on that profile but typed text: it rejects the
-  "user is active" notice and every other input source. The model learns of
-  your hand from interrupted actions, and macOS's sentences about it (and
-  about cleared drawings and a changed display) reach it as typed text: at
-  once while it works, with your next request otherwise.
+  Windows one (`win` is Super), and the context says that the desktop is
+  Linux.
 - Wayland has no global key tap, so Tab cannot continue a review the way it
   does on macOS: the continue shortcut does instead.
 - On wlroots compositors, niri and Hyprland, text goes into the focused
@@ -240,22 +246,20 @@ The settings live in `~/.config/codex-skydive-linux/settings.json`.
   to fcitx or IBus where one runs. A window that takes no input method
   (XWayland, Chromium without Wayland IME, or any window while fcitx or
   IBus runs) gets keys of the user's layouts only: a text with a character
-  no layout has fails as `untypeable_text`, and the model types it another
-  way. The virtual keyboard carries the user's keymap, every key as it is.
-  On GNOME and KDE they go by `ei_text` where the compositor has it, and
-  through the portal session's clipboard and Ctrl+V where it does not.
-  Through an input method text is text, not keystrokes: an application
+  no layout has fails (`failed/execution_failed`), and the model types it
+  another way. The virtual keyboard carries the user's keymap, every key as
+  it is. On GNOME and KDE text goes by `ei_text` where the compositor has
+  it, and through the portal session's clipboard and Ctrl+V where it does
+  not. Through an input method text is text, not keystrokes: an application
   that acts on a key (`=` in a calculator) sees it typed.
-- The model scrolls by pixels of the picture; toolkits turn a pixel scroll
-  into their own distance, so the same number moves a GTK or Qt view further
+- The model scrolls by logical pixels; toolkits turn a pixel scroll into
+  their own distance, so the same number moves a GTK or Qt view further
   than a browser page.
-- The model does not say when it is done short of a task system this
-  helper does not have: the status pill stops saying "Working" once the
-  model has been quiet for a few seconds after its last action.
 - No blur behind the pills unless the compositor offers
   `ext-background-effect`.
-- No memory, notes and canvas windows, or onboarding beyond the first-run
-  card; the composer cannot be dragged to a corner.
+- No task list, onboarding window or model speed; the composer
+  cannot be dragged to a corner. `skydive-linux/TODO.md` lists what is left
+  and why.
 
 ## Looking inside
 
@@ -289,6 +293,6 @@ the one its portal shares), GNOME's and KWin's are laid out with `gdctl` and
 `kscreen-doctor`. `tool ui-demo working 20 OUTPUT` shows the surfaces the
 way a session that shares that monitor has them, and `tool picture FILE
 move:X,Y` shares a monitor through the portal, moves the pointer to a point
-of the picture and saves the picture the model would get: the pointer is in
-it where the model asked for it, and the drawings of `ui-demo` are where
-they were drawn.
+of that monitor (in its logical coordinates, as `check` takes them) and
+saves the picture the model would get: the pointer is in it where it was
+moved, and the drawings of `ui-demo` are where they were drawn.

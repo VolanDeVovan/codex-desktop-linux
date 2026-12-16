@@ -23,7 +23,7 @@ use xkbcommon::xkb;
 
 use super::keymap::Keymap;
 use super::typing::{self, Board, Means, Step};
-use super::{Button, Down, Input, KeyboardState, Keysym, refused};
+use super::{Button, Down, Input, KEY_EVENT_GAP, KeyboardState, Keysym, Refusal, refused};
 use crate::desktop::describe::{Keyboard, Typing};
 use crate::desktop::outputs::SharedOutput;
 use crate::desktop::portal::Clipboard;
@@ -60,7 +60,6 @@ pub struct Ei {
     down: Down,
     clipboard: Option<Clipboard>,
     shared: SharedOutput,
-    video: (u32, u32),
     /// The pointer's region for the shared output was found.
     placed: bool,
 }
@@ -72,7 +71,6 @@ impl Ei {
         socket: OwnedFd,
         clipboard: Option<Clipboard>,
         shared: &SharedOutput,
-        video: (u32, u32),
     ) -> Result<Self> {
         let socket = UnixStream::from(socket);
         socket.set_nonblocking(true)?;
@@ -93,7 +91,6 @@ impl Ei {
             down: Down::default(),
             clipboard,
             shared: shared.clone(),
-            video,
             placed: false,
         })
     }
@@ -304,7 +301,7 @@ impl Ei {
             }
         }
         Err(refused(
-            "untypeable_text",
+            Refusal::Untypeable,
             "the focused window took the pasted text neither with Ctrl+V nor with Ctrl+Shift+V",
         ))
     }
@@ -367,8 +364,10 @@ impl Input for Ei {
             .find::<ei::PointerAbsolute>()
             .ok_or_else(|| anyhow!("no absolute pointer"))?;
         let (left, top, width, height) = self.region(device)?;
-        let u = (x / self.video.0.max(1) as f64).clamp(0.0, 1.0);
-        let v = (y / self.video.1.max(1) as f64).clamp(0.0, 1.0);
+        // The region is the output in the compositor's logical space;
+        // points of the output scale onto it.
+        let u = (x / self.shared.logical.width.max(1.0)).clamp(0.0, 1.0);
+        let v = (y / self.shared.logical.height.max(1.0)).clamp(0.0, 1.0);
         pointer.motion_absolute(
             (left + u * (width - 1.0).max(0.0)) as f32,
             (top + v * (height - 1.0).max(0.0)) as f32,
@@ -395,9 +394,8 @@ impl Input for Ei {
         let (device, scroll) = self
             .find::<ei::Scroll>()
             .ok_or_else(|| anyhow!("no scroll device"))?;
-        // libei scrolls in logical pixels.
-        let scale = self.shared.logical.width / self.video.0.max(1) as f64;
-        scroll.scroll((dx * scale) as f32, (dy * scale) as f32);
+        // libei scrolls in logical pixels, positive down and right.
+        scroll.scroll(dx as f32, dy as f32);
         self.frame(device)
     }
 
@@ -420,9 +418,9 @@ impl Input for Ei {
         self.run(steps, Duration::ZERO)
     }
 
-    fn text(&mut self, text: &str, gap: Duration) -> Result<()> {
+    fn text(&mut self, text: &str) -> Result<()> {
         let steps = self.plan(false, |board, means| typing::text(board, means, text))?;
-        self.run(steps, gap)
+        self.run(steps, KEY_EVENT_GAP)
     }
 
     fn source(&self) -> Option<BorrowedFd<'_>> {

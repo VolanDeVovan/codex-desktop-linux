@@ -14,7 +14,7 @@
 
 pub mod abs_capture_time;
 pub mod auth;
-pub mod capture;
+pub mod clock;
 pub mod config;
 pub mod control;
 pub mod core;
@@ -22,6 +22,9 @@ pub mod desktop;
 pub mod hands;
 pub mod ink;
 pub mod input;
+pub mod issue;
+pub mod memory;
+pub mod picture;
 pub mod session;
 pub mod state;
 pub mod ui;

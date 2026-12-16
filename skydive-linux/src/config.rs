@@ -6,6 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::desktop::Route;
+use crate::desktop::shortcuts::{Desk, Shortcut};
 
 /// Who Skydive is to the desktop: the portal's application ID, the
 /// Wayland `app_id`, the X11 `WM_CLASS` and the name of the desktop file
@@ -14,6 +15,8 @@ pub const APP_ID: &str = "io.github.volandevovan.CodexSkydiveLinux";
 /// The name of the helper's own directories; ChatGPT Community reads the
 /// settings there.
 const DIR_NAME: &str = "codex-skydive-linux";
+/// What "Reset Skydive's memory" does, in macOS's words.
+const RESET_MEMORY: &str = "This permanently deletes shared notes, completed tasks, and session history for this account on this computer. Unfinished tasks and items still in use are kept.";
 /// The server's limit for custom instructions.
 pub const INSTRUCTIONS_LIMIT: usize = 32_768;
 
@@ -83,6 +86,9 @@ pub mod restore {
 
 const SPEEDS: [&str; 3] = ["deliberate", "balanced", "fast"];
 
+/// The helper's settings, as `settings.json` keeps them. The page in
+/// ChatGPT shows macOS's controls; two developer keys are kept in the file
+/// only (see the README's Developer paragraph).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// The user's own words for the model. Nothing is written here for them.
@@ -90,15 +96,14 @@ pub struct Settings {
     pub open_with_voice: bool,
     pub mouse_speed: String,
     pub start_with_chatgpt: bool,
-    /// Keep a record of each session's messages for looking into a task
-    /// afterwards.
+    /// Developer: keep a record of each session's messages.
     pub save_task_recordings: bool,
-    /// A panel on the overlay that lists what the model sends and what
-    /// came of it, for looking into a task while it runs.
+    /// Developer: a panel on the overlay that lists what the model sends
+    /// and what came of it.
     pub debug_overlay: bool,
-    /// Skydive's global shortcuts as the desktop bound them, in words
-    /// (not stored: the desktop keeps them).
-    pub shortcuts: Option<String>,
+    /// What the desktop does with Skydive's shortcuts (not stored: the
+    /// desktop keeps them).
+    pub shortcuts: Desk,
 }
 
 /// What a change from the settings page asks of the helper.
@@ -108,6 +113,10 @@ pub enum Change {
     Setting,
     /// Forget which screen was shared.
     ForgetScreenShare,
+    /// Open the desktop's dialog for Skydive's shortcuts.
+    ConfigureShortcuts,
+    /// "Reset Skydive's memory".
+    ResetMemory,
 }
 
 impl Default for Settings {
@@ -119,7 +128,7 @@ impl Default for Settings {
             start_with_chatgpt: true,
             save_task_recordings: false,
             debug_overlay: false,
-            shortcuts: None,
+            shortcuts: Desk::Absent,
         }
     }
 }
@@ -135,27 +144,20 @@ impl Settings {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         let default = Self::default();
+        let flag = |key: &str, default: bool| stored[key].as_bool().unwrap_or(default);
         Self {
             instructions: stored["instructions"]
                 .as_str()
                 .map_or(default.instructions, str::to_string),
-            open_with_voice: stored["open_with_voice"]
-                .as_bool()
-                .unwrap_or(default.open_with_voice),
+            open_with_voice: flag("open_with_voice", default.open_with_voice),
             mouse_speed: stored["mouse_speed"]
                 .as_str()
                 .filter(|speed| SPEEDS.contains(speed))
                 .map_or(default.mouse_speed, str::to_string),
-            start_with_chatgpt: stored["start_with_chatgpt"]
-                .as_bool()
-                .unwrap_or(default.start_with_chatgpt),
-            save_task_recordings: stored["save_task_recordings"]
-                .as_bool()
-                .unwrap_or(default.save_task_recordings),
-            debug_overlay: stored["debug_overlay"]
-                .as_bool()
-                .unwrap_or(default.debug_overlay),
-            shortcuts: None,
+            start_with_chatgpt: flag("start_with_chatgpt", default.start_with_chatgpt),
+            save_task_recordings: flag("save_task_recordings", default.save_task_recordings),
+            debug_overlay: flag("debug_overlay", default.debug_overlay),
+            shortcuts: Desk::Absent,
         }
     }
 
@@ -173,75 +175,101 @@ impl Settings {
         Ok(())
     }
 
-    /// How the hands move, click and type.
+    /// How fast the hands move.
     pub fn pace(&self) -> crate::hands::Pace {
         crate::hands::Pace::named(&self.mouse_speed)
+    }
+
+    /// A shortcut's control: a button to the desktop's dialog where the
+    /// portal has one, the keys and where to change them where it has
+    /// none, the CLI command where there is no portal.
+    fn shortcut(&self, shortcut: Shortcut) -> Value {
+        let keys = self.shortcuts.keys(shortcut).unwrap_or("Not set");
+        let (kind, value, hint) = match &self.shortcuts {
+            Desk::Portal {
+                configurable: true, ..
+            } => ("action", keys.to_string(), None),
+            Desk::Portal { .. } => (
+                "info",
+                keys.to_string(),
+                Some("Change it in your desktop’s keyboard shortcut settings.".to_string()),
+            ),
+            Desk::Absent => (
+                "info",
+                shortcut.command().to_string(),
+                Some(format!(
+                    "Bind this command to a key in your desktop’s settings. Skydive on macOS uses {}.",
+                    shortcut.macos()
+                )),
+            ),
+        };
+        let mut control = json!({
+            "id": shortcut.control(), "label": shortcut.label(), "kind": kind,
+            "value": value, "enabled": true,
+        });
+        if let Some(hint) = hint {
+            control["hint"] = json!(hint);
+        }
+        control
     }
 
     /// The settings as the page in ChatGPT renders them: the macOS settings
     /// socket's `sections` of `controls`.
     pub fn sections(&self) -> Value {
         let toggle = |on: bool| if on { "true" } else { "false" };
-        let (shortcuts, shortcuts_hint) = match &self.shortcuts {
-            Some(keys) => (
-                keys.as_str(),
-                "Your desktop keeps these: change them in its keyboard shortcut settings.",
-            ),
-            None => (
-                "codex-skydive-linux toggle · stop · continue",
-                "This desktop has no global shortcuts portal: bind these commands to keys in its settings (macOS uses Ctrl+Space to open and Ctrl+Shift+Period to stop).",
-            ),
-        };
-        json!([
-            {
-                "title": "Skydive",
-                "controls": [
-                    {
-                        "id": "customInstructions", "label": "Custom instructions", "kind": "text",
-                        "value": self.instructions, "enabled": true,
-                        "hint": "Anything the model should know or prefer: your apps, your shortcuts, how you like things done. Sent at the start of every session.",
-                        "maximum": INSTRUCTIONS_LIMIT,
-                    },
-                    {
-                        "id": "openWithVoice", "label": "Open with voice", "kind": "toggle",
-                        "value": toggle(self.open_with_voice), "enabled": true,
-                        "hint": "Start listening when Skydive opens.",
-                    },
-                    {
-                        "id": "mouseSpeed", "label": "Mouse speed", "kind": "choice",
-                        "value": self.mouse_speed, "enabled": true,
-                        "choices": [
-                            { "value": "deliberate", "label": "Deliberate" },
-                            { "value": "balanced", "label": "Balanced" },
-                            { "value": "fast", "label": "Fast" },
-                        ],
-                    },
-                    {
-                        "id": "startWithChatGPT", "label": "Start with ChatGPT", "kind": "toggle",
-                        "value": toggle(self.start_with_chatgpt), "enabled": true,
-                        "hint": "Keep Skydive ready in the background while ChatGPT runs.",
-                    },
-                    {
-                        "id": "saveTaskRecordings", "label": "Save task recordings", "kind": "toggle",
-                        "value": toggle(self.save_task_recordings), "enabled": true,
-                        "hint": "Keep a record of the last 20 sessions on this computer: what the model was told and what it did.",
-                    },
-                    {
-                        "id": "debugOverlay", "label": "Debug overlay", "kind": "toggle",
-                        "value": toggle(self.debug_overlay), "enabled": true,
-                        "hint": "Show on screen what the model sends: every move, click, key and text, what came of it, and what the server says. The model sees the panel too.",
-                    },
-                    {
-                        "id": "shortcuts", "label": "Shortcuts", "kind": "info",
-                        "value": shortcuts, "enabled": true,
-                        "hint": shortcuts_hint,
-                    },
-                    {
-                        "id": "forgetScreenShare", "label": "Screen sharing choice", "kind": "action",
-                        "value": "Forget", "enabled": true,
-                        "hint": "Ask again which screen to share.",
-                    },
+        let mut skydive: Vec<Value> = Shortcut::all()
+            .into_iter()
+            .map(|shortcut| self.shortcut(shortcut))
+            .collect();
+        skydive.extend([
+            json!({
+                "id": "customInstructions", "label": "Custom instructions", "kind": "text",
+                "value": self.instructions, "enabled": true,
+                "hint": "Skydive includes these instructions in every session.",
+                "maximum": INSTRUCTIONS_LIMIT,
+            }),
+            json!({
+                "id": "mouseSpeed", "label": "Mouse speed", "kind": "choice",
+                "value": self.mouse_speed, "enabled": true,
+                "choices": [
+                    { "value": "deliberate", "label": "Deliberate" },
+                    { "value": "balanced", "label": "Balanced" },
+                    { "value": "fast", "label": "Fast" },
                 ],
+            }),
+            json!({
+                "id": "opensWithVoice", "label": "Open with voice", "kind": "toggle",
+                "value": toggle(self.open_with_voice), "enabled": true,
+                "hint": "Start listening when Skydive opens.",
+            }),
+            json!({
+                "id": "startWithChatGPT", "label": "Start with ChatGPT", "kind": "toggle",
+                "value": toggle(self.start_with_chatgpt), "enabled": true,
+                "hint": "Keep Skydive ready in the background while ChatGPT runs.",
+            }),
+        ]);
+        json!([
+            { "title": "Skydive", "controls": skydive },
+            {
+                "title": "Memory",
+                "controls": [{
+                    "id": "resetMemory", "label": "Reset Skydive's memory", "kind": "action",
+                    "value": "Reset", "enabled": true, "isDeleteAction": true,
+                    "hint": RESET_MEMORY,
+                    "confirm": {
+                        "title": "Reset Skydive's memory?",
+                        "message": RESET_MEMORY,
+                        "button": "Reset",
+                    },
+                }],
+            },
+            {
+                "title": "Screen sharing",
+                "controls": [{
+                    "id": "forgetScreenShare", "label": "Screen sharing choice", "kind": "action",
+                    "value": "Forget", "enabled": true,
+                    "hint": "Ask again which screen to share.",
+                }],
             },
         ])
     }
@@ -256,10 +284,8 @@ impl Settings {
                 }
                 self.instructions = value.to_string();
             }
-            "openWithVoice" => self.open_with_voice = value == "true",
+            "opensWithVoice" => self.open_with_voice = value == "true",
             "startWithChatGPT" => self.start_with_chatgpt = value == "true",
-            "saveTaskRecordings" => self.save_task_recordings = value == "true",
-            "debugOverlay" => self.debug_overlay = value == "true",
             "mouseSpeed" => {
                 if !SPEEDS.contains(&value) {
                     bail!("This setting does not accept that value.");
@@ -267,6 +293,13 @@ impl Settings {
                 self.mouse_speed = value.to_string();
             }
             "forgetScreenShare" => return Ok(Change::ForgetScreenShare),
+            "resetMemory" => return Ok(Change::ResetMemory),
+            _ if Shortcut::of_control(id).is_some() => match self.shortcuts {
+                Desk::Portal {
+                    configurable: true, ..
+                } => return Ok(Change::ConfigureShortcuts),
+                _ => bail!("Change this shortcut in your desktop’s settings."),
+            },
             _ => bail!("Skydive has no setting called {id}"),
         }
         Ok(Change::Setting)
@@ -287,36 +320,78 @@ mod tests {
         let mut settings = Settings::default();
         assert!(settings.apply("nope", "1").is_err());
         assert!(settings.apply("mouseSpeed", "warp").is_err());
+        assert!(settings.apply("launcherShortcut", "").is_err());
         let long = "x".repeat(INSTRUCTIONS_LIMIT + 1);
         assert!(settings.apply("customInstructions", &long).is_err());
         assert_eq!(settings, Settings::default());
     }
 
-    #[test]
-    fn a_first_run_has_no_instructions_and_keeps_no_recordings() {
-        let settings = Settings::default();
-        assert!(settings.instructions.is_empty());
-        assert!(!settings.save_task_recordings);
-        assert!(!settings.debug_overlay);
-        let ids: Vec<_> = settings.sections()[0]["controls"]
+    fn ids(sections: &Value, at: usize) -> Vec<String> {
+        sections[at]["controls"]
             .as_array()
             .unwrap()
             .iter()
             .map(|control| control["id"].as_str().unwrap().to_string())
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn the_page_has_macos_controls_and_no_developer_keys() {
+        let settings = Settings::default();
+        assert!(settings.instructions.is_empty());
+        assert!(!settings.save_task_recordings && !settings.debug_overlay);
+        let sections = settings.sections();
         assert_eq!(
-            ids,
+            ids(&sections, 0),
             [
+                "launcherShortcut",
+                "stopShortcut",
+                "continueShortcut",
                 "customInstructions",
-                "openWithVoice",
                 "mouseSpeed",
+                "opensWithVoice",
                 "startWithChatGPT",
-                "saveTaskRecordings",
-                "debugOverlay",
-                "shortcuts",
-                "forgetScreenShare",
             ]
         );
+        assert_eq!(sections[1]["title"], "Memory");
+        assert_eq!(ids(&sections, 1), ["resetMemory"]);
+        assert_eq!(
+            sections[1]["controls"][0]["confirm"]["title"],
+            "Reset Skydive's memory?"
+        );
+        assert_eq!(sections[2]["title"], "Screen sharing");
+        assert_eq!(ids(&sections, 2), ["forgetScreenShare"]);
+        // Without the portal: the CLI command, to bind.
+        let open = &sections[0]["controls"][0];
+        assert_eq!(open["kind"], "info");
+        assert_eq!(open["value"], "codex-skydive-linux toggle");
+    }
+
+    #[test]
+    fn shortcut_controls_follow_the_portal() {
+        let mut settings = Settings {
+            shortcuts: Desk::Portal {
+                configurable: true,
+                bound: vec![(Shortcut::Open, "Ctrl+Space".into())],
+            },
+            ..Settings::default()
+        };
+        let sections = settings.sections();
+        let controls = &sections[0]["controls"];
+        assert_eq!(
+            (controls[0]["kind"].as_str(), controls[0]["value"].as_str()),
+            (Some("action"), Some("Ctrl+Space"))
+        );
+        assert_eq!(controls[1]["value"], "Not set");
+        assert_eq!(
+            settings.apply("stopShortcut", "").unwrap(),
+            Change::ConfigureShortcuts
+        );
+        settings.shortcuts = Desk::Portal {
+            configurable: false,
+            bound: Vec::new(),
+        };
+        assert_eq!(settings.sections()[0]["controls"][0]["kind"], "info");
     }
 
     #[test]
@@ -328,8 +403,17 @@ mod tests {
         );
         assert_eq!(settings.pace(), crate::hands::Pace::Fast);
         assert_eq!(
+            settings.apply("opensWithVoice", "true").unwrap(),
+            Change::Setting
+        );
+        assert!(settings.open_with_voice);
+        assert_eq!(
             settings.apply("forgetScreenShare", "").unwrap(),
             Change::ForgetScreenShare
+        );
+        assert_eq!(
+            settings.apply("resetMemory", "").unwrap(),
+            Change::ResetMemory
         );
     }
 }

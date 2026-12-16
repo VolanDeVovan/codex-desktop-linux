@@ -1,15 +1,19 @@
 //! The hands: one thread per session that owns the input devices and runs
-//! the model's commands on them, one at a time.
+//! the model's physical actions on them, one at a time.
 //!
-//! It also owns what only the one giving input can know: where the pointer
-//! is and where it has been, which rectangles of the picture are Skydive's
-//! own, and whether an input event on the seat was the user's. The session
-//! talks to it through two channels and shares nothing else with it.
+//! The session's executor decides what runs: it holds the queue, checks
+//! batches, stale pictures and reviews, and sends one [`Action`] at a
+//! time. The hands carry it out the way macOS does (its move timing and
+//! curve, a 32 ms click, keys 0.25 ms apart, wheel pixels unscaled), refuse
+//! what macOS refuses at run time, and answer each `Run` with exactly one
+//! `Done` that holds macOS's outcome.
 //!
-//! The thread sits in one event loop over its command channel, its Wayland
-//! connection (the idle notifier, and the virtual devices on that route)
-//! and the libei socket. A glide or a pause is a wait in that same loop, so
-//! the connections stay served and an interruption is seen between steps.
+//! Everything is in display points of the shared output, from its top-left
+//! corner. The thread sits in one event loop over its command channel, its
+//! Wayland connection (the idle notifier, and the virtual devices on that
+//! route) and the libei socket. A glide or a pause is a wait in that same
+//! loop, so the connections stay served and an interruption is seen
+//! between steps.
 //!
 //! **The user's hand.** Two witnesses, as on macOS where the client watches
 //! the pointer and the keyboard itself:
@@ -23,17 +27,16 @@
 //!   of a kind on an idle seat either wakes the notifier or does not. Only
 //!   kinds that wake it can hide the user's input.
 //!
-//! Either cuts short a command the scope covers, skips the rest of the
-//! reply when any of it is covered, and lets go of everything held. Until
-//! the model has a picture from after the user's input (the command's
-//! `input_video_capture_ntp_ms`), commands of that scope are skipped as
-//! stale; without that time, for a quiet period.
+//! Either is reported (`FromHands::User`), cuts short a running action the
+//! scope covers (`interrupted/user_input`; a review `review_cancelled`) and
+//! lets go of everything held. What runs after that is the executor's to
+//! judge.
 
 pub mod idle;
 
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use calloop::channel::{Channel, Event as ChannelEvent, Sender, channel};
@@ -41,18 +44,13 @@ use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use wayland_client::Connection;
 
+use crate::clock::{self, Seconds};
 use crate::desktop::describe::Keyboard;
 use crate::desktop::portal::Clipboard;
 use crate::desktop::{Rect, Route, SharedOutput};
-use crate::input::{self, Button, Input, KeyboardState, Keysym, code_of, modifier_name, refused};
+use crate::input::{self, Button, Input, KeyboardState, Keysym, failure_of, modifier_name};
+use crate::session::wire::{Failure, Interruption, Outcome, ReviewEnd};
 use idle::Idle;
-
-/// The code of a click refused because the pointer is on one of Skydive's
-/// own pills. The session's context tells the model about it.
-pub const OWN_CONTROLS: &str = "skydive_own_controls";
-/// The code of a click refused because the user has had the pointer since
-/// the model last put it somewhere, and the stream does not show where.
-pub const POINTER_UNKNOWN: &str = "pointer_unknown";
 
 /// Input that wakes the idle notifier this soon after the hands' own of a
 /// kind that wakes it is theirs.
@@ -70,25 +68,28 @@ const REVIEW_GRACE: Duration = Duration::from_millis(300);
 const PROBE: Duration = Duration::from_millis(300);
 /// How often a hand that stays on the machine is reported.
 const REPORT_EVERY: Duration = Duration::from_millis(300);
-/// A picture captured this long after the user's input shows its effect.
-const FRESH_AFTER_MS: u64 = 100;
-/// Without the time of the picture a command was planned on, how long
-/// commands of the user's scope wait after the user's input.
-const QUIET: Duration = Duration::from_millis(700);
-/// Cursor travel, in video pixels, that is not the hands' own.
+/// Cursor travel, in points, that is not the hands' own.
 const USER_MOVE: f64 = 12.0;
 /// How many of its own pointer positions the hands remember. A frame
 /// carries the position of the moment the picture last changed, which can
 /// be seconds old.
 const TRAIL: usize = 512;
-/// The code of a review the model took back.
-const REVIEW_CANCELLED: &str = "review_cancelled";
-const GLIDE_STEP: Duration = Duration::from_millis(10);
-/// Desktop points a glide's timing is calibrated at, as on macOS.
-const GLIDE_UNIT: f64 = 600.0;
+/// macOS's step of a glide.
+const GLIDE_STEP: Duration = Duration::from_millis(8);
+/// macOS's click: the button stays down this long.
+const CLICK_PRESS: Duration = Duration::from_millis(32);
+/// macOS's move rates (points per second at the calibration distance) by
+/// Mouse speed: deliberate, balanced. Above the fastest a move is instant.
+const RATE_DELIBERATE: f64 = 2600.0;
+const RATE_BALANCED: f64 = 5200.0;
+/// The distance a move's time is calibrated at, in points, and the
+/// logarithm that time grows by.
+const GLIDE_UNIT: f64 = 100.0;
+const GLIDE_SCALE: f64 = 600.0;
+
 pub type Id = String;
 
-/// A coordinate of a move.
+/// A coordinate of a move, in display points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Coord {
     Absolute(f64),
@@ -96,22 +97,17 @@ pub enum Coord {
 }
 
 impl Coord {
-    fn from(self, current: Option<f64>) -> Result<f64> {
+    fn from(self, current: Option<f64>) -> Option<f64> {
         match (self, current) {
-            (Coord::Absolute(to), _) => Ok(to),
-            (Coord::Relative(by), Some(current)) => Ok(current + by),
-            (Coord::Relative(_), None) => Err(refused(
-                POINTER_UNKNOWN,
-                "a relative move from an unknown pointer position",
-            )),
+            (Coord::Absolute(to), _) => Some(to),
+            (Coord::Relative(by), Some(current)) => Some(current + by),
+            (Coord::Relative(_), None) => None,
         }
     }
 }
 
-/// The "Mouse speed" setting: how the pointer travels, how long a click
-/// holds the button and how fast keys follow each other. Fast moves at
-/// once; the others take a time that grows with the logarithm of the
-/// distance, as macOS does.
+/// The "Mouse speed" setting: how fast the pointer travels. Nothing else
+/// depends on it, as on macOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pace {
     Deliberate,
@@ -128,63 +124,74 @@ impl Pace {
         }
     }
 
-    /// How long a glide over `points` desktop points takes.
+    /// How long a move over `points` desktop points takes: macOS's
+    /// `600·ln(1 + d/100)/ln 7/rate` seconds; instant when fast.
     pub fn glide(self, points: f64) -> Duration {
-        let seconds_per_unit = match self {
+        let rate = match self {
             Pace::Fast => return Duration::ZERO,
-            Pace::Balanced => 0.45,
-            Pace::Deliberate => 0.9,
+            Pace::Balanced => RATE_BALANCED,
+            Pace::Deliberate => RATE_DELIBERATE,
         };
-        Duration::from_secs_f64(seconds_per_unit * (1.0 + points.max(0.0) / GLIDE_UNIT).ln())
-    }
-
-    fn click_hold(self) -> Duration {
-        Duration::from_millis(match self {
-            Pace::Fast => 12,
-            Pace::Balanced => 25,
-            Pace::Deliberate => 60,
-        })
-    }
-
-    /// The pause between key events of typed text.
-    pub fn key_gap(self) -> Duration {
-        Duration::from_micros(match self {
-            Pace::Fast => 250,
-            Pace::Balanced => 1500,
-            Pace::Deliberate => 6000,
-        })
+        let seconds = GLIDE_SCALE * (points.max(0.0) / GLIDE_UNIT).ln_1p() / 7f64.ln() / rate;
+        Duration::from_secs_f64(seconds)
     }
 }
 
-/// What the model can have the hands do.
+/// macOS's curve of an ordinary move: quick start, soft landing, exactly
+/// 0 and 1 at the ends.
+pub fn ease(p: f64) -> f64 {
+    let p = p.clamp(0.0, 1.0);
+    (1.0 - (1.0 + 7.0 * p) * (-7.0 * p).exp()) / 0.992_704_94
+}
+
+/// One physical action of the model's, in display points.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Move {
         x: Coord,
         y: Coord,
     },
+    /// At the pointer.
     Click(Button),
-    /// Press a button and keep it down until `Release`.
+    /// Press a button at the pointer and keep it down until `Release`.
     Drag(Button),
     Press(Keysym),
     Hold(Keysym),
     Release,
     Text(String),
-    /// Scroll by picture pixels, as the model counts them: the way of a
-    /// Windows wheel, positive is up and right.
+    /// The model's wheel pixels, its profile's way (positive is up and
+    /// right), posted unscaled as logical pixels.
     Scroll {
-        dx: f64,
-        dy: f64,
+        dx: i32,
+        dy: i32,
     },
     Sleep(Duration),
-    /// A risky click put up for review: go to the place and wait there, in
-    /// the user's sight. The model makes the click itself afterwards.
+    /// Until this time of the session clock.
+    Wait(Seconds),
+    /// A risky action is coming: glide there and count down in the user's
+    /// sight. The model makes the action itself afterwards.
     Review {
         at: (f64, f64),
         wait: Duration,
     },
-    /// The end of a batch: nothing to do.
-    Stop,
+}
+
+impl Action {
+    fn name(&self) -> &'static str {
+        match self {
+            Action::Move { .. } => "move",
+            Action::Click(_) => "click",
+            Action::Drag(_) => "drag",
+            Action::Press(_) => "press",
+            Action::Hold(_) => "hold",
+            Action::Release => "release",
+            Action::Text(_) => "text",
+            Action::Scroll { .. } => "scroll",
+            Action::Sleep(_) => "sleep",
+            Action::Wait(_) => "wait",
+            Action::Review { .. } => "confirm",
+        }
+    }
 }
 
 /// What the user's input takes away.
@@ -208,7 +215,7 @@ impl Scope {
                     | Action::Scroll { .. }
                     | Action::Review { .. }
             ),
-            Scope::Input => !matches!(action, Action::Release | Action::Stop),
+            Scope::Input => !matches!(action, Action::Release),
         }
     }
 
@@ -220,125 +227,52 @@ impl Scope {
     }
 }
 
-/// Why commands were cut short or skipped. The session tells the model
-/// with the sentences macOS uses (`words`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interruption {
-    /// The user's own input.
-    UserInput(Scope),
-    /// The user took the composer while the model worked.
-    Steering,
-    /// Planned on a picture from before the user's input.
-    StaleContext,
-    /// The screen locked, or the system is going to sleep.
-    Locked,
-    /// The session is ending.
-    Ending,
-}
-
-impl Interruption {
-    /// What macOS says about it, word for word.
-    pub fn words(self) -> &'static str {
-        match self {
-            Interruption::UserInput(_) => "Blocked or interrupted by user input.",
-            Interruption::Steering => "Commands interrupted for launcher steering.",
-            Interruption::StaleContext => "Skipped Skydive command: stale input context.",
-            Interruption::Locked | Interruption::Ending => "Blocked or interrupted by user input.",
-        }
-    }
-}
-
-/// macOS's words after a cut reply.
-pub const REST_SKIPPED: &str = "The rest of the affected reply was skipped. All held keys, \
-    modifiers, and mouse buttons were released.";
-pub const TAKEN_EFFECT: &str = "Earlier commands may already have taken effect. Use this picture \
-    to decide what to do next. Do not repeat those actions blindly.";
-
-/// How a review ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReviewEnd {
-    /// It ran its whole time.
-    Elapsed,
-    /// The user let it go on: the continue shortcut (Tab on macOS).
-    Continued,
-}
-
-/// Why a command is cut short.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Why {
-    Cut(Interruption),
-    /// The model took its review back.
-    Cancelled,
-    /// The user let the review go on.
-    Continued,
-}
-
 pub enum ToHands {
-    /// A command, with the capture time (Unix ms) of the picture the model
-    /// planned it on, when the server said.
-    Run(Id, Action, Option<u64>),
-    /// Cut the running command short, drop the waiting ones, let go of
-    /// everything.
-    Interrupt(Interruption),
-    /// The model takes back the reviews it asked for.
+    /// Run this action. The hands answer it with one `Done`.
+    Run(Id, Action),
+    /// Cut the running action short as the user's input and let go of
+    /// everything (the user took the composer, the session ends).
+    Interrupt,
+    /// The model takes its review back.
     CancelReview,
-    /// The user lets the review go on (Tab).
+    /// The user lets the review go on (the continue shortcut; Tab on
+    /// macOS).
     ContinueReview,
-    /// Skydive's own pills, in video pixels. Until the first of these no
-    /// click is made.
+    /// Skydive's own pills, in points of the shared output. Until the
+    /// first of these no click is made.
     Guard(Vec<Rect>),
     Pace(Pace),
-    /// Where a frame of the stream shows the pointer, in video pixels.
+    /// Where a frame of the stream shows the pointer, in points.
     CursorSeen(f64, f64),
     /// The screen is locked or the system sleeps: nothing but letting go.
     Locked(bool),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Succeeded,
-    /// With the code word the model is given.
-    Failed(&'static str),
-    Interrupted,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Report {
-    pub id: Id,
-    pub status: Status,
-    /// How a review ended, for a review that was not cut short.
-    pub review: Option<ReviewEnd>,
-    /// Why it was interrupted.
-    pub why: Option<Interruption>,
-    pub at_ms: u64,
-    /// What is still held down, by the server's names.
-    pub held: Vec<&'static str>,
-}
-
-/// The user's hand, as the hands saw it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Interference {
-    pub scope: Scope,
-    /// Where the stream showed the pointer.
-    pub at: Option<(f64, f64)>,
-    /// The running command or the rest of the reply was cut, and
-    /// everything held let go.
-    pub cut: bool,
-    /// When, Unix ms.
-    pub at_ms: u64,
-}
-
 pub enum FromHands {
     /// The devices take input.
     Ready(Keyboard),
-    Done(Report),
-    /// The pointer is on its way to this point of the picture.
+    /// The action ended. `held` is what is still held down, by the
+    /// server's names.
+    Done {
+        id: Id,
+        outcome: Outcome,
+        held: Vec<&'static str>,
+    },
+    /// The pointer is on its way to this point.
     Pointer(f64, f64),
     Clicked,
-    /// The review of this command began and runs this long.
+    /// The review of this action began and runs this long.
     Reviewing(Id, Duration),
     /// The user's hand is on the machine.
-    User(Interference),
+    User {
+        scope: Scope,
+        /// Where the stream showed the pointer, in points.
+        seen: Option<(f64, f64)>,
+        /// The running action was cut and everything held let go.
+        cut: bool,
+        at: Seconds,
+        unix_ms: u64,
+    },
     /// What the hands learned about the compositor, in words.
     Learned(String),
     /// What the keyboard holds and last told the compositor, when it
@@ -352,7 +286,6 @@ pub enum FromHands {
 pub struct Setup {
     pub route: Route,
     pub shared: SharedOutput,
-    pub video: (u32, u32),
     /// The libei socket, on the portal route.
     pub eis: Option<OwnedFd>,
     pub clipboard: Option<Clipboard>,
@@ -402,12 +335,6 @@ impl Drop for Hands {
     }
 }
 
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
-}
-
 /// What the loop's sources leave for the thread to act on.
 #[derive(Default)]
 struct Inbox {
@@ -416,10 +343,22 @@ struct Inbox {
     readable: bool,
 }
 
-enum Outcome {
+/// Why the running action is being cut short.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    /// The user's hand, the composer, the lock, the end.
+    User,
+    /// The model took its review back.
+    Cancelled,
+    /// The user let the review go on.
+    Continued,
+}
+
+/// How an action came out, before it is a wire outcome.
+enum Ended {
     Done,
     Reviewed(ReviewEnd),
-    Interrupted,
+    Cut,
 }
 
 /// The hands' own Wayland connection, and the idle notifier on it.
@@ -445,12 +384,11 @@ enum Echo {
     Silent,
 }
 
-/// The user's last input of a scope.
-#[derive(Clone, Copy, Debug)]
-struct Quiet {
-    /// Unix ms of the input.
-    at_ms: u64,
-    until: Instant,
+/// An action refused before it touched anything, and why (for the log).
+struct Refused(Failure, String);
+
+fn invalid(why: impl Into<String>) -> Refused {
+    Refused(Failure::InvalidCommand, why.into())
 }
 
 struct Thread<'a> {
@@ -460,12 +398,11 @@ struct Thread<'a> {
     seat: Option<Seat>,
     input: Box<dyn Input>,
     post: &'a dyn Fn(FromHands),
-    video: (u32, u32),
-    /// Desktop points per video pixel.
-    points: f64,
+    /// The shared output's size, in points.
+    bounds: (f64, f64),
     pace: Pace,
     sees_pointer: bool,
-    /// Where the pointer is, in video pixels, when that is known.
+    /// Where the pointer is, in points, when that is known.
     pointer: Option<(f64, f64)>,
     /// Where the hands put it lately.
     trail: VecDeque<(f64, f64)>,
@@ -474,12 +411,13 @@ struct Thread<'a> {
     keys: Vec<Keysym>,
     /// The button `Drag` holds.
     button: Option<Button>,
-    queue: VecDeque<(Id, Action, Option<u64>)>,
-    /// The command that runs.
+    /// The action asked for and not begun yet.
+    next: Option<(Id, Action)>,
+    /// The action that runs.
     running: Option<Action>,
-    /// Set while a command runs, for its next wait to see.
-    interrupt: Option<Why>,
-    /// The running command is a review.
+    /// Set while an action runs, for its next wait to see.
+    cut: Option<Cut>,
+    /// The running action is a review.
     reviewing: bool,
     /// Input the notifier saw during a review, not judged yet.
     review_input: Option<Instant>,
@@ -488,8 +426,6 @@ struct Thread<'a> {
     echo: [Echo; 2],
     /// A first event of a kind on an idle seat, waiting to wake it.
     probe: Option<(Kind, Instant)>,
-    /// The user's last input, by scope: pointer, input.
-    quiet: [Option<Quiet>; 2],
     locked: bool,
     /// When to look whether the seat is still busy with somebody else.
     check_at: Option<Instant>,
@@ -503,26 +439,20 @@ impl<'a> Thread<'a> {
             Connection::connect_to_env().context("connecting to the Wayland compositor")?;
         let idle = Idle::watch(&connection);
         let input: Box<dyn Input> = match setup.route {
-            Route::Wlr => Box::new(input::wlr::Wlr::open(
-                &connection,
-                &setup.shared,
-                setup.video,
-            )?),
+            Route::Wlr => Box::new(input::wlr::Wlr::open(&connection, &setup.shared)?),
             Route::Portal => Box::new(input::ei::Ei::open(
                 setup.eis.context("the portal gave no libei socket")?,
                 setup.clipboard,
                 &setup.shared,
-                setup.video,
             )?),
         };
-        let points = setup.shared.logical.width / setup.video.0.max(1) as f64;
+        let bounds = (setup.shared.logical.width, setup.shared.logical.height);
         let mut thread = Thread::new(
             input,
             Some(Seat { connection, idle }),
             messages,
             post,
-            setup.video,
-            points,
+            bounds,
             setup.pace,
             setup.sees_pointer,
         )?;
@@ -532,14 +462,12 @@ impl<'a> Thread<'a> {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new(
         input: Box<dyn Input>,
         seat: Option<Seat>,
         messages: Channel<ToHands>,
         post: &'a dyn Fn(FromHands),
-        video: (u32, u32),
-        points: f64,
+        bounds: (f64, f64),
         pace: Pace,
         sees_pointer: bool,
     ) -> Result<Self> {
@@ -577,8 +505,7 @@ impl<'a> Thread<'a> {
             seat,
             input,
             post,
-            video,
-            points,
+            bounds,
             pace,
             sees_pointer,
             pointer: None,
@@ -586,15 +513,14 @@ impl<'a> Thread<'a> {
             guard: None,
             keys: Vec::new(),
             button: None,
-            queue: VecDeque::new(),
+            next: None,
             running: None,
-            interrupt: None,
+            cut: None,
             reviewing: false,
             review_input: None,
             injected: [None, None],
             echo: [Echo::Unknown, Echo::Unknown],
             probe: None,
-            quiet: [None, None],
             locked: false,
             check_at: None,
             reported: None,
@@ -612,14 +538,16 @@ impl<'a> Thread<'a> {
         }
         (self.post)(FromHands::Ready(self.input.keyboard()));
         loop {
-            while let Some((id, action, basis)) = self.queue.pop_front() {
-                let report = self.perform(id, action, basis)?;
-                (self.post)(FromHands::Done(report));
+            if let Some((id, action)) = self.next.take() {
+                let (outcome, held) = self.perform(&id, action)?;
+                (self.post)(FromHands::Done { id, outcome, held });
             }
             if self.inbox.closed {
                 return Ok(());
             }
-            self.pump(None)?;
+            if self.next.is_none() {
+                self.pump(None)?;
+            }
         }
     }
 
@@ -657,9 +585,8 @@ impl<'a> Thread<'a> {
         for message in std::mem::take(&mut self.inbox.messages) {
             self.take(message)?;
         }
-        if self.inbox.closed {
-            self.interrupt = Some(Why::Cut(Interruption::Ending));
-            self.drop_queue(Interruption::Ending);
+        if self.inbox.closed && self.running.is_some() {
+            self.cut = Some(Cut::User);
         }
         self.check()
     }
@@ -770,28 +697,34 @@ impl<'a> Thread<'a> {
 
     fn take(&mut self, message: ToHands) -> Result<()> {
         match message {
-            ToHands::Run(id, action, basis) => self.queue.push_back((id, action, basis)),
-            ToHands::Interrupt(why) => {
-                self.interrupt = Some(Why::Cut(why));
-                self.drop_queue(why);
+            ToHands::Run(id, action) => {
+                if self.running.is_some() || self.next.is_some() {
+                    // The executor sends one at a time; a second one is
+                    // its mistake, answered at once and not run.
+                    eprintln!("skydive: hands: {} came while another ran", action.name());
+                    (self.post)(FromHands::Done {
+                        id,
+                        outcome: Outcome::Failed(Failure::ExecutionFailed),
+                        held: self.held(),
+                    });
+                } else {
+                    self.next = Some((id, action));
+                }
+            }
+            ToHands::Interrupt => {
+                if self.running.is_some() {
+                    self.cut = Some(Cut::User);
+                }
                 self.release_all()?;
             }
             ToHands::CancelReview => {
                 if self.reviewing {
-                    self.interrupt = Some(Why::Cancelled);
-                }
-                let (cancelled, kept) = std::mem::take(&mut self.queue)
-                    .into_iter()
-                    .partition(|(_, action, _)| matches!(action, Action::Review { .. }));
-                self.queue = kept;
-                for (id, _, _) in cancelled {
-                    let report = self.report(id, Status::Failed(REVIEW_CANCELLED), None, None);
-                    (self.post)(FromHands::Done(report));
+                    self.cut = Some(Cut::Cancelled);
                 }
             }
             ToHands::ContinueReview => {
                 if self.reviewing {
-                    self.interrupt = Some(Why::Continued);
+                    self.cut = Some(Cut::Continued);
                     // The shortcut's own keys.
                     self.review_input = None;
                 }
@@ -814,8 +747,9 @@ impl<'a> Thread<'a> {
             ToHands::Locked(locked) => {
                 self.locked = locked;
                 if locked {
-                    self.interrupt = Some(Why::Cut(Interruption::Locked));
-                    self.drop_queue(Interruption::Locked);
+                    if self.running.is_some() {
+                        self.cut = Some(Cut::User);
+                    }
                     self.release_all()?;
                 }
             }
@@ -823,15 +757,12 @@ impl<'a> Thread<'a> {
         Ok(())
     }
 
-    /// The user's hand is on the machine. What the scope covers is cut
-    /// short, and if any of the reply is covered the rest of it is skipped
-    /// and everything held let go; a button held is let go in any case.
+    /// The user's hand is on the machine. A running action the scope
+    /// covers is cut short and everything held let go; a button held is
+    /// let go in any case.
     fn user(&mut self, scope: Scope, seen: Option<(f64, f64)>) -> Result<()> {
-        let at_ms = now_ms();
-        self.quiet[scope as usize] = Some(Quiet {
-            at_ms,
-            until: Instant::now() + QUIET,
-        });
+        let at = Seconds::now();
+        let unix_ms = clock::unix_ms_now();
         self.trail.clear();
         self.pointer = match seen {
             Some(at) => Some(at),
@@ -839,69 +770,43 @@ impl<'a> Thread<'a> {
             None if self.sees_pointer => self.pointer,
             None => None,
         };
-        let affected = self
+        let cut = self
             .running
-            .iter()
-            .chain(self.queue.iter().map(|(_, action, _)| action))
-            .any(|action| scope.covers(action));
-        if affected {
-            if self
-                .running
-                .as_ref()
-                .is_some_and(|action| scope.covers(action))
-            {
-                self.interrupt = Some(Why::Cut(Interruption::UserInput(scope)));
-            }
-            self.drop_queue(Interruption::UserInput(scope));
+            .as_ref()
+            .is_some_and(|action| scope.covers(action));
+        if cut {
+            self.cut = Some(Cut::User);
             self.release_all()?;
         } else if let Some(button) = self.button.take() {
+            self.touched(Kind::Pointer);
             self.input.button(button, false)?;
         }
-        if affected
+        if cut
             || self
                 .reported
                 .is_none_or(|at| at.elapsed() >= REPORT_EVERY / 2)
         {
             self.reported = Some(Instant::now());
-            (self.post)(FromHands::User(Interference {
+            (self.post)(FromHands::User {
                 scope,
-                at: seen,
-                cut: affected,
-                at_ms,
-            }));
+                seen,
+                cut,
+                at,
+                unix_ms,
+            });
         }
         Ok(())
     }
 
-    /// Commands that waited behind an interrupted one do not run.
-    fn drop_queue(&mut self, why: Interruption) {
-        for (id, _, _) in std::mem::take(&mut self.queue) {
-            let report = self.report(id, Status::Interrupted, None, Some(why));
-            (self.post)(FromHands::Done(report));
-        }
-    }
-
-    fn report(
-        &self,
-        id: Id,
-        status: Status,
-        review: Option<ReviewEnd>,
-        why: Option<Interruption>,
-    ) -> Report {
+    /// The modifiers held, by the server's names.
+    fn held(&self) -> Vec<&'static str> {
         let mut held: Vec<&'static str> = Vec::new();
         for name in self.keys.iter().filter_map(|keysym| modifier_name(*keysym)) {
             if !held.contains(&name) {
                 held.push(name);
             }
         }
-        Report {
-            id,
-            status,
-            review,
-            why,
-            at_ms: now_ms(),
-            held,
-        }
+        held
     }
 
     /// The hands give input of this kind now. On an idle seat whose
@@ -923,11 +828,11 @@ impl<'a> Thread<'a> {
         }
     }
 
-    /// Wait, serving the loop; false when the command was cut short.
-    fn wait(&mut self, duration: Duration) -> Result<bool> {
-        let deadline = Instant::now() + duration;
+    /// Wait, serving the loop, until `deadline`; false when the action was
+    /// cut short.
+    fn wait_until(&mut self, deadline: Instant) -> Result<bool> {
         loop {
-            if self.interrupt.is_some() {
+            if self.cut.is_some() {
                 return Ok(false);
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -938,54 +843,65 @@ impl<'a> Thread<'a> {
         }
     }
 
-    /// Move the pointer along a straight line, in the time the pace gives
-    /// the distance; false when cut short on the way.
+    fn wait(&mut self, duration: Duration) -> Result<bool> {
+        self.wait_until(Instant::now() + duration)
+    }
+
+    fn pointer_to(&mut self, at: (f64, f64)) -> Result<()> {
+        self.touched(Kind::Pointer);
+        self.input.pointer_to(at.0, at.1)?;
+        self.pointer = Some(at);
+        if self.trail.len() == TRAIL {
+            self.trail.pop_front();
+        }
+        self.trail.push_back(at);
+        Ok(())
+    }
+
+    /// Move the pointer along a straight line in macOS's time and curve;
+    /// false when cut short on the way.
     fn glide(&mut self, to: (f64, f64)) -> Result<bool> {
         let to = (
-            to.0.clamp(0.0, self.video.0.saturating_sub(1) as f64),
-            to.1.clamp(0.0, self.video.1.saturating_sub(1) as f64),
+            to.0.clamp(0.0, (self.bounds.0 - 1.0).max(0.0)),
+            to.1.clamp(0.0, (self.bounds.1 - 1.0).max(0.0)),
         );
         (self.post)(FromHands::Pointer(to.0, to.1));
         // From an unknown place there is no line to follow.
         let from = self.pointer.unwrap_or(to);
         let distance = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
-        let takes = self.pace.glide(distance * self.points);
-        let steps = ((takes.as_secs_f64() / GLIDE_STEP.as_secs_f64()).ceil() as u32).max(1);
+        let takes = self.pace.glide(distance);
+        let start = Instant::now();
+        let steps = (takes.as_secs_f64() / GLIDE_STEP.as_secs_f64()).ceil() as u32;
         for step in 1..=steps {
-            // Ease out: fast start, soft landing.
-            let t = 1.0 - (1.0 - step as f64 / steps as f64).powi(2);
-            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-            self.touched(Kind::Pointer);
-            self.input.pointer_to(at.0, at.1)?;
-            self.pointer = Some(at);
-            if self.trail.len() == TRAIL {
-                self.trail.pop_front();
-            }
-            self.trail.push_back(at);
-            if step < steps && !self.wait(GLIDE_STEP)? {
+            let t = ease(step as f64 / steps as f64);
+            self.pointer_to((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t))?;
+            if step < steps && !self.wait_until(start + GLIDE_STEP * step)? {
                 return Ok(false);
             }
+        }
+        if steps == 0 {
+            self.pointer_to(to)?;
         }
         Ok(true)
     }
 
     /// A click must not land on Skydive's own pills, and the guard does not
     /// guess: without the pills' places or the pointer's there is no click.
-    fn guarded(&self) -> Result<()> {
-        let guard = self
-            .guard
-            .as_ref()
-            .ok_or_else(|| anyhow!("the places of Skydive's pills are not known yet"))?;
-        let (x, y) = self.pointer.ok_or_else(|| {
-            refused(
-                POINTER_UNKNOWN,
-                "the user moved the pointer and the stream does not show where",
-            )
-        })?;
+    fn guarded(&self) -> Result<(), Refused> {
+        let Some(guard) = self.guard.as_ref() else {
+            return Err(Refused(
+                Failure::ExecutionFailed,
+                "the places of Skydive's pills are not known yet".into(),
+            ));
+        };
+        let Some((x, y)) = self.pointer else {
+            return Err(invalid(
+                "pointer unknown: the user moved the pointer and the stream does not show where",
+            ));
+        };
         if guard.iter().any(|pill| pill.contains(x, y)) {
-            return Err(refused(
-                OWN_CONTROLS,
-                "the pointer is on one of Skydive's own pills",
+            return Err(invalid(
+                "own controls: the pointer is on one of Skydive's own pills",
             ));
         }
         Ok(())
@@ -993,9 +909,6 @@ impl<'a> Thread<'a> {
 
     /// Let go of everything the model holds.
     fn release_all(&mut self) -> Result<()> {
-        if self.button.is_none() && self.keys.is_empty() {
-            return Ok(());
-        }
         if let Some(button) = self.button.take() {
             self.touched(Kind::Pointer);
             self.input.button(button, false)?;
@@ -1007,160 +920,159 @@ impl<'a> Thread<'a> {
         Ok(())
     }
 
-    fn act(&mut self, id: &Id, action: Action) -> Result<Outcome> {
-        let cut = |whole: bool| {
-            if whole {
-                Outcome::Done
-            } else {
-                Outcome::Interrupted
-            }
-        };
+    /// What macOS refuses before an action runs.
+    fn check_action(&self, action: &Action) -> Result<(), Refused> {
         let held = self.button.is_some() || !self.keys.is_empty();
+        let key_name = |keysym: &Keysym| xkbcommon::xkb::keysym_get_name(*keysym);
         match action {
             Action::Move { x, y } => {
-                let to = (
-                    x.from(self.pointer.map(|at| at.0))?,
-                    y.from(self.pointer.map(|at| at.1))?,
-                );
-                return Ok(cut(self.glide(to)?));
-            }
-            Action::Click(button) => {
-                self.guarded()?;
-                (self.post)(FromHands::Clicked);
-                self.touched(Kind::Pointer);
-                self.input.button(button, true)?;
-                // Released whatever happens during the wait.
-                let whole = self.wait(self.pace.click_hold());
-                self.touched(Kind::Pointer);
-                self.input.button(button, false)?;
-                whole?;
-            }
-            Action::Drag(button) => {
-                self.guarded()?;
-                (self.post)(FromHands::Clicked);
-                self.touched(Kind::Pointer);
-                self.input.button(button, true)?;
-                self.button = Some(button);
-            }
-            Action::Press(keysym) => {
-                self.touched(Kind::Keys);
-                self.input.key(keysym, true)?;
-                self.input.key(keysym, false)?;
-            }
-            Action::Hold(keysym) => {
-                if !self.keys.contains(&keysym) {
-                    self.touched(Kind::Keys);
-                    self.input.key(keysym, true)?;
-                    self.keys.push(keysym);
+                let known = self.pointer;
+                if x.from(known.map(|at| at.0)).is_none() || y.from(known.map(|at| at.1)).is_none()
+                {
+                    return Err(invalid(
+                        "pointer unknown: a relative move from an unknown pointer position",
+                    ));
                 }
             }
-            Action::Release => self.release_all()?,
-            // As on macOS: text is text, not a chord.
+            Action::Click(_) | Action::Drag(_) if self.button.is_some() => {
+                return Err(invalid("Mouse button is already held."));
+            }
+            Action::Click(_) | Action::Drag(_) => self.guarded()?,
+            Action::Press(keysym) | Action::Hold(keysym) if self.keys.contains(keysym) => {
+                return Err(invalid(format!(
+                    "Key {} is already held. Use release before tapping it.",
+                    key_name(keysym)
+                )));
+            }
             Action::Text(_) if held => {
-                return Err(refused(
-                    "invalid_command",
+                return Err(invalid(
                     "Use release before text when any keys or modifiers are held.",
                 ));
             }
+            Action::Review { .. } if held => {
+                return Err(invalid("Use release before confirm."));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, id: &Id, action: &Action) -> Result<Ended> {
+        let whole = |done: bool| if done { Ended::Done } else { Ended::Cut };
+        match action {
+            Action::Move { x, y } => {
+                let to = (
+                    x.from(self.pointer.map(|at| at.0)).unwrap_or_default(),
+                    y.from(self.pointer.map(|at| at.1)).unwrap_or_default(),
+                );
+                return Ok(whole(self.glide(to)?));
+            }
+            Action::Click(button) => {
+                (self.post)(FromHands::Clicked);
+                self.touched(Kind::Pointer);
+                self.input.button(*button, true)?;
+                // Released whatever happens during the press.
+                let pressed = self.wait(CLICK_PRESS);
+                self.touched(Kind::Pointer);
+                self.input.button(*button, false)?;
+                return Ok(whole(pressed?));
+            }
+            Action::Drag(button) => {
+                (self.post)(FromHands::Clicked);
+                self.touched(Kind::Pointer);
+                self.input.button(*button, true)?;
+                self.button = Some(*button);
+            }
+            Action::Press(keysym) => {
+                self.touched(Kind::Keys);
+                self.input.key(*keysym, true)?;
+                self.input.key(*keysym, false)?;
+            }
+            Action::Hold(keysym) => {
+                self.touched(Kind::Keys);
+                self.input.key(*keysym, true)?;
+                self.keys.push(*keysym);
+            }
+            Action::Release => self.release_all()?,
             Action::Text(text) => {
                 self.touched(Kind::Keys);
-                self.input.text(&text, self.pace.key_gap())?;
+                self.input.text(text)?;
             }
             Action::Scroll { dx, dy } => {
                 self.touched(Kind::Pointer);
-                // Wayland and libei count down as positive.
-                self.input.scroll(dx, -dy)?;
+                // The profile's wheel is positive up and right; Wayland
+                // and libei count down and right.
+                self.input.scroll(*dx as f64, -(*dy as f64))?;
             }
-            Action::Sleep(duration) => return Ok(cut(self.wait(duration)?)),
-            Action::Review { .. } if held => {
-                return Err(refused("invalid_command", "Use release before confirm."));
-            }
+            Action::Sleep(duration) => return Ok(whole(self.wait(*duration)?)),
+            Action::Wait(at) => return Ok(whole(self.wait_until(at.instant())?)),
             Action::Review { at, wait } => {
-                if !self.glide(at)? {
-                    return Ok(Outcome::Interrupted);
+                if !self.glide(*at)? {
+                    return Ok(Ended::Cut);
                 }
-                (self.post)(FromHands::Reviewing(id.clone(), wait));
+                (self.post)(FromHands::Reviewing(id.clone(), *wait));
                 self.reviewing = true;
-                let whole = self.wait(wait);
+                let elapsed = self.wait(*wait);
                 self.reviewing = false;
-                return match (whole?, self.interrupt) {
-                    (true, _) => Ok(Outcome::Reviewed(ReviewEnd::Elapsed)),
-                    (false, Some(Why::Continued)) => Ok(Outcome::Reviewed(ReviewEnd::Continued)),
-                    (false, Some(Why::Cancelled)) => {
-                        Err(refused(REVIEW_CANCELLED, "the model took the review back"))
-                    }
-                    (false, _) => Ok(Outcome::Interrupted),
-                };
+                self.review_input = None;
+                return Ok(match (elapsed?, self.cut) {
+                    (true, _) => Ended::Reviewed(ReviewEnd::Elapsed),
+                    (false, Some(Cut::Continued)) => Ended::Reviewed(ReviewEnd::Continued),
+                    (false, _) => Ended::Cut,
+                });
             }
-            Action::Stop => {}
         }
-        Ok(Outcome::Done)
+        Ok(Ended::Done)
     }
 
-    /// Whether the user's input stands in the way of a command planned on
-    /// the picture captured at `basis`: a picture from before the input is
-    /// stale; without its time, the quiet period decides.
-    fn blocked(&self, action: &Action, basis: Option<u64>) -> Option<Interruption> {
-        if self.locked && !matches!(action, Action::Release | Action::Stop) {
-            return Some(Interruption::Locked);
+    /// One action, start to outcome. An error is the devices failing in a
+    /// way the session cannot go on with; a refusal or a backend's failure
+    /// of one action is the action's own outcome.
+    fn perform(&mut self, id: &Id, action: Action) -> Result<(Outcome, Vec<&'static str>)> {
+        let name = action.name();
+        let review = matches!(action, Action::Review { .. });
+        let cut_outcome = || {
+            Outcome::Interrupted(if review {
+                Interruption::ReviewCancelled
+            } else {
+                Interruption::UserInput
+            })
+        };
+        if self.locked && !matches!(action, Action::Release) {
+            eprintln!("skydive: {name} skipped: the screen is locked");
+            return Ok((cut_outcome(), self.held()));
         }
-        for scope in [Scope::Input, Scope::Pointer] {
-            let Some(quiet) = self.quiet[scope as usize] else {
-                continue;
-            };
-            if !scope.covers(action) {
-                continue;
-            }
-            match basis {
-                Some(captured) if captured < quiet.at_ms + FRESH_AFTER_MS => {
-                    return Some(Interruption::StaleContext);
-                }
-                Some(_) => {}
-                None if Instant::now() < quiet.until => {
-                    return Some(Interruption::UserInput(scope));
-                }
-                None => {}
-            }
+        if let Err(Refused(failure, why)) = self.check_action(&action) {
+            eprintln!("skydive: {name} refused: {why}");
+            return Ok((Outcome::Failed(failure), self.held()));
         }
-        None
-    }
-
-    /// One command, start to report. An error is the devices failing in a
-    /// way the session cannot go on with; a refusal is the command's own
-    /// result.
-    fn perform(&mut self, id: Id, action: Action, basis: Option<u64>) -> Result<Report> {
-        if let Some(why) = self.blocked(&action, basis) {
-            return Ok(self.report(id, Status::Interrupted, None, Some(why)));
-        }
-        self.interrupt = None;
+        let at = Seconds::now();
+        self.cut = None;
         self.running = Some(action.clone());
-        let kind = format!("{action:?}");
-        let (status, review) = match self.act(&id, action) {
-            Ok(Outcome::Done) => (Status::Succeeded, None),
-            Ok(Outcome::Reviewed(end)) => (Status::Succeeded, Some(end)),
-            Ok(Outcome::Interrupted) => (Status::Interrupted, None),
+        let ended = self.act(id, &action);
+        self.running = None;
+        let outcome = match ended {
+            Ok(Ended::Done) => Outcome::Succeeded { at, review: None },
+            Ok(Ended::Reviewed(end)) => Outcome::Succeeded {
+                at,
+                review: Some(end),
+            },
+            Ok(Ended::Cut) => cut_outcome(),
             Err(err) => {
-                let kind = kind.split([' ', '(', '{']).next().unwrap_or_default();
-                eprintln!("skydive: {kind} failed: {err:#}");
-                (Status::Failed(code_of(&err)), None)
+                eprintln!("skydive: {name} failed: {err:#}");
+                Outcome::Failed(failure_of(&err))
             }
         };
-        self.running = None;
-        let why = match (status, self.interrupt) {
-            (Status::Interrupted, Some(Why::Cut(why))) => Some(why),
-            (Status::Interrupted, _) => Some(Interruption::UserInput(Scope::Input)),
-            _ => None,
-        };
-        if status == Status::Interrupted {
+        if matches!(outcome, Outcome::Interrupted(_)) {
             self.release_all()?;
         }
-        self.interrupt = None;
+        self.cut = None;
         let keyboard = self.input.state();
         if keyboard != self.keyboard {
             self.keyboard = keyboard.clone();
             (self.post)(FromHands::Keys(keyboard));
         }
-        Ok(self.report(id, status, review, why))
+        Ok((outcome, self.held()))
     }
 }
 
@@ -1170,6 +1082,7 @@ mod tests {
 
     use super::*;
     use crate::desktop::describe::Typing;
+    use crate::input::{Refusal, refused};
 
     /// A backend that writes down what it was asked.
     struct Tape(Arc<Mutex<Vec<String>>>);
@@ -1204,7 +1117,10 @@ mod tests {
             self.0.lock().unwrap().push(format!("{name} {pressed}"));
             Ok(())
         }
-        fn text(&mut self, text: &str, _: Duration) -> Result<()> {
+        fn text(&mut self, text: &str) -> Result<()> {
+            if text.contains('✓') {
+                return Err(refused(Refusal::Untypeable, "no ✓ here"));
+            }
             self.0.lock().unwrap().push(format!("text {text}"));
             Ok(())
         }
@@ -1225,7 +1141,8 @@ mod tests {
         sender: Sender<ToHands>,
     }
 
-    /// Hands on a tape, with a pointer that is fast enough not to wait.
+    /// Hands on a tape, on a 1440×900 output, with a pointer fast enough
+    /// not to wait.
     fn bench(test: impl FnOnce(&mut Thread, &Bench)) {
         let tape = Arc::new(Mutex::new(Vec::new()));
         let posted = Arc::new(Mutex::new(Vec::new()));
@@ -1233,8 +1150,8 @@ mod tests {
         let log = posted.clone();
         let post = move |message: FromHands| {
             log.lock().unwrap().push(match message {
-                FromHands::Done(report) => format!("{} {:?}", report.id, report.status),
-                FromHands::User(seen) => format!("user {}", seen.scope.name()),
+                FromHands::Done { id, outcome, .. } => format!("{id} {outcome:?}"),
+                FromHands::User { scope, cut, .. } => format!("user {} {cut}", scope.name()),
                 FromHands::Learned(what) => format!("learned {what}"),
                 FromHands::Keys(_) => "keys".into(),
                 FromHands::Pointer(x, y) => format!("pointer {x:.0},{y:.0}"),
@@ -1249,8 +1166,7 @@ mod tests {
             None,
             messages,
             &post,
-            (1024, 640),
-            1.0,
+            (1440.0, 900.0),
             Pace::Fast,
             false,
         )
@@ -1270,25 +1186,77 @@ mod tests {
         }
     }
 
-    fn status(thread: &mut Thread, action: Action) -> Status {
-        thread.perform("c".into(), action, None).unwrap().status
+    fn outcome(thread: &mut Thread, action: Action) -> Outcome {
+        thread.perform(&"c".to_string(), action).unwrap().0
+    }
+
+    fn succeeded(outcome: Outcome) -> bool {
+        matches!(outcome, Outcome::Succeeded { review: None, .. })
+    }
+
+    const INVALID: Outcome = Outcome::Failed(Failure::InvalidCommand);
+
+    #[test]
+    fn moves_take_macos_time_on_macos_curve() {
+        assert_eq!(Pace::Fast.glide(5000.0), Duration::ZERO);
+        // 600 points: ln(7)/ln(7)·600/rate.
+        let balanced = Pace::Balanced.glide(600.0).as_secs_f64();
+        assert!((balanced - 600.0 / 5200.0).abs() < 1e-9, "{balanced}");
+        let deliberate = Pace::Deliberate.glide(600.0).as_secs_f64();
+        assert!((deliberate - 600.0 / 2600.0).abs() < 1e-9);
+        assert_eq!(Pace::Balanced.glide(0.0), Duration::ZERO);
+        assert!(ease(0.0).abs() < 1e-12);
+        assert!((ease(1.0) - 1.0).abs() < 1e-7);
+        assert!(ease(0.25) > 0.5, "fast start: {}", ease(0.25));
+        assert!((0..100).all(|i| ease(i as f64 / 100.0) <= ease((i + 1) as f64 / 100.0)));
     }
 
     #[test]
-    fn a_relative_move_needs_a_known_pointer() {
-        assert_eq!(Coord::Absolute(5.0).from(None).unwrap(), 5.0);
-        assert_eq!(Coord::Relative(-3.0).from(Some(10.0)).unwrap(), 7.0);
-        let err = Coord::Relative(1.0).from(None).unwrap_err();
-        assert_eq!(code_of(&err), POINTER_UNKNOWN);
-    }
-
-    #[test]
-    fn no_click_without_the_places_of_the_pills() {
+    fn a_glide_steps_every_8_ms_and_lands_on_the_target() {
         bench(|thread, bench| {
-            assert_eq!(status(thread, to(500.0, 300.0)), Status::Succeeded);
+            thread.pace = Pace::Balanced;
+            thread.pointer = Some((0.0, 0.0));
+            let start = Instant::now();
+            assert!(succeeded(outcome(thread, to(600.0, 0.0))));
+            let took = start.elapsed();
+            let tape = bench.tape.lock().unwrap();
+            // 115 ms in 8 ms steps.
+            assert_eq!(tape.len(), 15, "{tape:?}");
+            assert_eq!(tape.last().unwrap(), "move 600,0");
+            assert!(took >= Duration::from_millis(110), "{took:?}");
+        });
+    }
+
+    #[test]
+    fn a_click_holds_the_button_32_ms_at_the_pointer() {
+        bench(|thread, bench| {
+            thread.guard = Some(Vec::new());
+            outcome(thread, to(500.0, 300.0));
+            let start = Instant::now();
+            assert!(succeeded(outcome(thread, Action::Click(Button::Left))));
+            assert!(start.elapsed() >= CLICK_PRESS);
+            // A double click is two clicks.
+            assert!(succeeded(outcome(thread, Action::Click(Button::Left))));
             assert_eq!(
-                status(thread, Action::Click(Button::Left)),
-                Status::Failed("execution_failed")
+                *bench.tape.lock().unwrap(),
+                [
+                    "move 500,300",
+                    "Left true",
+                    "Left false",
+                    "Left true",
+                    "Left false"
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn no_click_without_the_places_of_the_pills_or_on_them() {
+        bench(|thread, bench| {
+            outcome(thread, to(500.0, 300.0));
+            assert_eq!(
+                outcome(thread, Action::Click(Button::Left)),
+                Outcome::Failed(Failure::ExecutionFailed)
             );
             thread.guard = Some(vec![Rect {
                 x: 400.0,
@@ -1296,57 +1264,123 @@ mod tests {
                 width: 200.0,
                 height: 40.0,
             }]);
+            outcome(thread, to(500.0, 20.0));
+            assert_eq!(outcome(thread, Action::Click(Button::Left)), INVALID);
+            assert_eq!(outcome(thread, Action::Drag(Button::Left)), INVALID);
+            assert_eq!(*bench.tape.lock().unwrap(), ["move 500,300", "move 500,20"]);
+        });
+    }
+
+    #[test]
+    fn what_macos_refuses_at_run_time_is_refused() {
+        bench(|thread, _| {
+            thread.guard = Some(Vec::new());
+            // A relative move from nowhere.
+            let relative = Action::Move {
+                x: Coord::Relative(5.0),
+                y: Coord::Relative(0.0),
+            };
+            assert_eq!(outcome(thread, relative.clone()), INVALID);
+            outcome(thread, to(100.0, 100.0));
+            assert!(succeeded(outcome(thread, relative)));
+            assert_eq!(thread.pointer, Some((105.0, 100.0)));
+            // A held key pressed again; text and a review while held.
+            assert!(succeeded(outcome(thread, Action::Hold(Keysym::Control_L))));
+            assert_eq!(outcome(thread, Action::Press(Keysym::Control_L)), INVALID);
+            assert_eq!(outcome(thread, Action::Hold(Keysym::Control_L)), INVALID);
+            assert_eq!(outcome(thread, Action::Text("x".into())), INVALID);
+            let review = Action::Review {
+                at: (10.0, 10.0),
+                wait: Duration::from_millis(5),
+            };
+            assert_eq!(outcome(thread, review), INVALID);
             assert_eq!(
-                status(thread, Action::Click(Button::Left)),
-                Status::Succeeded
+                thread.perform(&"c".to_string(), Action::Release).unwrap().1,
+                Vec::<&str>::new()
             );
-            assert_eq!(status(thread, to(500.0, 20.0)), Status::Succeeded);
+            assert!(succeeded(outcome(thread, Action::Text("x".into()))));
+            // A button held by a drag.
+            assert!(succeeded(outcome(thread, Action::Drag(Button::Left))));
+            assert_eq!(outcome(thread, Action::Click(Button::Left)), INVALID);
+            assert_eq!(outcome(thread, Action::Drag(Button::Right)), INVALID);
+            outcome(thread, Action::Release);
+            // Text the route cannot type.
             assert_eq!(
-                status(thread, Action::Click(Button::Left)),
-                Status::Failed(OWN_CONTROLS)
-            );
-            assert_eq!(
-                status(thread, Action::Drag(Button::Left)),
-                Status::Failed(OWN_CONTROLS)
-            );
-            assert_eq!(
-                *bench.tape.lock().unwrap(),
-                ["move 500,300", "Left true", "Left false", "move 500,20"]
+                outcome(thread, Action::Text("✓".into())),
+                Outcome::Failed(Failure::ExecutionFailed)
             );
         });
     }
 
     #[test]
-    fn the_users_hand_lets_go_of_everything_and_empties_the_queue() {
+    fn held_modifiers_go_by_macos_names() {
+        bench(|thread, _| {
+            outcome(thread, Action::Hold(Keysym::Super_L));
+            outcome(thread, Action::Hold(Keysym::Alt_R));
+            outcome(thread, Action::Hold(Keysym::a));
+            let (_, held) = thread
+                .perform(&"c".to_string(), Action::Hold(Keysym::Shift_L))
+                .unwrap();
+            assert_eq!(held, ["cmd", "right_option", "shift"]);
+        });
+    }
+
+    #[test]
+    fn the_start_of_an_action_is_its_timestamp() {
+        bench(|thread, _| {
+            let before = Seconds::now();
+            let Outcome::Succeeded { at, .. } =
+                outcome(thread, Action::Sleep(Duration::from_millis(30)))
+            else {
+                panic!()
+            };
+            assert!(at.0 >= before.0 && at.0 - before.0 < 0.02);
+            let until = Seconds(Seconds::now().0 + 0.03);
+            let start = Instant::now();
+            assert!(succeeded(outcome(thread, Action::Wait(until))));
+            assert!(start.elapsed() >= Duration::from_millis(25));
+        });
+    }
+
+    #[test]
+    fn the_users_hand_cuts_the_action_and_lets_go_of_everything() {
         bench(|thread, bench| {
             thread.guard = Some(Vec::new());
-            status(thread, to(100.0, 100.0));
-            status(thread, Action::Hold(Keysym::Control_L));
-            status(thread, Action::Drag(Button::Left));
-            assert_eq!(
-                thread
-                    .report("x".into(), Status::Succeeded, None, None)
-                    .held,
-                ["ctrl"]
-            );
+            outcome(thread, to(100.0, 100.0));
+            outcome(thread, Action::Hold(Keysym::Control_L));
+            outcome(thread, Action::Drag(Button::Left));
             bench.tape.lock().unwrap().clear();
             bench.posted.lock().unwrap().clear();
-
-            thread
-                .queue
-                .push_back(("waiting".into(), Action::Click(Button::Left), None));
-            // The stream shows the pointer far from where the hands put it.
+            // The stream shows the pointer far from where the hands put it
+            // while a move runs.
+            thread.running = Some(to(300.0, 300.0));
             thread.take(ToHands::CursorSeen(700.0, 500.0)).unwrap();
+            thread.running = None;
+            assert_eq!(thread.cut, Some(Cut::User));
             assert_eq!(
                 *bench.tape.lock().unwrap(),
                 ["Left false", "Control_L false"]
             );
-            assert_eq!(
-                *bench.posted.lock().unwrap(),
-                ["waiting Interrupted", "user pointer"]
-            );
+            assert_eq!(*bench.posted.lock().unwrap(), ["user pointer true"]);
             assert_eq!(thread.pointer, Some((700.0, 500.0)));
             assert!(thread.keys.is_empty() && thread.button.is_none());
+        });
+    }
+
+    #[test]
+    fn a_cut_action_is_interrupted_by_user_input() {
+        bench(|thread, bench| {
+            bench.sender.send(ToHands::Interrupt).unwrap();
+            assert_eq!(
+                outcome(thread, Action::Sleep(Duration::from_secs(5))),
+                Outcome::Interrupted(Interruption::UserInput)
+            );
+            // The pointer scope leaves typing and sleeping alone.
+            thread.pointer = Some((10.0, 10.0));
+            thread.running = Some(Action::Sleep(Duration::from_secs(1)));
+            thread.take(ToHands::CursorSeen(600.0, 400.0)).unwrap();
+            thread.running = None;
+            assert_eq!(thread.cut, None);
         });
     }
 
@@ -1354,142 +1388,82 @@ mod tests {
     fn a_pointer_the_user_took_and_nobody_shows_is_unknown() {
         bench(|thread, _| {
             thread.guard = Some(Vec::new());
-            status(thread, to(100.0, 100.0));
+            outcome(thread, to(100.0, 100.0));
             thread.user(Scope::Input, None).unwrap();
-            thread.quiet = [None, None];
             assert_eq!(thread.pointer, None);
-            assert_eq!(
-                status(thread, Action::Click(Button::Left)),
-                Status::Failed(POINTER_UNKNOWN)
-            );
+            assert_eq!(outcome(thread, Action::Click(Button::Left)), INVALID);
             // The model's own move makes it known again.
-            status(thread, to(10.0, 10.0));
-            assert_eq!(
-                status(thread, Action::Click(Button::Left)),
-                Status::Succeeded
-            );
+            outcome(thread, to(10.0, 10.0));
+            assert!(succeeded(outcome(thread, Action::Click(Button::Left))));
         });
     }
 
     #[test]
     fn the_cursor_where_the_hands_left_it_is_not_the_user() {
         bench(|thread, bench| {
-            status(thread, to(300.0, 300.0));
+            outcome(thread, to(300.0, 300.0));
             bench.posted.lock().unwrap().clear();
             thread.take(ToHands::CursorSeen(305.0, 298.0)).unwrap();
-            // An old frame: the pointer where it was on the way.
             thread.take(ToHands::CursorSeen(300.0, 300.0)).unwrap();
             assert!(bench.posted.lock().unwrap().is_empty());
         });
     }
 
     #[test]
-    fn a_review_waits_in_sight_and_can_be_cut_short() {
+    fn a_review_elapses_continues_or_is_cancelled() {
         bench(|thread, bench| {
             let review = |wait| Action::Review {
                 at: (200.0, 100.0),
                 wait: Duration::from_millis(wait),
             };
-            let report = thread.perform("r1".into(), review(20), None).unwrap();
-            assert_eq!(
-                (report.status, report.review),
-                (Status::Succeeded, Some(ReviewEnd::Elapsed))
-            );
+            assert!(matches!(
+                outcome(thread, review(20)),
+                Outcome::Succeeded {
+                    review: Some(ReviewEnd::Elapsed),
+                    ..
+                }
+            ));
             assert!(
                 bench
                     .posted
                     .lock()
                     .unwrap()
-                    .contains(&"reviewing r1".to_string())
+                    .contains(&"reviewing c".to_string())
             );
-
-            // The model takes it back while it runs.
+            bench.sender.send(ToHands::ContinueReview).unwrap();
+            assert!(matches!(
+                outcome(thread, review(5000)),
+                Outcome::Succeeded {
+                    review: Some(ReviewEnd::Continued),
+                    ..
+                }
+            ));
             bench.sender.send(ToHands::CancelReview).unwrap();
-            let report = thread.perform("r2".into(), review(5000), None).unwrap();
-            assert_eq!(report.status, Status::Failed("review_cancelled"));
+            assert_eq!(
+                outcome(thread, review(5000)),
+                Outcome::Interrupted(Interruption::ReviewCancelled)
+            );
+            // The user's hand during a review cancels it too.
+            bench.sender.send(ToHands::Interrupt).unwrap();
+            assert_eq!(
+                outcome(thread, review(5000)),
+                Outcome::Interrupted(Interruption::ReviewCancelled)
+            );
             // With no review under way, taking one back touches nothing.
             bench.sender.send(ToHands::CancelReview).unwrap();
-            assert_eq!(
-                thread
-                    .perform("s".into(), Action::Sleep(Duration::from_millis(20)), None)
-                    .unwrap()
-                    .status,
-                Status::Succeeded
-            );
-
-            // The continue shortcut lets it go on.
-            bench.sender.send(ToHands::ContinueReview).unwrap();
-            let report = thread.perform("r4".into(), review(5000), None).unwrap();
-            assert_eq!(report.review, Some(ReviewEnd::Continued));
-
-            // The session's interrupt (the user took the composer).
-            bench
-                .sender
-                .send(ToHands::Interrupt(Interruption::Steering))
-                .unwrap();
-            let report = thread.perform("r3".into(), review(5000), None).unwrap();
-            assert_eq!(
-                (report.status, report.why),
-                (Status::Interrupted, Some(Interruption::Steering))
-            );
-
-            // Not with something held.
-            status(thread, Action::Hold(Keysym::Shift_L));
-            assert_eq!(
-                status(thread, review(20)),
-                Status::Failed("invalid_command")
-            );
+            assert!(succeeded(outcome(
+                thread,
+                Action::Sleep(Duration::from_millis(20))
+            )));
         });
     }
 
     #[test]
-    fn the_pointer_scope_leaves_typing_alone_and_stale_pictures_wait() {
+    fn a_scroll_is_the_wheel_unscaled_the_desktops_way_round() {
         bench(|thread, bench| {
-            thread.guard = Some(Vec::new());
-            status(thread, to(100.0, 100.0));
-            thread
-                .queue
-                .push_back(("typing".into(), Action::Text("hi".into()), None));
-            bench.posted.lock().unwrap().clear();
-            thread.take(ToHands::CursorSeen(600.0, 400.0)).unwrap();
-            // Nothing of the reply is the pointer's: it stays.
-            assert_eq!(*bench.posted.lock().unwrap(), ["user pointer"]);
-            assert_eq!(thread.queue.len(), 1);
-            let seen = thread.quiet[Scope::Pointer as usize].unwrap().at_ms;
-            // A click planned on a picture from before the user moved is
-            // stale; one from after it runs.
-            let mut click = |basis| {
-                thread
-                    .perform("k".into(), Action::Click(Button::Left), Some(basis))
-                    .unwrap()
-            };
-            let stale = click(seen - 50);
-            assert_eq!(
-                (stale.status, stale.why),
-                (Status::Interrupted, Some(Interruption::StaleContext))
-            );
-            assert_eq!(click(seen + 200).status, Status::Succeeded);
-            // Keys were never the pointer's.
-            assert_eq!(
-                thread
-                    .perform("t".into(), Action::Text("a".into()), Some(seen - 50))
-                    .unwrap()
-                    .status,
-                Status::Succeeded
-            );
-        });
-    }
-
-    #[test]
-    fn text_and_reviews_wait_for_a_release() {
-        bench(|thread, _| {
-            status(thread, Action::Hold(Keysym::Control_L));
-            assert_eq!(
-                status(thread, Action::Text("x".into())),
-                Status::Failed("invalid_command")
-            );
-            status(thread, Action::Release);
-            assert_eq!(status(thread, Action::Text("x".into())), Status::Succeeded);
+            // The model's {dy: -200} is down, {dx: 100} right.
+            outcome(thread, Action::Scroll { dx: 100, dy: -200 });
+            assert_eq!(*bench.tape.lock().unwrap(), ["scroll 100,200"]);
         });
     }
 
@@ -1497,35 +1471,28 @@ mod tests {
     fn a_locked_screen_takes_nothing_but_letting_go() {
         bench(|thread, _| {
             thread.take(ToHands::Locked(true)).unwrap();
-            let report = thread.perform("m".into(), to(5.0, 5.0), None).unwrap();
-            assert_eq!(report.why, Some(Interruption::Locked));
-            assert_eq!(status(thread, Action::Release), Status::Succeeded);
+            assert_eq!(
+                outcome(thread, to(5.0, 5.0)),
+                Outcome::Interrupted(Interruption::UserInput)
+            );
+            assert!(succeeded(outcome(thread, Action::Release)));
             thread.take(ToHands::Locked(false)).unwrap();
-            assert_eq!(status(thread, to(5.0, 5.0)), Status::Succeeded);
+            assert!(succeeded(outcome(thread, to(5.0, 5.0))));
         });
     }
 
     #[test]
-    fn the_pace_moves_at_once_or_by_the_logarithm() {
-        assert_eq!(Pace::Fast.glide(5000.0), Duration::ZERO);
-        let balanced = Pace::Balanced.glide(600.0).as_secs_f64();
-        assert!((balanced - 0.45 * 2f64.ln()).abs() < 1e-9);
-        assert!(Pace::Deliberate.glide(600.0) > Pace::Balanced.glide(600.0));
-        assert!(Pace::Balanced.glide(1800.0) < Pace::Balanced.glide(600.0) * 3);
-    }
-
-    #[test]
-    fn a_scroll_turns_the_wheel_the_desktops_way() {
+    fn a_second_run_while_one_runs_is_answered_and_not_run() {
         bench(|thread, bench| {
-            // Seen: {dy: -200} for "down", {dx: 100} for "right".
-            status(
-                thread,
-                Action::Scroll {
-                    dx: 100.0,
-                    dy: -200.0,
-                },
+            thread.running = Some(Action::Sleep(Duration::from_secs(1)));
+            thread
+                .take(ToHands::Run("late".into(), Action::Release))
+                .unwrap();
+            assert!(thread.next.is_none());
+            assert_eq!(
+                *bench.posted.lock().unwrap(),
+                ["late Failed(ExecutionFailed)"]
             );
-            assert_eq!(*bench.tape.lock().unwrap(), ["scroll 100,200"]);
         });
     }
 }

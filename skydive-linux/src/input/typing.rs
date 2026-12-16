@@ -83,7 +83,7 @@ fn shift_code(keymap: &Keymap) -> Result<u32, anyhow::Error> {
     keymap
         .locate(Keysym::Shift_L)
         .map(|pos| pos.code)
-        .ok_or_else(|| refused("unknown_key", "the keymap has no Shift"))
+        .ok_or_else(|| refused(Refusal::Invalid, "the keymap has no Shift"))
 }
 
 /// Where and how a keysym can be produced.
@@ -113,7 +113,7 @@ fn way(board: &Board, group: u32, means: &mut Means, keysym: Keysym) -> Result<W
         Some(_) if means.keysyms => Ok(Way::Keysym),
         Some(character) if means.paste => Ok(Way::Paste(character)),
         _ => Err(refused(
-            "unknown_key",
+            Refusal::Invalid,
             format!(
                 "{} is not on this keyboard",
                 xkbcommon::xkb::keysym_get_name(keysym)
@@ -128,7 +128,7 @@ pub fn paste_keys(keymap: &Keymap, shift: bool) -> Result<Vec<Step>, anyhow::Err
         keymap
             .locate(keysym)
             .map(|pos| pos.code)
-            .ok_or_else(|| refused("untypeable_text", "the keymap has no Ctrl+V"))
+            .ok_or_else(|| refused(Refusal::Untypeable, "the keymap has no Ctrl+V"))
     };
     let (control, v) = (key(Keysym::Control_L)?, key(Keysym::v)?);
     let shift = shift.then(|| key(Keysym::Shift_L)).transpose()?;
@@ -184,7 +184,7 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
     if !means.groups && !means.keysyms && !characters.iter().all(in_layout) {
         if !means.paste {
             return Err(refused(
-                "untypeable_text",
+                Refusal::Untypeable,
                 "the text has characters the keyboard layout lacks, and this desktop offers \
                  neither ei_text nor a clipboard",
             ));
@@ -228,7 +228,7 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
         };
         let way = way(&typed, group, means, keysym).map_err(|err| {
             if err.downcast_ref::<Refusal>().is_some() {
-                refused("untypeable_text", format!("{err:#}"))
+                refused(Refusal::Untypeable, format!("{err:#}"))
             } else {
                 err
             }
@@ -258,7 +258,8 @@ pub fn text(board: &Board, means: &mut Means, text: &str) -> Result<Vec<Step>, a
 mod tests {
     use super::Step::{Group, Key, Paste};
     use super::*;
-    use crate::input::code_of;
+    use crate::input::failure_of;
+    use crate::session::wire::Failure;
 
     const SHIFT: u32 = 42;
     const CTRL: u32 = 29;
@@ -372,7 +373,7 @@ mod tests {
         );
         // A character no layout has is refused before anything is typed.
         let err = text(&board(&keymap, 0), &mut means, "a✓").unwrap_err();
-        assert_eq!(crate::input::code_of(&err), "untypeable_text");
+        assert_eq!(failure_of(&err), Failure::ExecutionFailed);
     }
 
     #[test]
@@ -428,7 +429,7 @@ mod tests {
             vec![Key(A, true), Key(A, false)]
         );
         let err = text(&board(&keymap, 0), &mut keys_only(), "да").unwrap_err();
-        assert_eq!(code_of(&err), "untypeable_text");
+        assert_eq!(failure_of(&err), Failure::ExecutionFailed);
     }
 
     #[test]
@@ -444,7 +445,7 @@ mod tests {
         assert_eq!(down, vec![Key(SEMICOLON, true)]);
         // Alone it is a character, and that key would type a semicolon.
         let err = press(&board(&keymap, 0), &mut keys_only(), sym('ж')).unwrap_err();
-        assert_eq!(code_of(&err), "unknown_key");
+        assert_eq!(failure_of(&err), Failure::InvalidCommand);
         let mut means = Means {
             keysyms: true,
             ..keys_only()

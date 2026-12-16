@@ -9,21 +9,23 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::json;
 use skydive::desktop::exclude::hide_from_capture;
-use skydive::desktop::outputs::{Picture, shared_output};
+use skydive::desktop::outputs::shared_output;
 use skydive::desktop::{Bus, Route, ScreenShare, SharedOutput, survey};
-use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Scope, Setup, Status, ToHands};
+use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Setup, ToHands};
 use skydive::input::{Button, KeyboardState, keysym_for_key};
-use skydive::session::protocol::Command;
-use skydive::state::{DebugKind, Guardian, GuardianOutcome, Phase, Review, State};
+use skydive::issue::{Issue, Kind};
+use skydive::picture::{Display, Picture};
+use skydive::session::wire::Outcome;
+use skydive::state::{DebugKind, DebugMark, Phase, Review, State};
 use skydive::ui;
 
 const USAGE: &str = "usage:
   skydive-stand ui-demo SCENE [SECS] [OUTPUT]  surfaces with canned state: composer, working, voice,
-                                            review, guardian, welcome, paused, debug,
+                                            review, issue, debug,
                                             drawings (the model at rest: each drawing has its ×);
                                             with OUTPUT, as a session that shares that monitor has them
   skydive-stand check [STEP]...             what this desktop offers; share a screen and play the steps on it
-  skydive-stand picture FILE [STEP]...      share a screen, play the steps on it in the picture's pixels,
+  skydive-stand picture FILE [STEP]...      share a screen, play the steps on it,
                                             and save the picture the model would get of it
   skydive-stand kwin-hand [STEP]...         play the steps on KWin's own libei socket (a stand without permission checks)
   skydive-stand wlr-hand [STEP]...          play the steps through the virtual pointer and keyboard
@@ -32,7 +34,7 @@ steps: on:OUTPUT (first; the hands' monitor, else the first one) move:X,Y click:
 
 fn main() -> Result<()> {
     // SAFETY: the first thing the process does, before any thread.
-    unsafe { skydive::capture::gl_without_display() };
+    unsafe { skydive::session::capture::gl_without_display() };
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("ui-demo") => {
@@ -134,7 +136,6 @@ fn on_monitor(mut steps: Vec<String>) -> Result<(Setup, Vec<String>)> {
     let shared = monitor(name.as_deref())?;
     let setup = Setup {
         route: Route::Wlr,
-        video: (shared.logical.width as u32, shared.logical.height as u32),
         shared,
         eis: None,
         clipboard: None,
@@ -214,12 +215,14 @@ fn play_then(setup: Setup, steps: Vec<String>, then: impl FnOnce() -> Result<()>
     for (index, step) in steps.iter().enumerate() {
         for (part, action) in actions(step)?.into_iter().enumerate() {
             let id = format!("{index}.{part}");
-            hands.send(ToHands::Run(id.clone(), action, None));
+            hands.send(ToHands::Run(id.clone(), action));
             loop {
                 match next(&messages, Duration::from_secs(70))? {
-                    FromHands::Done(report) if report.id == id => {
-                        if report.status != Status::Succeeded {
-                            bail!("{step}: {:?}", report.status);
+                    FromHands::Done {
+                        id: done, outcome, ..
+                    } if done == id => {
+                        if !matches!(outcome, Outcome::Succeeded { .. }) {
+                            bail!("{step}: {outcome:?}");
                         }
                         break;
                     }
@@ -256,7 +259,6 @@ fn check(steps: Vec<String>) -> Result<()> {
         let setup = Setup {
             route,
             shared,
-            video: share.stream.size,
             eis: share.eis.take(),
             clipboard: share.clipboard.take(),
             pace: Pace::Fast,
@@ -271,9 +273,9 @@ fn check(steps: Vec<String>) -> Result<()> {
     })
 }
 
-/// Share a monitor the way a session does, play the steps on it in the
-/// picture's pixels, and save the picture the model would get of it: what
-/// the capture and the input make of one monitor, without the service.
+/// Share a monitor the way a session does, play the steps on it, and save
+/// the picture the model would get of it: what the capture and the input
+/// make of one monitor, without the service.
 fn picture(file: &str, steps: Vec<String>) -> Result<()> {
     use gstreamer as gst;
     use gstreamer::prelude::*;
@@ -294,27 +296,29 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
         let outputs = survey.wayland.map(|w| w.outputs).unwrap_or_default();
         let shared = shared_output(&share.stream, &outputs)
             .ok_or_else(|| anyhow!("no output matches {:?}", share.stream))?;
-        let picture = Picture::of(share.stream.size);
-        let video = picture.content;
+        let picture = Picture::of(Display {
+            pixels: share.stream.size,
+            points: (shared.logical.width, shared.logical.height),
+        });
         println!(
-            "share: {:?}\nshared output: {shared:?}\npicture: {video:?}",
-            share.stream
+            "share: {:?}\nshared output: {shared:?}\npicture: {}",
+            share.stream,
+            picture.header()
         );
         let setup = Setup {
             route,
             shared,
-            video,
             eis: share.eis.take(),
             clipboard: share.clipboard.take(),
             pace: Pace::Fast,
             sees_pointer: false,
         };
-        let screen = skydive::capture::branch(
+        let screen = skydive::session::capture::branch(
             share.pipewire.as_fd(),
             &share.stream,
-            &picture,
+            picture.size,
             None,
-            skydive::capture::scaler(),
+            skydive::session::capture::scaler(),
         );
         let file = file.to_string();
         let save = move || {
@@ -351,7 +355,7 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
 
 /// The surfaces with canned state and no session: for looking at them.
 /// With an output, they are what a session that shares it shows: on that
-/// monitor, with the drawings in its picture's pixels.
+/// monitor, with the drawings placed by its picture.
 fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> {
     let surfaces = runtime()?
         .block_on(survey(None))
@@ -366,11 +370,10 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
     };
     if let Some(name) = output {
         let shared = monitor(Some(name))?;
-        state.video =
-            Picture::of((shared.logical.width as u32, shared.logical.height as u32)).content;
+        state.display = (shared.logical.width as f64, shared.logical.height as f64);
         state.shared = Some(shared);
     }
-    if !matches!(scene, "composer" | "welcome") {
+    if scene != "composer" {
         state.phase = Phase::Working;
         state.title = "Marking up the flyer".into();
         state.pointer = Some(((610.0, 372.0), now));
@@ -388,8 +391,11 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             })
             .collect();
         for command in [
-            json!({"type":"computer.ink","tool":"marker","color":"yellow","size":18.0,
-                "points":["700,300","930,300"]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"move","points":["700,300"]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"down","color":"#ffd60a66",
+                "size":36.0,"points":[]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"move","points":["930,300"]}),
+            json!({"type":"computer.ink","tool":"bg","gesture":"lift","points":[]}),
             json!({"type":"computer.ink","tool":"pen","color":"red","size":4.0,"points":circle}),
             json!({"type":"computer.ink","tool":"pen5","color":"orange",
                 "points":["90,330","180,300","330,290"]}),
@@ -404,8 +410,16 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             json!({"type":"computer.ink","tool":"text1","points":["380,460"],"color":"cyan",
                 "size":26.0,"text":"Two prices: $10 and $15"}),
         ] {
-            if let Command::Ink(op) = Command::parse(&command, 0) {
-                state.ink.apply(op, now);
+            let frame = skydive::ink::Frame {
+                picture: Picture::of(Display {
+                    pixels: (state.display.0 as u32, state.display.1 as u32),
+                    points: state.display,
+                })
+                .size,
+                points: state.display,
+            };
+            if let Err(error) = state.ink.apply("demo", &command, frame, now) {
+                eprintln!("demo ink {command}: {error}");
             }
         }
     }
@@ -422,28 +436,30 @@ fn ui_demo(scene: &str, lifetime: Duration, output: Option<&str>) -> Result<()> 
             });
             state.continue_keys = Some("Ctrl+Shift+Return".into());
         }
-        "guardian" => {
-            state.guardian = Some(Guardian {
-                outcome: GuardianOutcome::Blocked,
-                explanation: "Sending money from your account needs your own approval. \
-                              Review the transfer and confirm it yourself."
-                    .into(),
-            });
+        "issue" => {
+            let mut issue =
+                Issue::new(Kind::Disconnected).detail("The Transceiver data channel closed.");
+            issue.unsent = Some("Fix the typo on the flyer".into());
+            state.fail(issue);
         }
-        "welcome" => state.welcome = true,
         "drawings" => {
             state.phase = Phase::Idle;
             state.pointer = None;
         }
-        "paused" => state.paused = Some((Scope::Pointer, now + lifetime)),
         "debug" => {
             state.debug = true;
             state.keys = Some(KeyboardState {
                 held: vec!["ctrl".into()],
                 told: "mods Control, layout English (US); keymap: the user's".into(),
             });
-            state.log.add(DebugKind::User, "you moved the pointer (seen at 412, 300): the reply stopped, everything held let go");
-            state.log.add(DebugKind::Session, "to the model: Blocked or interrupted by user input. The rest of the affected reply was skipped.");
+            state.log.add(
+                DebugKind::User,
+                "you moved the pointer (seen at 412, 300): the model's action stopped",
+            );
+            state.log.command("c1", "click left");
+            state
+                .log
+                .mark("c1", DebugMark::Ended("interrupted", Some("user_input")));
         }
         _ => {}
     }
