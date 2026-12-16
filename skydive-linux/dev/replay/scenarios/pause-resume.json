@@ -1,0 +1,30 @@
+{
+ "name": "pause-resume",
+ "about": "Written by hand, in the recorded protocol: the user presses Pause while the model works. What runs and what is queued are answered interrupted/user_input, and so is what the model sends while paused; the model ends its turn. Resume then asks it to go on with the request \"Continue.\", and its next batch runs. No second hand: it runs on every stand.",
+ "source": "hand-written",
+ "picture": [1024, 640],
+ "steps": [
+  {"after": [], "delay_ms": 0, "server": {"type": "computer.commands", "batch_seq": 1, "updates": [
+   {"op": "ready", "command_id": "c1", "capture_age_ms": 300, "command": {"type": "computer.move", "x": {"absolute": 200}, "y": {"absolute": 200}}},
+   {"op": "ready", "command_id": "c2", "capture_age_ms": 300, "command": {"type": "computer.sleep", "ms": 2000}},
+   {"op": "ready", "command_id": "c3", "capture_age_ms": 300, "command": {"type": "computer.click", "button": "left"}},
+   {"op": "ready", "command_id": "c4", "capture_age_ms": 300, "command": {"type": "computer.text", "text": "planned before the pause"}}]}},
+  {"started": ["c2"], "delay_ms": 300, "user": "pause"},
+  {"after": ["c4"], "delay_ms": 400, "server": {"type": "computer.commands", "batch_seq": 2, "updates": [
+   {"op": "ready", "command_id": "c5", "capture_age_ms": 100, "command": {"type": "computer.move", "x": {"absolute": 600}, "y": {"absolute": 300}}}]}},
+  {"after": ["c5"], "delay_ms": 300, "server": {"type": "computer.commands", "batch_seq": 3, "updates": [
+   {"op": "ready", "command_id": "c6", "capture_age_ms": 100, "command": {"type": "computer.stop"}}]}},
+  {"after": ["c6"], "delay_ms": 500, "user": "continue"},
+  {"after": ["c6"], "delay_ms": 1500, "server": {"type": "computer.commands", "batch_seq": 4, "updates": [
+   {"op": "ready", "command_id": "c7", "capture_age_ms": 100, "command": {"type": "computer.move", "x": {"absolute": 512}, "y": {"absolute": 320}}},
+   {"op": "ready", "command_id": "c8", "capture_age_ms": 100, "command": {"type": "computer.click", "button": "left"}},
+   {"op": "ready", "command_id": "c9", "capture_age_ms": 100, "command": {"type": "computer.text", "text": "after the pause"}}]}}
+ ],
+ "expect": {
+  "c2": "interrupted/user_input",
+  "c3": "interrupted/user_input",
+  "c4": "interrupted/user_input",
+  "c5": "interrupted/user_input"
+ },
+ "requests": ["Continue."]
+}

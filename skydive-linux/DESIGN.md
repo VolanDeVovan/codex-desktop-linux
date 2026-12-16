@@ -75,7 +75,7 @@ session/
   link.rs, debug.rs, record.rs   debug panel figures, command words, recordings
 ui/                  shell (layer-shell | X11), views (composer, status, overlay)
 x11.rs               the X11 windows' needs without layer-shell: click-through, above, placement
-bin/                 stand tools (--features stand): skydive-stand
+bin/                 stand tools (--features stand): skydive-stand, skydive-replay, skydive-probe
 ```
 
 ## Rules by area

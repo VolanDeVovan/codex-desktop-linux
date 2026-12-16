@@ -325,3 +325,7 @@ move:X,Y` shares a monitor through the portal, moves the pointer to a point
 of that monitor (in its logical coordinates, as `check` takes them) and
 saves the picture the model would get: the pointer is in it where it was
 moved, and the drawings of `ui-demo` are where they were drawn.
+
+`skydive-linux/dev/replay/run.sh STAND` plays recorded server scenarios
+against the real session on these stands (and on niri in a VM) and judges
+the outcome: see [its README](../../skydive-linux/dev/replay/README.md).

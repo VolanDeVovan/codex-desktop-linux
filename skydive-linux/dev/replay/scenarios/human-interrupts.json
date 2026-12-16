@@ -1,0 +1,38 @@
+{
+ "name": "human-interrupts",
+ "about": "Written by hand, in the recorded protocol. The user's hand comes while the model works through a batch: exactly one command is cut interrupted/user_input, the rest of the batch is skipped/stale_context, and the next batch, planned after the hand and arriving while the user still has control, waits and runs once control comes back. Then the hand comes during a review: the countdown freezes, the user presses Continue now, the hands glide back to what the review shows, and the approved click lands there. Needs SKYDIVE_REPLAY_HUMAN (run.sh sets the stand's test hand).",
+ "source": "hand-written",
+ "picture": [1024, 640],
+ "pace": "deliberate",
+ "steps": [
+  {"after": [], "delay_ms": 0, "server": {"type": "computer.commands", "batch_seq": 1, "updates": [
+   {"op": "ready", "command_id": "c1", "capture_age_ms": 300, "command": {"type": "computer.move", "x": {"absolute": 200}, "y": {"absolute": 200}}},
+   {"op": "ready", "command_id": "c2", "capture_age_ms": 300, "command": {"type": "computer.click", "button": "left"}}]}},
+  {"after": ["c2"], "delay_ms": 400, "server": {"type": "computer.commands", "batch_seq": 2, "updates": [
+   {"op": "ready", "command_id": "c3", "capture_age_ms": 300, "command": {"type": "computer.move", "x": {"absolute": 800}, "y": {"absolute": 150}}},
+   {"op": "ready", "command_id": "c4", "capture_age_ms": 300, "command": {"type": "computer.sleep", "ms": 900}},
+   {"op": "ready", "command_id": "c5", "capture_age_ms": 300, "command": {"type": "computer.move", "x": {"absolute": 150}, "y": {"absolute": 500}}},
+   {"op": "ready", "command_id": "c6", "capture_age_ms": 300, "command": {"type": "computer.sleep", "ms": 900}},
+   {"op": "ready", "command_id": "c7", "capture_age_ms": 300, "command": {"type": "computer.move", "x": {"absolute": 850}, "y": {"absolute": 550}}},
+   {"op": "ready", "command_id": "c8", "capture_age_ms": 300, "command": {"type": "computer.click", "button": "left"}},
+   {"op": "ready", "command_id": "c9", "capture_age_ms": 300, "command": {"type": "computer.text", "text": "planned before the hand"}}]}},
+  {"started": ["c4"], "delay_ms": 150, "human": {"verb": "click", "at": [500, 300]}},
+  {"after": ["c9"], "delay_ms": 500, "server": {"type": "computer.commands", "batch_seq": 3, "updates": [
+   {"op": "ready", "command_id": "c10", "capture_age_ms": 100, "command": {"type": "computer.move", "x": {"absolute": 512}, "y": {"absolute": 320}}},
+   {"op": "ready", "command_id": "c11", "capture_age_ms": 100, "command": {"type": "computer.click", "button": "left"}},
+   {"op": "ready", "command_id": "c12", "capture_age_ms": 100, "command": {"type": "computer.text", "text": "after the hand"}}]}},
+  {"after": ["c12"], "delay_ms": 600, "server": {"type": "computer.commands", "batch_seq": 4, "updates": [
+   {"op": "ready", "command_id": "c13", "capture_age_ms": 200, "command": {"type": "computer.confirm", "at": [700, 400], "ms": 8000, "action": "the action"}}]}},
+  {"started": ["c13"], "delay_ms": 1200, "human": {"verb": "move", "at": [300, 500]}},
+  {"started": ["c13"], "delay_ms": 3500, "user": "continue"},
+  {"after": ["c13"], "delay_ms": 300, "server": {"type": "computer.commands", "batch_seq": 5, "updates": [
+   {"op": "ready", "command_id": "c14", "capture_age_ms": 100, "command": {"type": "computer.click", "button": "left"}},
+   {"op": "ready", "command_id": "c15", "capture_age_ms": 100, "command": {"type": "computer.text", "text": "after the review"}}]}}
+ ],
+ "takeover": {
+  "cut": ["c3", "c4", "c5", "c6", "c7", "c8", "c9"],
+  "held": ["c10", "c11", "c12"]
+ },
+ "frozen": ["c13"],
+ "expect": {}
+}

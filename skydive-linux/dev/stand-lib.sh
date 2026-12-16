@@ -2,6 +2,9 @@
 # Shared by the stand scripts (sourced). A stand script sets `here` and
 # `state`, defines `start` (prints the env file) and optionally `shot FILE`,
 # and ends with `stand_main "$@"`.
+#
+# SKYDIVE_STAND_APPS=0 at start leaves the sample applications (a text
+# editor, a calculator) out: an empty desktop for the replay harness.
 
 pkg() { nix build --no-link --print-out-paths "nixpkgs#$1" | grep -v -- '-man$' | head -1; }
 

@@ -72,9 +72,11 @@ $portal/libexec/xdg-permission-store --replace >"$state/permission-store.log" 2>
 $wlr_portal/libexec/xdg-desktop-portal-wlr -r -c "$state/xdpw.conf" -l INFO >"$state/portal-wlr.log" 2>&1 &
 sleep 1
 $portal/libexec/xdg-desktop-portal --replace >"$state/portal.log" 2>&1 &
-$editor/bin/gnome-text-editor --ignore-session --standalone >"$state/editor.log" 2>&1 &
-sleep 1
-$calculator/bin/gnome-calculator >"$state/calculator.log" 2>&1 &
+if [ "${SKYDIVE_STAND_APPS:-1}" = 1 ]; then
+  $editor/bin/gnome-text-editor --ignore-session --standalone >"$state/editor.log" 2>&1 &
+  sleep 1
+  $calculator/bin/gnome-calculator >"$state/calculator.log" 2>&1 &
+fi
 cat >"$state/env" <<ENV
 export DBUS_SESSION_BUS_ADDRESS='\$DBUS_SESSION_BUS_ADDRESS'
 export WAYLAND_DISPLAY=\$WAYLAND_DISPLAY

@@ -1,0 +1,1755 @@
+{
+ "name": "launcher-moves",
+ "about": "A task on niri (4K at 1.5): the model opens a launcher with win+d, moves and clicks, types, drags with relative moves, inspects. Recorded while every move was cut interrupted/user_input within 0-5 ms (the stream's start position was not on the hands' trail): on a busy screen with a lagging cursor feed this replay fails the same way on the code before the fix.",
+ "source": "a recorded session, scrubbed by dev/replay/scrub.py",
+ "picture": [
+  1152,
+  648
+ ],
+ "capture_clock": "telemetry",
+ "steps": [
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 1,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c1",
+      "command": {
+       "type": "computer.hold",
+       "key": "win"
+      },
+      "capture_age_ms": 2799
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c1"
+   ],
+   "delay_ms": 35,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 2,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c2",
+      "command": {
+       "type": "computer.press",
+       "character": "d"
+      },
+      "capture_age_ms": 2834
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c2"
+   ],
+   "delay_ms": 11,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 3,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c3",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 2845
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c3"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 4,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c4",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 2969
+     },
+     {
+      "op": "ready",
+      "command_id": "c5",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 2969
+     },
+     {
+      "op": "ready",
+      "command_id": "c6",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 2969
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c4",
+    "c5",
+    "c6"
+   ],
+   "delay_ms": 1033,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 5,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c7",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 1016
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 6,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c8",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 1016
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c7",
+    "c8"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 7,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c9",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 832
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 10,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 8,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c10",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 842
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c9",
+    "c10"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 9,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c11",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 1093
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c11"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 10,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c12",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 1002
+     },
+     {
+      "op": "ready",
+      "command_id": "c13",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 1002
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c12",
+    "c13"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 11,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c14",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 4757
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c14"
+   ],
+   "delay_ms": 33,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 12,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c15",
+      "command": {
+       "type": "computer.hold",
+       "key": "win"
+      },
+      "capture_age_ms": 4790
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c15"
+   ],
+   "delay_ms": 9,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 13,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c16",
+      "command": {
+       "type": "computer.press",
+       "key": "enter"
+      },
+      "capture_age_ms": 4799
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c16"
+   ],
+   "delay_ms": 4,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 14,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c17",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 4803
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c17"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 15,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c18",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "relative": -500
+       },
+       "y": {
+        "relative": -500
+       }
+      },
+      "capture_age_ms": 4141
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c18"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 16,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c19",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 799
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c19"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 17,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c20",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 8
+       }
+      },
+      "capture_age_ms": 1021
+     },
+     {
+      "op": "ready",
+      "command_id": "c21",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 1021
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c20",
+    "c21"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 18,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c22",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1509
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c22"
+   ],
+   "delay_ms": 26,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 19,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c23",
+      "command": {
+       "type": "computer.text",
+       "text": "the "
+      },
+      "capture_age_ms": 1535
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c23"
+   ],
+   "delay_ms": 673,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 20,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c24",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 580
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c24"
+   ],
+   "delay_ms": 25,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 21,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c25",
+      "command": {
+       "type": "computer.press",
+       "character": "a"
+      },
+      "capture_age_ms": 605
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 22,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c26",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 605
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 23,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c27",
+      "command": {
+       "type": "computer.text",
+       "text": "the q"
+      },
+      "capture_age_ms": 605
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c25",
+    "c26",
+    "c27"
+   ],
+   "delay_ms": 1296,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 24,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c28",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 1045
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c28"
+   ],
+   "delay_ms": 27,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 25,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c29",
+      "command": {
+       "type": "computer.press",
+       "character": "a"
+      },
+      "capture_age_ms": 1072
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 26,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c30",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1072
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c29"
+   ],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 27,
+    "updates": [
+     {
+      "op": "begin",
+      "command_id": "c31",
+      "command_type": "computer.text",
+      "capture_age_ms": 1072
+     },
+     {
+      "op": "delta",
+      "command_id": "c31",
+      "field": "text",
+      "append": "the q"
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c30"
+   ],
+   "delay_ms": 31,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 28,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c31",
+      "command": {
+       "type": "computer.text",
+       "text": "the q"
+      },
+      "capture_age_ms": 1103
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c31"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 29,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c32",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 1052
+     },
+     {
+      "op": "ready",
+      "command_id": "c33",
+      "command": {
+       "type": "computer.press",
+       "character": "a"
+      },
+      "capture_age_ms": 1052
+     },
+     {
+      "op": "ready",
+      "command_id": "c34",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1052
+     },
+     {
+      "op": "ready",
+      "command_id": "c35",
+      "command": {
+       "type": "computer.text",
+       "text": "the quick"
+      },
+      "capture_age_ms": 1052
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c32",
+    "c33",
+    "c34",
+    "c35"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 30,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c36",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 903
+     },
+     {
+      "op": "ready",
+      "command_id": "c37",
+      "command": {
+       "type": "computer.press",
+       "character": "a"
+      },
+      "capture_age_ms": 903
+     },
+     {
+      "op": "ready",
+      "command_id": "c38",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 903
+     },
+     {
+      "op": "ready",
+      "command_id": "c39",
+      "command": {
+       "type": "computer.text",
+       "text": "the quick "
+      },
+      "capture_age_ms": 903
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c36",
+    "c37",
+    "c38",
+    "c39"
+   ],
+   "delay_ms": 741,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 31,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c40",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 584
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c40"
+   ],
+   "delay_ms": 32,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 32,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c41",
+      "command": {
+       "type": "computer.press",
+       "key": "enter"
+      },
+      "capture_age_ms": 616
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c41"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 33,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c42",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 1687
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c42"
+   ],
+   "delay_ms": 24,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 34,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c43",
+      "command": {
+       "type": "computer.press",
+       "character": "n"
+      },
+      "capture_age_ms": 1711
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c43"
+   ],
+   "delay_ms": 10,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 35,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c44",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1721
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c44"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 36,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c45",
+      "command": {
+       "type": "computer.inspect"
+      },
+      "capture_age_ms": 1262
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c45"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 37,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c46",
+      "command": {
+       "type": "computer.text",
+       "text": "the qu"
+      },
+      "capture_age_ms": 605
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 10,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 38,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c47",
+      "command": {
+       "type": "computer.press",
+       "key": "enter"
+      },
+      "capture_age_ms": 615
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c46",
+    "c47"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 39,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c48",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 730
+       },
+       "y": {
+        "absolute": 220
+       }
+      },
+      "capture_age_ms": 1404
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c48"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 40,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c49",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3600
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c49"
+   ],
+   "delay_ms": 13,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 41,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c50",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 3613
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c50"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 42,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c51",
+      "command": {
+       "type": "computer.press",
+       "character": "t"
+      },
+      "capture_age_ms": 4239
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c51"
+   ],
+   "delay_ms": 790,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 43,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c52",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 705
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c52"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 44,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c53",
+      "command": {
+       "type": "computer.text",
+       "text": "the qui"
+      },
+      "capture_age_ms": 2243
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c53"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 45,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c54",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 3428
+     },
+     {
+      "op": "ready",
+      "command_id": "c55",
+      "command": {
+       "type": "computer.press",
+       "character": "a"
+      },
+      "capture_age_ms": 3428
+     },
+     {
+      "op": "ready",
+      "command_id": "c56",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3428
+     },
+     {
+      "op": "ready",
+      "command_id": "c57",
+      "command": {
+       "type": "computer.press",
+       "key": "backspace"
+      },
+      "capture_age_ms": 3428
+     },
+     {
+      "op": "ready",
+      "command_id": "c58",
+      "command": {
+       "type": "computer.press",
+       "key": "escape"
+      },
+      "capture_age_ms": 3428
+     },
+     {
+      "op": "ready",
+      "command_id": "c59",
+      "command": {
+       "type": "computer.press",
+       "character": "b"
+      },
+      "capture_age_ms": 3428
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c54",
+    "c55",
+    "c56",
+    "c57",
+    "c58",
+    "c59"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 46,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c60",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 5242
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 1,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 47,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c61",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "relative": 60
+       },
+       "y": {
+        "relative": -20
+       }
+      },
+      "capture_age_ms": 5243
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c60",
+    "c61"
+   ],
+   "delay_ms": 55,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 48,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c62",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "relative": 60
+       },
+       "y": {
+        "relative": 0
+       }
+      },
+      "capture_age_ms": 5302
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c62"
+   ],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 49,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c63",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "relative": 40
+       },
+       "y": {
+        "relative": 40
+       }
+      },
+      "capture_age_ms": 5302
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c63"
+   ],
+   "delay_ms": 29,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 50,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c64",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "relative": 20
+       },
+       "y": {
+        "relative": 60
+       }
+      },
+      "capture_age_ms": 5331
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c64"
+   ],
+   "delay_ms": 32,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 51,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c65",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "relative": -10
+       },
+       "y": {
+        "relative": 70
+       }
+      },
+      "capture_age_ms": 5363
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c65"
+   ],
+   "delay_ms": 13,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 52,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c66",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5376
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c66"
+   ],
+   "delay_ms": 300,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 53,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c67",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 429
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c67"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 54,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c68",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5329
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 55,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c69",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 5329
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c68",
+    "c69"
+   ],
+   "delay_ms": 32,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 56,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c70",
+      "command": {
+       "type": "computer.press",
+       "character": "z"
+      },
+      "capture_age_ms": 5361
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c70"
+   ],
+   "delay_ms": 11,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 57,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c71",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5372
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c71"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 58,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c72",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 5897
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c72"
+   ],
+   "delay_ms": 26,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 59,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c73",
+      "command": {
+       "type": "computer.press",
+       "character": "z"
+      },
+      "capture_age_ms": 5924
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 60,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c74",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5924
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c73",
+    "c74"
+   ],
+   "delay_ms": 27,
+   "server": {
+    "type": "computer.safety.started",
+    "check_id": "check1"
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 978,
+   "server": {
+    "type": "computer.safety.finished",
+    "check_id": "check1",
+    "outcome": "allowed"
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 7,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 61,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c75",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 6936
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c75"
+   ],
+   "delay_ms": 35,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 62,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c76",
+      "command": {
+       "type": "computer.press",
+       "character": "v"
+      },
+      "capture_age_ms": 6971
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c76"
+   ],
+   "delay_ms": 6,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 63,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c77",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 6977
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c77"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 64,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c78",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 1018
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c78"
+   ],
+   "delay_ms": 34,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 65,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c79",
+      "command": {
+       "type": "computer.press",
+       "character": "z"
+      },
+      "capture_age_ms": 1052
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c79"
+   ],
+   "delay_ms": 9,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 66,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c80",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1062
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c80"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 67,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c81",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 1636
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 68,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c82",
+      "command": {
+       "type": "computer.hold",
+       "key": "shift"
+      },
+      "capture_age_ms": 1636
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c81",
+    "c82"
+   ],
+   "delay_ms": 34,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 69,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c83",
+      "command": {
+       "type": "computer.press",
+       "character": "n"
+      },
+      "capture_age_ms": 1670
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c83"
+   ],
+   "delay_ms": 10,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 70,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c84",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1680
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c84"
+   ],
+   "delay_ms": 450,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 71,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c85",
+      "command": {
+       "type": "computer.press",
+       "key": "enter"
+      },
+      "capture_age_ms": 397
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c85"
+   ],
+   "delay_ms": 643,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 72,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c86",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 750
+       },
+       "y": {
+        "absolute": 200
+       }
+      },
+      "capture_age_ms": 589
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c86"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 73,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c87",
+      "command": {
+       "type": "computer.hangup"
+      },
+      "capture_age_ms": 2502
+     }
+    ]
+   }
+  }
+ ],
+ "expect": {}
+}

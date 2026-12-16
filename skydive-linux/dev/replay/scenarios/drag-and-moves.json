@@ -1,0 +1,4400 @@
+{
+ "name": "drag-and-moves",
+ "about": "A drawing task: many absolute moves, drags held across relative moves, releases, sleeps and keys.",
+ "source": "a recorded session, scrubbed by dev/replay/scrub.py",
+ "picture": [
+  1024,
+  576
+ ],
+ "capture_clock": "estimated",
+ "steps": [
+  {
+   "after": [],
+   "delay_ms": 0,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 1,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c1",
+      "command": {
+       "type": "computer.hold",
+       "key": "win"
+      },
+      "capture_age_ms": 880
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c1"
+   ],
+   "delay_ms": 42,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 2,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c2",
+      "command": {
+       "type": "computer.press",
+       "character": "d"
+      },
+      "capture_age_ms": 922
+     },
+     {
+      "op": "ready",
+      "command_id": "c3",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 922
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c2",
+    "c3"
+   ],
+   "delay_ms": 508,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 3,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c4",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 8
+       },
+       "y": {
+        "absolute": 9
+       }
+      },
+      "capture_age_ms": 493
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 54,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 4,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c5",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 547
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c4",
+    "c5"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 5,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c6",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 31
+       },
+       "y": {
+        "absolute": 9
+       }
+      },
+      "capture_age_ms": 2234
+     },
+     {
+      "op": "ready",
+      "command_id": "c7",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 2234
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c6",
+    "c7"
+   ],
+   "delay_ms": 916,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 6,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c8",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 92
+       },
+       "y": {
+        "absolute": 33
+       }
+      },
+      "capture_age_ms": 337
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c8"
+   ],
+   "delay_ms": 21,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 7,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c9",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 388
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c9"
+   ],
+   "delay_ms": 483,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 8,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c10",
+      "command": {
+       "type": "computer.text",
+       "text": "the quick "
+      },
+      "capture_age_ms": 303
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c10"
+   ],
+   "delay_ms": 597,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 9,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c11",
+      "command": {
+       "type": "computer.press",
+       "key": "enter"
+      },
+      "capture_age_ms": 300
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c11"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 10,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c12",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 398
+       },
+       "y": {
+        "absolute": 62
+       }
+      },
+      "capture_age_ms": 1854
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c12"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 11,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c13",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 298
+       },
+       "y": {
+        "absolute": 63
+       }
+      },
+      "capture_age_ms": 639
+     },
+     {
+      "op": "ready",
+      "command_id": "c14",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 639
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c14",
+    "c13"
+   ],
+   "delay_ms": 742,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 12,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c15",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 298
+       },
+       "y": {
+        "absolute": 63
+       }
+      },
+      "capture_age_ms": 398
+     },
+     {
+      "op": "ready",
+      "command_id": "c16",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 398
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c15",
+    "c16"
+   ],
+   "delay_ms": 1104,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 13,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c17",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 619
+       },
+       "y": {
+        "absolute": 412
+       }
+      },
+      "capture_age_ms": 599
+     },
+     {
+      "op": "ready",
+      "command_id": "c18",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 599
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c17",
+    "c18"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 14,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c19",
+      "command": {
+       "type": "computer.press",
+       "character": "b"
+      },
+      "capture_age_ms": 1959
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c19"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 15,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c20",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 299
+       },
+       "y": {
+        "absolute": 345
+       }
+      },
+      "capture_age_ms": 2264
+     },
+     {
+      "op": "ready",
+      "command_id": "c21",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 2264
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 75,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 16,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c22",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 313
+       },
+       "y": {
+        "absolute": 330
+       }
+      },
+      "capture_age_ms": 2339
+     },
+     {
+      "op": "ready",
+      "command_id": "c23",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 327
+       },
+       "y": {
+        "absolute": 315
+       }
+      },
+      "capture_age_ms": 2339
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 67,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 17,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c24",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 344
+       },
+       "y": {
+        "absolute": 298
+       }
+      },
+      "capture_age_ms": 2406
+     },
+     {
+      "op": "ready",
+      "command_id": "c25",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 358
+       },
+       "y": {
+        "absolute": 281
+       }
+      },
+      "capture_age_ms": 2406
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 34,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 18,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c26",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 369
+       },
+       "y": {
+        "absolute": 271
+       }
+      },
+      "capture_age_ms": 2440
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c20",
+    "c21",
+    "c22",
+    "c23",
+    "c24"
+   ],
+   "delay_ms": 4,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 19,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c27",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 381
+       },
+       "y": {
+        "absolute": 291
+       }
+      },
+      "capture_age_ms": 2478
+     },
+     {
+      "op": "ready",
+      "command_id": "c28",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 393
+       },
+       "y": {
+        "absolute": 310
+       }
+      },
+      "capture_age_ms": 2478
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c25",
+    "c26",
+    "c27",
+    "c28"
+   ],
+   "delay_ms": 58,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 20,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c29",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 406
+       },
+       "y": {
+        "absolute": 327
+       }
+      },
+      "capture_age_ms": 2563
+     },
+     {
+      "op": "ready",
+      "command_id": "c30",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 2563
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c29",
+    "c30"
+   ],
+   "delay_ms": 1324,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 21,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c31",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 404
+       },
+       "y": {
+        "absolute": 327
+       }
+      },
+      "capture_age_ms": 1096
+     },
+     {
+      "op": "ready",
+      "command_id": "c32",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 1096
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c31",
+    "c32"
+   ],
+   "delay_ms": 139,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 22,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c33",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 415
+       },
+       "y": {
+        "absolute": 312
+       }
+      },
+      "capture_age_ms": 1235
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c33"
+   ],
+   "delay_ms": 47,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 23,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c34",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 427
+       },
+       "y": {
+        "absolute": 297
+       }
+      },
+      "capture_age_ms": 1292
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c34"
+   ],
+   "delay_ms": 37,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 24,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c35",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 438
+       },
+       "y": {
+        "absolute": 282
+       }
+      },
+      "capture_age_ms": 1339
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c35"
+   ],
+   "delay_ms": 36,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 25,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c36",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 450
+       },
+       "y": {
+        "absolute": 266
+       }
+      },
+      "capture_age_ms": 1385
+     },
+     {
+      "op": "ready",
+      "command_id": "c37",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 461
+       },
+       "y": {
+        "absolute": 251
+       }
+      },
+      "capture_age_ms": 1385
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c36",
+    "c37"
+   ],
+   "delay_ms": 72,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 26,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c38",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 472
+       },
+       "y": {
+        "absolute": 264
+       }
+      },
+      "capture_age_ms": 1478
+     },
+     {
+      "op": "ready",
+      "command_id": "c39",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 486
+       },
+       "y": {
+        "absolute": 281
+       }
+      },
+      "capture_age_ms": 1478
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c38",
+    "c39"
+   ],
+   "delay_ms": 31,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 27,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c40",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 500
+       },
+       "y": {
+        "absolute": 299
+       }
+      },
+      "capture_age_ms": 1519
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c40"
+   ],
+   "delay_ms": 135,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 28,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c41",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 515
+       },
+       "y": {
+        "absolute": 318
+       }
+      },
+      "capture_age_ms": 1664
+     },
+     {
+      "op": "ready",
+      "command_id": "c42",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 530
+       },
+       "y": {
+        "absolute": 337
+       }
+      },
+      "capture_age_ms": 1664
+     },
+     {
+      "op": "ready",
+      "command_id": "c43",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1664
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c41",
+    "c42",
+    "c43"
+   ],
+   "delay_ms": 118,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 29,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c44",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 529
+       },
+       "y": {
+        "absolute": 337
+       }
+      },
+      "capture_age_ms": 1802
+     },
+     {
+      "op": "ready",
+      "command_id": "c45",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 1802
+     },
+     {
+      "op": "ready",
+      "command_id": "c46",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 543
+       },
+       "y": {
+        "absolute": 323
+       }
+      },
+      "capture_age_ms": 1802
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c44",
+    "c45",
+    "c46"
+   ],
+   "delay_ms": 71,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 30,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c47",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 556
+       },
+       "y": {
+        "absolute": 310
+       }
+      },
+      "capture_age_ms": 1883
+     },
+     {
+      "op": "ready",
+      "command_id": "c48",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 569
+       },
+       "y": {
+        "absolute": 296
+       }
+      },
+      "capture_age_ms": 1883
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c47",
+    "c48"
+   ],
+   "delay_ms": 113,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 31,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c49",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 577
+       },
+       "y": {
+        "absolute": 290
+       }
+      },
+      "capture_age_ms": 2016
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c49"
+   ],
+   "delay_ms": 40,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 32,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c50",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 587
+       },
+       "y": {
+        "absolute": 304
+       }
+      },
+      "capture_age_ms": 2056
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c50"
+   ],
+   "delay_ms": 83,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 33,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c51",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 598
+       },
+       "y": {
+        "absolute": 319
+       }
+      },
+      "capture_age_ms": 2140
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c51"
+   ],
+   "delay_ms": 50,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 34,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c52",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 610
+       },
+       "y": {
+        "absolute": 335
+       }
+      },
+      "capture_age_ms": 2200
+     },
+     {
+      "op": "ready",
+      "command_id": "c53",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 2200
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c52",
+    "c53"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 35,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c54",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 441
+       },
+       "y": {
+        "absolute": 279
+       }
+      },
+      "capture_age_ms": 4841
+     },
+     {
+      "op": "ready",
+      "command_id": "c55",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 4841
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c54",
+    "c55"
+   ],
+   "delay_ms": 1,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 36,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c56",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 448
+       },
+       "y": {
+        "absolute": 284
+       }
+      },
+      "capture_age_ms": 4932
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c56"
+   ],
+   "delay_ms": 52,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 37,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c57",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 455
+       },
+       "y": {
+        "absolute": 277
+       }
+      },
+      "capture_age_ms": 4984
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c57"
+   ],
+   "delay_ms": 51,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 38,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c58",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 461
+       },
+       "y": {
+        "absolute": 284
+       }
+      },
+      "capture_age_ms": 5035
+     },
+     {
+      "op": "ready",
+      "command_id": "c59",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 468
+       },
+       "y": {
+        "absolute": 277
+       }
+      },
+      "capture_age_ms": 5035
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c58",
+    "c59"
+   ],
+   "delay_ms": 94,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 39,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c60",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 475
+       },
+       "y": {
+        "absolute": 284
+       }
+      },
+      "capture_age_ms": 5129
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c60"
+   ],
+   "delay_ms": 153,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 40,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c61",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 480
+       },
+       "y": {
+        "absolute": 275
+       }
+      },
+      "capture_age_ms": 5282
+     },
+     {
+      "op": "ready",
+      "command_id": "c62",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5282
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c61",
+    "c62"
+   ],
+   "delay_ms": 103,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 41,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c63",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 345
+       },
+       "y": {
+        "absolute": 298
+       }
+      },
+      "capture_age_ms": 5386
+     },
+     {
+      "op": "ready",
+      "command_id": "c64",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 5386
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 47,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 42,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c65",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 351
+       },
+       "y": {
+        "absolute": 303
+       }
+      },
+      "capture_age_ms": 5433
+     },
+     {
+      "op": "ready",
+      "command_id": "c66",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 358
+       },
+       "y": {
+        "absolute": 297
+       }
+      },
+      "capture_age_ms": 5433
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c63",
+    "c64",
+    "c65",
+    "c66"
+   ],
+   "delay_ms": 66,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 43,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c67",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 364
+       },
+       "y": {
+        "absolute": 303
+       }
+      },
+      "capture_age_ms": 5522
+     },
+     {
+      "op": "ready",
+      "command_id": "c68",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 371
+       },
+       "y": {
+        "absolute": 297
+       }
+      },
+      "capture_age_ms": 5522
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c67",
+    "c68"
+   ],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 44,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c69",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 377
+       },
+       "y": {
+        "absolute": 296
+       }
+      },
+      "capture_age_ms": 5565
+     },
+     {
+      "op": "ready",
+      "command_id": "c70",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5565
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c69",
+    "c70"
+   ],
+   "delay_ms": 80,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 45,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c71",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 559
+       },
+       "y": {
+        "absolute": 308
+       }
+      },
+      "capture_age_ms": 5645
+     },
+     {
+      "op": "ready",
+      "command_id": "c72",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 5645
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 36,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 46,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c73",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 564
+       },
+       "y": {
+        "absolute": 312
+       }
+      },
+      "capture_age_ms": 5681
+     },
+     {
+      "op": "ready",
+      "command_id": "c74",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 571
+       },
+       "y": {
+        "absolute": 305
+       }
+      },
+      "capture_age_ms": 5681
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c71",
+    "c72",
+    "c73",
+    "c74"
+   ],
+   "delay_ms": 10,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 47,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c75",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 577
+       },
+       "y": {
+        "absolute": 311
+       }
+      },
+      "capture_age_ms": 5755
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c75"
+   ],
+   "delay_ms": 76,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 48,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c76",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 583
+       },
+       "y": {
+        "absolute": 302
+       }
+      },
+      "capture_age_ms": 5831
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c76"
+   ],
+   "delay_ms": 44,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 49,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c77",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 5875
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c77"
+   ],
+   "delay_ms": 71,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 50,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c78",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 298
+       },
+       "y": {
+        "absolute": 356
+       }
+      },
+      "capture_age_ms": 5946
+     },
+     {
+      "op": "ready",
+      "command_id": "c79",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 5946
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 20,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 51,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c80",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 324
+       },
+       "y": {
+        "absolute": 353
+       }
+      },
+      "capture_age_ms": 5966
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 52,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c81",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 349
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 6009
+     },
+     {
+      "op": "ready",
+      "command_id": "c82",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 375
+       },
+       "y": {
+        "absolute": 354
+       }
+      },
+      "capture_age_ms": 6009
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c78",
+    "c79"
+   ],
+   "delay_ms": 2,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 53,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c83",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 401
+       },
+       "y": {
+        "absolute": 358
+       }
+      },
+      "capture_age_ms": 6108
+     },
+     {
+      "op": "ready",
+      "command_id": "c84",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 426
+       },
+       "y": {
+        "absolute": 356
+       }
+      },
+      "capture_age_ms": 6108
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c80",
+    "c81",
+    "c82",
+    "c83",
+    "c84"
+   ],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 54,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c85",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 454
+       },
+       "y": {
+        "absolute": 357
+       }
+      },
+      "capture_age_ms": 6199
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c85"
+   ],
+   "delay_ms": 25,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 55,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c86",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 483
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 6234
+     },
+     {
+      "op": "ready",
+      "command_id": "c87",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 510
+       },
+       "y": {
+        "absolute": 357
+       }
+      },
+      "capture_age_ms": 6234
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c86",
+    "c87"
+   ],
+   "delay_ms": 23,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 56,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c88",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 540
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 6277
+     },
+     {
+      "op": "ready",
+      "command_id": "c89",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 567
+       },
+       "y": {
+        "absolute": 357
+       }
+      },
+      "capture_age_ms": 6277
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c88",
+    "c89"
+   ],
+   "delay_ms": 61,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 57,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c90",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 590
+       },
+       "y": {
+        "absolute": 354
+       }
+      },
+      "capture_age_ms": 6359
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c90"
+   ],
+   "delay_ms": 89,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 58,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c91",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 611
+       },
+       "y": {
+        "absolute": 356
+       }
+      },
+      "capture_age_ms": 6458
+     },
+     {
+      "op": "ready",
+      "command_id": "c92",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 6458
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c91",
+    "c92"
+   ],
+   "delay_ms": 1058,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 59,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c93",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 263
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 784
+     },
+     {
+      "op": "ready",
+      "command_id": "c94",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 784
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c93",
+    "c94"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 60,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c95",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 672
+       },
+       "y": {
+        "absolute": 108
+       }
+      },
+      "capture_age_ms": 1457
+     },
+     {
+      "op": "ready",
+      "command_id": "c96",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 1457
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c95",
+    "c96"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 61,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c97",
+      "command": {
+       "type": "computer.press",
+       "key": "escape"
+      },
+      "capture_age_ms": 3034
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c97"
+   ],
+   "delay_ms": 50,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 62,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c98",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 390
+       },
+       "y": {
+        "absolute": 364
+       }
+      },
+      "capture_age_ms": 3084
+     },
+     {
+      "op": "ready",
+      "command_id": "c99",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3084
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 44,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 63,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c100",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 395
+       },
+       "y": {
+        "absolute": 365
+       }
+      },
+      "capture_age_ms": 3128
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 116,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 64,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c101",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 398
+       },
+       "y": {
+        "absolute": 369
+       }
+      },
+      "capture_age_ms": 3244
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c98",
+    "c99",
+    "c100",
+    "c101"
+   ],
+   "delay_ms": 44,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 65,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c102",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 397
+       },
+       "y": {
+        "absolute": 374
+       }
+      },
+      "capture_age_ms": 3339
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c102"
+   ],
+   "delay_ms": 50,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 66,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c103",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 393
+       },
+       "y": {
+        "absolute": 377
+       }
+      },
+      "capture_age_ms": 3389
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c103"
+   ],
+   "delay_ms": 89,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 67,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c104",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 388
+       },
+       "y": {
+        "absolute": 376
+       }
+      },
+      "capture_age_ms": 3478
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c104"
+   ],
+   "delay_ms": 98,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 68,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c105",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 385
+       },
+       "y": {
+        "absolute": 372
+       }
+      },
+      "capture_age_ms": 3576
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c105"
+   ],
+   "delay_ms": 39,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 69,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c106",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 386
+       },
+       "y": {
+        "absolute": 367
+       }
+      },
+      "capture_age_ms": 3615
+     },
+     {
+      "op": "ready",
+      "command_id": "c107",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 390
+       },
+       "y": {
+        "absolute": 364
+       }
+      },
+      "capture_age_ms": 3615
+     },
+     {
+      "op": "ready",
+      "command_id": "c108",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3615
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c106",
+    "c107",
+    "c108"
+   ],
+   "delay_ms": 89,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 70,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c109",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 377
+       }
+      },
+      "capture_age_ms": 3704
+     },
+     {
+      "op": "ready",
+      "command_id": "c110",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3704
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c109",
+    "c110"
+   ],
+   "delay_ms": 84,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 71,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c111",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 382
+       }
+      },
+      "capture_age_ms": 3788
+     },
+     {
+      "op": "ready",
+      "command_id": "c112",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 389
+       }
+      },
+      "capture_age_ms": 3788
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c111",
+    "c112"
+   ],
+   "delay_ms": 32,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 72,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c113",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3820
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c113"
+   ],
+   "delay_ms": 48,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 73,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c114",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 383
+       }
+      },
+      "capture_age_ms": 3868
+     },
+     {
+      "op": "ready",
+      "command_id": "c115",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3868
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c114",
+    "c115"
+   ],
+   "delay_ms": 30,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 74,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c116",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 385
+       },
+       "y": {
+        "absolute": 385
+       }
+      },
+      "capture_age_ms": 3898
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c116"
+   ],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 75,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c117",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 380
+       },
+       "y": {
+        "absolute": 381
+       }
+      },
+      "capture_age_ms": 3942
+     },
+     {
+      "op": "ready",
+      "command_id": "c118",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3942
+     },
+     {
+      "op": "ready",
+      "command_id": "c119",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 383
+       }
+      },
+      "capture_age_ms": 3942
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c117",
+    "c118",
+    "c119"
+   ],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 76,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c120",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3985
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c120"
+   ],
+   "delay_ms": 139,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 77,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c121",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 399
+       },
+       "y": {
+        "absolute": 386
+       }
+      },
+      "capture_age_ms": 4124
+     },
+     {
+      "op": "ready",
+      "command_id": "c122",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 404
+       },
+       "y": {
+        "absolute": 381
+       }
+      },
+      "capture_age_ms": 4124
+     },
+     {
+      "op": "ready",
+      "command_id": "c123",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 4124
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c121",
+    "c122",
+    "c123"
+   ],
+   "delay_ms": 11,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 78,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c124",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 389
+       }
+      },
+      "capture_age_ms": 4135
+     },
+     {
+      "op": "ready",
+      "command_id": "c125",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 4135
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c124",
+    "c125"
+   ],
+   "delay_ms": 35,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 79,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c126",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 387
+       },
+       "y": {
+        "absolute": 396
+       }
+      },
+      "capture_age_ms": 4170
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c126"
+   ],
+   "delay_ms": 48,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 80,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c127",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 383
+       },
+       "y": {
+        "absolute": 402
+       }
+      },
+      "capture_age_ms": 4218
+     },
+     {
+      "op": "ready",
+      "command_id": "c128",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 4218
+     },
+     {
+      "op": "ready",
+      "command_id": "c129",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 392
+       },
+       "y": {
+        "absolute": 389
+       }
+      },
+      "capture_age_ms": 4218
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c127",
+    "c128",
+    "c129"
+   ],
+   "delay_ms": 98,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 81,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c130",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 4316
+     },
+     {
+      "op": "ready",
+      "command_id": "c131",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 397
+       },
+       "y": {
+        "absolute": 396
+       }
+      },
+      "capture_age_ms": 4316
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c130",
+    "c131"
+   ],
+   "delay_ms": 44,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 82,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c132",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 402
+       },
+       "y": {
+        "absolute": 402
+       }
+      },
+      "capture_age_ms": 4360
+     },
+     {
+      "op": "ready",
+      "command_id": "c133",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 4360
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c132",
+    "c133"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 83,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c134",
+      "command": {
+       "type": "computer.press",
+       "character": "m"
+      },
+      "capture_age_ms": 3351
+     },
+     {
+      "op": "ready",
+      "command_id": "c135",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 374
+       },
+       "y": {
+        "absolute": 361
+       }
+      },
+      "capture_age_ms": 3351
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c134",
+    "c135"
+   ],
+   "delay_ms": 7,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 84,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c136",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3378
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c136"
+   ],
+   "delay_ms": 47,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 85,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c137",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 410
+       },
+       "y": {
+        "absolute": 405
+       }
+      },
+      "capture_age_ms": 3425
+     },
+     {
+      "op": "ready",
+      "command_id": "c138",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3425
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c137",
+    "c138"
+   ],
+   "delay_ms": 717,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 86,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c139",
+      "command": {
+       "type": "computer.press",
+       "key": "delete"
+      },
+      "capture_age_ms": 377
+     },
+     {
+      "op": "ready",
+      "command_id": "c140",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 377
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c139",
+    "c140"
+   ],
+   "delay_ms": 59,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 87,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c141",
+      "command": {
+       "type": "computer.press",
+       "character": "d"
+      },
+      "capture_age_ms": 437
+     },
+     {
+      "op": "ready",
+      "command_id": "c142",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 437
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c141",
+    "c142"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 88,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c143",
+      "command": {
+       "type": "computer.press",
+       "character": "b"
+      },
+      "capture_age_ms": 1624
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c143"
+   ],
+   "delay_ms": 44,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 89,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c144",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 299
+       },
+       "y": {
+        "absolute": 344
+       }
+      },
+      "capture_age_ms": 1668
+     },
+     {
+      "op": "ready",
+      "command_id": "c145",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 1668
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 41,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 90,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c146",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 299
+       },
+       "y": {
+        "absolute": 350
+       }
+      },
+      "capture_age_ms": 1709
+     },
+     {
+      "op": "ready",
+      "command_id": "c147",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 299
+       },
+       "y": {
+        "absolute": 356
+       }
+      },
+      "capture_age_ms": 1709
+     },
+     {
+      "op": "ready",
+      "command_id": "c148",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1709
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c144",
+    "c145",
+    "c146",
+    "c147",
+    "c148"
+   ],
+   "delay_ms": 106,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 91,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c149",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 608
+       },
+       "y": {
+        "absolute": 334
+       }
+      },
+      "capture_age_ms": 1845
+     },
+     {
+      "op": "ready",
+      "command_id": "c150",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 1845
+     },
+     {
+      "op": "ready",
+      "command_id": "c151",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 609
+       },
+       "y": {
+        "absolute": 345
+       }
+      },
+      "capture_age_ms": 1845
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 57,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 92,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c152",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 611
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 1902
+     },
+     {
+      "op": "ready",
+      "command_id": "c153",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1902
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c149",
+    "c150",
+    "c151",
+    "c152",
+    "c153"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 93,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c154",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 299
+       },
+       "y": {
+        "absolute": 345
+       }
+      },
+      "capture_age_ms": 3212
+     },
+     {
+      "op": "ready",
+      "command_id": "c155",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3212
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 36,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 94,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c156",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 100.0
+      },
+      "capture_age_ms": 3248
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 72,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 95,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c157",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 299
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 3320
+     },
+     {
+      "op": "ready",
+      "command_id": "c158",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 100.0
+      },
+      "capture_age_ms": 3320
+     },
+     {
+      "op": "ready",
+      "command_id": "c159",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3320
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 33,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 96,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c160",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 608
+       },
+       "y": {
+        "absolute": 334
+       }
+      },
+      "capture_age_ms": 3353
+     },
+     {
+      "op": "ready",
+      "command_id": "c161",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 3353
+     },
+     {
+      "op": "ready",
+      "command_id": "c162",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 100.0
+      },
+      "capture_age_ms": 3353
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c154",
+    "c155"
+   ],
+   "delay_ms": 59,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 97,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c163",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 610
+       },
+       "y": {
+        "absolute": 355
+       }
+      },
+      "capture_age_ms": 3441
+     },
+     {
+      "op": "ready",
+      "command_id": "c164",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 100.0
+      },
+      "capture_age_ms": 3441
+     },
+     {
+      "op": "ready",
+      "command_id": "c165",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 3441
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c156",
+    "c157",
+    "c158",
+    "c159",
+    "c160",
+    "c161",
+    "c162",
+    "c163",
+    "c164",
+    "c165"
+   ],
+   "delay_ms": 1027,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 98,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c166",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 670
+       },
+       "y": {
+        "absolute": 108
+       }
+      },
+      "capture_age_ms": 810
+     },
+     {
+      "op": "ready",
+      "command_id": "c167",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 810
+     },
+     {
+      "op": "ready",
+      "command_id": "c168",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 810
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 29,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 99,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c169",
+      "command": {
+       "type": "computer.press",
+       "character": "a"
+      },
+      "capture_age_ms": 839
+     },
+     {
+      "op": "ready",
+      "command_id": "c170",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 839
+     },
+     {
+      "op": "begin",
+      "command_id": "c171",
+      "command_type": "computer.text",
+      "capture_age_ms": 839
+     },
+     {
+      "op": "delta",
+      "command_id": "c171",
+      "field": "text",
+      "append": "th"
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 40,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 100,
+    "updates": [
+     {
+      "op": "delta",
+      "command_id": "c171",
+      "field": "text",
+      "append": "t"
+     },
+     {
+      "op": "delta",
+      "command_id": "c171",
+      "field": "text",
+      "append": "the"
+     },
+     {
+      "op": "ready",
+      "command_id": "c171",
+      "command": {
+       "type": "computer.text",
+       "text": "the qu"
+      },
+      "capture_age_ms": 879
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c166",
+    "c167",
+    "c168",
+    "c169",
+    "c170",
+    "c171"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 101,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c172",
+      "command": {
+       "type": "computer.press",
+       "key": "enter"
+      },
+      "capture_age_ms": 1326
+     },
+     {
+      "op": "ready",
+      "command_id": "c173",
+      "command": {
+       "type": "computer.press",
+       "character": "g"
+      },
+      "capture_age_ms": 1326
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c172",
+    "c173"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 102,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c174",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 265
+       },
+       "y": {
+        "absolute": 224
+       }
+      },
+      "capture_age_ms": 1708
+     },
+     {
+      "op": "ready",
+      "command_id": "c175",
+      "command": {
+       "type": "computer.click",
+       "button": "right"
+      },
+      "capture_age_ms": 1708
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c174",
+    "c175"
+   ],
+   "delay_ms": 881,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 103,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c176",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 313
+       },
+       "y": {
+        "absolute": 239
+       }
+      },
+      "capture_age_ms": 569
+     },
+     {
+      "op": "ready",
+      "command_id": "c177",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 569
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c176",
+    "c177"
+   ],
+   "delay_ms": 718,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 104,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c178",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 450
+       },
+       "y": {
+        "absolute": 326
+       }
+      },
+      "capture_age_ms": 465
+     },
+     {
+      "op": "ready",
+      "command_id": "c179",
+      "command": {
+       "type": "computer.click",
+       "button": "left"
+      },
+      "capture_age_ms": 465
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c178",
+    "c179"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 105,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c180",
+      "command": {
+       "type": "computer.press",
+       "character": "d"
+      },
+      "capture_age_ms": 9315
+     },
+     {
+      "op": "ready",
+      "command_id": "c181",
+      "command": {
+       "type": "computer.press",
+       "character": "b"
+      },
+      "capture_age_ms": 9315
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c180",
+    "c181"
+   ],
+   "delay_ms": 90,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 106,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c182",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 328
+       },
+       "y": {
+        "absolute": 364
+       }
+      },
+      "capture_age_ms": 9405
+     },
+     {
+      "op": "ready",
+      "command_id": "c183",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 9405
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c182",
+    "c183"
+   ],
+   "delay_ms": 108,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 107,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c184",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 332
+       },
+       "y": {
+        "absolute": 365
+       }
+      },
+      "capture_age_ms": 9584
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c184"
+   ],
+   "delay_ms": 94,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 108,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c185",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 335
+       },
+       "y": {
+        "absolute": 368
+       }
+      },
+      "capture_age_ms": 9678
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c185"
+   ],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 109,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c186",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 334
+       },
+       "y": {
+        "absolute": 372
+       }
+      },
+      "capture_age_ms": 9721
+     },
+     {
+      "op": "ready",
+      "command_id": "c187",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 331
+       },
+       "y": {
+        "absolute": 374
+       }
+      },
+      "capture_age_ms": 9721
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c186",
+    "c187"
+   ],
+   "delay_ms": 48,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 110,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c188",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 327
+       },
+       "y": {
+        "absolute": 373
+       }
+      },
+      "capture_age_ms": 9769
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c188"
+   ],
+   "delay_ms": 48,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 111,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c189",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 325
+       },
+       "y": {
+        "absolute": 370
+       }
+      },
+      "capture_age_ms": 9817
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c189"
+   ],
+   "delay_ms": 43,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 112,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c190",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 326
+       },
+       "y": {
+        "absolute": 366
+       }
+      },
+      "capture_age_ms": 9860
+     },
+     {
+      "op": "ready",
+      "command_id": "c191",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 328
+       },
+       "y": {
+        "absolute": 364
+       }
+      },
+      "capture_age_ms": 9860
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c190",
+    "c191"
+   ],
+   "delay_ms": 44,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 113,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c192",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 9904
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c192"
+   ],
+   "delay_ms": 83,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 114,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c193",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 330
+       },
+       "y": {
+        "absolute": 374
+       }
+      },
+      "capture_age_ms": 9988
+     },
+     {
+      "op": "ready",
+      "command_id": "c194",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 9988
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c193",
+    "c194"
+   ],
+   "delay_ms": 102,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 115,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c195",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 80.0
+      },
+      "capture_age_ms": 10090
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 49,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 116,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c196",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 330
+       },
+       "y": {
+        "absolute": 385
+       }
+      },
+      "capture_age_ms": 10139
+     },
+     {
+      "op": "ready",
+      "command_id": "c197",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 80.0
+      },
+      "capture_age_ms": 10139
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c195",
+    "c196"
+   ],
+   "delay_ms": 20,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 117,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c198",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 10190
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 52,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 118,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c199",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 330
+       },
+       "y": {
+        "absolute": 378
+       }
+      },
+      "capture_age_ms": 10242
+     },
+     {
+      "op": "ready",
+      "command_id": "c200",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 10242
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c197",
+    "c198",
+    "c199",
+    "c200"
+   ],
+   "delay_ms": 98,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 119,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c201",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10348
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c201"
+   ],
+   "delay_ms": 36,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 120,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c202",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 322
+       },
+       "y": {
+        "absolute": 383
+       }
+      },
+      "capture_age_ms": 10444
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c202"
+   ],
+   "delay_ms": 47,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 121,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c203",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10491
+     },
+     {
+      "op": "ready",
+      "command_id": "c204",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 10491
+     },
+     {
+      "op": "ready",
+      "command_id": "c205",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 330
+       },
+       "y": {
+        "absolute": 378
+       }
+      },
+      "capture_age_ms": 10491
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 42,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 122,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c206",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 10533
+     },
+     {
+      "op": "ready",
+      "command_id": "c207",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10533
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c203",
+    "c204",
+    "c205",
+    "c206"
+   ],
+   "delay_ms": 24,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 123,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c208",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 337
+       },
+       "y": {
+        "absolute": 382
+       }
+      },
+      "capture_age_ms": 10575
+     },
+     {
+      "op": "ready",
+      "command_id": "c209",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10575
+     },
+     {
+      "op": "ready",
+      "command_id": "c210",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 10575
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c207",
+    "c208"
+   ],
+   "delay_ms": 16,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 124,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c211",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 330
+       },
+       "y": {
+        "absolute": 385
+       }
+      },
+      "capture_age_ms": 10627
+     },
+     {
+      "op": "ready",
+      "command_id": "c212",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 10627
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c209",
+    "c210",
+    "c211",
+    "c212"
+   ],
+   "delay_ms": 36,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 125,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c213",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10707
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 45,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 126,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c214",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 324
+       },
+       "y": {
+        "absolute": 395
+       }
+      },
+      "capture_age_ms": 10752
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c213",
+    "c214"
+   ],
+   "delay_ms": 35,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 127,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c215",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10802
+     },
+     {
+      "op": "ready",
+      "command_id": "c216",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 10802
+     },
+     {
+      "op": "ready",
+      "command_id": "c217",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 330
+       },
+       "y": {
+        "absolute": 385
+       }
+      },
+      "capture_age_ms": 10802
+     }
+    ]
+   }
+  },
+  {
+   "after": [],
+   "delay_ms": 40,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 128,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c218",
+      "command": {
+       "type": "computer.drag",
+       "button": "left"
+      },
+      "capture_age_ms": 10842
+     },
+     {
+      "op": "ready",
+      "command_id": "c219",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10842
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c215",
+    "c216",
+    "c217",
+    "c218"
+   ],
+   "delay_ms": 38,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 129,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c220",
+      "command": {
+       "type": "computer.move",
+       "x": {
+        "absolute": 336
+       },
+       "y": {
+        "absolute": 395
+       }
+      },
+      "capture_age_ms": 10900
+     },
+     {
+      "op": "ready",
+      "command_id": "c221",
+      "command": {
+       "type": "computer.sleep",
+       "ms": 60.0
+      },
+      "capture_age_ms": 10900
+     },
+     {
+      "op": "ready",
+      "command_id": "c222",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 10900
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c219",
+    "c220",
+    "c221",
+    "c222"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 130,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c223",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 545
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c223"
+   ],
+   "delay_ms": 83,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 131,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c224",
+      "command": {
+       "type": "computer.press",
+       "character": "z"
+      },
+      "capture_age_ms": 628
+     },
+     {
+      "op": "ready",
+      "command_id": "c225",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 628
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c224",
+    "c225"
+   ],
+   "delay_ms": 1429,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 132,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c226",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 1190
+     },
+     {
+      "op": "ready",
+      "command_id": "c227",
+      "command": {
+       "type": "computer.press",
+       "character": "z"
+      },
+      "capture_age_ms": 1190
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c226",
+    "c227"
+   ],
+   "delay_ms": 154,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 133,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c228",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 1344
+     }
+    ]
+   }
+  },
+  {
+   "after": [
+    "c228"
+   ],
+   "delay_ms": 1500,
+   "server": {
+    "type": "computer.commands",
+    "batch_seq": 134,
+    "updates": [
+     {
+      "op": "ready",
+      "command_id": "c229",
+      "command": {
+       "type": "computer.hold",
+       "key": "ctrl"
+      },
+      "capture_age_ms": 2666
+     },
+     {
+      "op": "ready",
+      "command_id": "c230",
+      "command": {
+       "type": "computer.press",
+       "character": "z"
+      },
+      "capture_age_ms": 2666
+     },
+     {
+      "op": "ready",
+      "command_id": "c231",
+      "command": {
+       "type": "computer.release"
+      },
+      "capture_age_ms": 2666
+     }
+    ]
+   }
+  }
+ ],
+ "expect": {}
+}

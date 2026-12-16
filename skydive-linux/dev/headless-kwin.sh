@@ -70,9 +70,11 @@ $portal/libexec/xdg-permission-store --replace >"$state/permission-store.log" 2>
 $kde_portal/libexec/xdg-desktop-portal-kde >"$state/portal-kde.log" 2>&1 &
 sleep 1
 $portal/libexec/xdg-desktop-portal --replace >"$state/portal.log" 2>&1 &
-$editor/bin/kwrite >"$state/editor.log" 2>&1 &
-sleep 1
-$calc/bin/kcalc >"$state/calc.log" 2>&1 &
+if [ "${SKYDIVE_STAND_APPS:-1}" = 1 ]; then
+  $editor/bin/kwrite >"$state/editor.log" 2>&1 &
+  sleep 1
+  $calc/bin/kcalc >"$state/calc.log" 2>&1 &
+fi
 cat >"$state/env" <<ENV
 export DBUS_SESSION_BUS_ADDRESS='\$DBUS_SESSION_BUS_ADDRESS'
 export WAYLAND_DISPLAY=$display

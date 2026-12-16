@@ -21,6 +21,19 @@ name = "skydive-stand"
 path = "src/bin/skydive-stand.rs"
 required-features = ["stand"]
 
+# The replay harness (dev/replay/): recorded server scenarios played
+# against the real session on a stand, and the window that tells what
+# reached it.
+[[bin]]
+name = "skydive-replay"
+path = "src/bin/skydive-replay.rs"
+required-features = ["stand"]
+
+[[bin]]
+name = "skydive-probe"
+path = "src/bin/skydive-probe.rs"
+required-features = ["stand"]
+
 [features]
 stand = []
 

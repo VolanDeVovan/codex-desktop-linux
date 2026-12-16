@@ -180,3 +180,7 @@ comes well inside 250 ms.
   pill and halo (`state`), and the session against the server's messages
   in-process (`session::scenarios`: cut, held and stale commands, pause and
   `Continue.`, reviews, errors, resume).
+- `dev/replay/run.sh STAND dev/replay/scenarios/human-interrupts.json`
+  drives the real session on a headless desktop with a second test hand:
+  one cut, a skipped queue, held commands that run at hand-back, a review
+  frozen by the hand and continued from the card.
