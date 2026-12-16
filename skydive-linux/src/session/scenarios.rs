@@ -993,3 +993,25 @@ fn a_resume_without_the_conversation_to_resume_is_history_unavailable() {
     assert_eq!(ended(rig.connect()).kind, Kind::HistoryUnavailable);
     assert!(rig.server.asked().is_empty(), "nothing is offered");
 }
+
+#[test]
+fn a_hidpi_stream_after_the_portals_logical_size_keeps_the_monitors_points() {
+    // niri at scale 1.5: the portal states the logical 1280×720, the stream
+    // comes at the monitor's own 1920×1080. The points stay the logical
+    // ones: a picture point is not a stream pixel.
+    let mut rig = Rig::new();
+    rig.session.display = Some(Display {
+        pixels: (1280, 720),
+        points: (1280.0, 720.0),
+    });
+    let real = SessionEvent::Media(rig.session.generation, MediaEvent::Stream((1920, 1080)));
+    rig.session.handle(real, &mut rig.state);
+    assert_eq!(
+        rig.session.display.map(|display| display.points),
+        Some((1280.0, 720.0))
+    );
+    // Nothing the model sees changed: the hands go on, and commands run.
+    assert!(rig.told().is_empty());
+    rig.batch_planned(Duration::ZERO, &[("m", mv(1, 1))]);
+    assert_eq!(rig.told(), ["run m move 1.25,1.25"]);
+}

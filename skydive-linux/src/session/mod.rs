@@ -332,10 +332,20 @@ async fn permission(bus: Option<Bus>) -> Result<Box<Opened>, Failure> {
 
 /// The display of a stream on an output: the stream's pixels upright, the
 /// output's logical size.
+/// The shared output as `size` pixels of stream: its points are its
+/// logical size, whatever its pixels (the portal states a logical size; the
+/// stream comes at the monitor's own), with the sides swapped where the
+/// stream is turned the other way.
 fn display_of(size: (u32, u32), shared: &SharedOutput) -> Display {
+    let (width, height) = (shared.logical.width, shared.logical.height);
+    let turned = (size.0 > size.1 && width < height) || (size.0 < size.1 && width > height);
     Display {
         pixels: size,
-        points: (shared.logical.width, shared.logical.height),
+        points: if turned {
+            (height, width)
+        } else {
+            (width, height)
+        },
     }
 }
 
@@ -1539,25 +1549,17 @@ impl Session {
         let Some(shared) = &self.shared else {
             return Ok(false);
         };
-        // The output's scale stays what it was; a turn swaps the sides.
-        let display = match self.display {
-            Some(old) => {
-                let per_point = old.pixels.0 as f64 / old.points.0.max(1.0);
-                Display {
-                    pixels: size,
-                    points: (size.0 as f64 / per_point, size.1 as f64 / per_point),
-                }
-            }
-            None => display_of(size, shared),
-        };
+        let display = display_of(size, shared);
         state.log.add(
             DebugKind::Session,
             format!("the shared monitor is now {}×{}", size.0, size.1),
         );
-        if Some(display) == self.display {
+        let before = self.display.replace(display);
+        // Only the stream's pixels changed (the portal stated the logical
+        // size): the model's points, and what it planned in them, hold.
+        if before.is_some_and(|before| before.points == display.points) {
             return Ok(false);
         }
-        self.display = Some(display);
         state.display = display.points;
         if let Some(media) = &self.media {
             media.set_points(display.points);
