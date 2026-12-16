@@ -65,9 +65,13 @@ use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 
-use super::capture::{self, CursorImage, Scaler, Screen, Seen};
+pub mod abs_capture_time;
+pub mod capture;
+pub mod sei;
+
 use crate::desktop::Stream;
 use crate::picture::{Display, Picture};
+use capture::{CursorImage, Scaler, Screen, Seen};
 
 /// What the media tells the session.
 #[derive(Debug)]
@@ -157,7 +161,7 @@ pub fn video_rtp_caps() -> String {
         MID.1,
         COLOR_SPACE.0,
         COLOR_SPACE.1,
-        crate::abs_capture_time::URI,
+        crate::media::abs_capture_time::URI,
     )
 }
 
@@ -322,7 +326,7 @@ type Post = Arc<dyn Fn(MediaEvent) + Send + Sync>;
 /// Start GStreamer for the life of the process.
 pub fn init() -> Result<()> {
     gst::init().context("GStreamer")?;
-    crate::abs_capture_time::register().context("registering the capture-time element")
+    crate::media::abs_capture_time::register().context("registering the capture-time element")
 }
 
 /// The H.264 encoders, best first (the software ones first on the stands,

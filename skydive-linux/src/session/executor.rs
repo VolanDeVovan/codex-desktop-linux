@@ -26,14 +26,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::wire::{
-    self, Command, Failure, Field, Interruption, Invalid, Malformed, Op, Outcome, Record,
-    ReviewEnd, Safety, Skip, Update,
-};
 use crate::clock::{self, Seconds};
 use crate::hands::{Action, Coord};
 use crate::ink::{Frame, Ink};
 use crate::picture::Picture;
+use crate::server::wire::{
+    self, Command, Failure, Field, Interruption, Invalid, Malformed, Op, Outcome, Record,
+    ReviewEnd, Safety, Skip, Update,
+};
 
 /// How long the server has to look at an inspection frame.
 const INSPECTION_DEADLINE: Duration = Duration::from_secs(3);

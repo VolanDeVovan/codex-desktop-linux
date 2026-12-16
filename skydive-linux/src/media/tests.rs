@@ -80,7 +80,7 @@ fn the_rtp_caps_are_macos_offer() {
     assert_eq!(video.get::<bool>("rtcp-fb-transport-cc"), Ok(true));
     assert_eq!(
         video.get::<&str>("extmap-9"),
-        Ok(crate::abs_capture_time::URI)
+        Ok(crate::media::abs_capture_time::URI)
     );
     let mut audio: gst::Caps = audio_rtp_caps().parse().unwrap();
     audio
@@ -114,7 +114,7 @@ fn test_screen(guess: (u32, u32)) -> String {
 #[test]
 fn every_pipeline_description_parses() {
     gst::init().unwrap();
-    crate::abs_capture_time::register().unwrap();
+    crate::media::abs_capture_time::register().unwrap();
     for encoder in Encoder::ALL {
         if gst::ElementFactory::find(encoder.element()).is_none() {
             continue;
@@ -188,7 +188,7 @@ fn a_call_switches_sizes_on_one_track_with_nvenc() {
 
 fn call(encoder: Encoder) {
     gst::init().unwrap();
-    crate::abs_capture_time::register().unwrap();
+    crate::media::abs_capture_time::register().unwrap();
     if gst::ElementFactory::find(encoder.element()).is_none() {
         eprintln!("no {}: not checked", encoder.element());
         return;
@@ -317,8 +317,8 @@ fn call(encoder: Encoder) {
             .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 let au = info.buffer().unwrap().map_readable().unwrap();
                 let (stime, second) = (
-                    has(&au, &crate::session::sei::STIME),
-                    has(&au, &crate::session::sei::SECOND),
+                    has(&au, &crate::media::sei::STIME),
+                    has(&au, &crate::media::sei::SECOND),
                 );
                 let mut seen = lock(&seen);
                 if seen.units == 0 && !stime {

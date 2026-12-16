@@ -1,9 +1,9 @@
 //! `codex-skydive-linux`: the Skydive helper and the commands that reach it.
 
 use anyhow::{Result, bail};
-use skydive::control::{self, Seat};
 use skydive::core::{self, Event};
 use skydive::desktop::{Bus, survey};
+use skydive::sockets::{self, Seat};
 use skydive::ui;
 
 const USAGE: &str = "usage:
@@ -17,7 +17,7 @@ const USAGE: &str = "usage:
 
 fn main() -> Result<()> {
     // SAFETY: the first thing the process does, before any thread.
-    unsafe { skydive::session::capture::gl_without_display() };
+    unsafe { skydive::media::capture::gl_without_display() };
     skydive::clock::start();
     let mut args = std::env::args().skip(1);
     let verb = args.next().unwrap_or_default();
@@ -33,7 +33,7 @@ fn main() -> Result<()> {
                 Some(token) => format!("{verb} {token}"),
                 None => verb,
             };
-            match control::request(&line) {
+            match sockets::request(&line) {
                 Ok(reply) => println!("{reply}"),
                 // Nobody is running: this process becomes the helper.
                 Err(_) => run(Some(line))?,
@@ -41,7 +41,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         "status" => {
-            match control::request("status") {
+            match sockets::request("status") {
                 Ok(reply) => println!("{reply}"),
                 Err(_) => println!("{}", look()?),
             }
@@ -54,7 +54,7 @@ fn main() -> Result<()> {
             } else {
                 format!("{verb} {}", rest.join(" "))
             };
-            match control::request(&line) {
+            match sockets::request(&line) {
                 Ok(reply) => println!("{reply}"),
                 Err(_) => bail!("Skydive is not running"),
             }
@@ -81,14 +81,14 @@ fn look() -> Result<serde_json::Value> {
 /// Be the helper: the core on its thread, the surfaces on this one. `first`
 /// is the command this process was started for.
 fn run(first: Option<String>) -> Result<()> {
-    let chatgpt = control::chatgpt_socket();
+    let chatgpt = sockets::chatgpt_socket();
     let Some(seat) = Seat::take()? else {
         // Another helper has the desktop: pass on what this one came with.
         if let Some((path, token)) = chatgpt {
-            control::request_starting(&format!("attach {path} {token}"))?;
+            sockets::request_starting(&format!("attach {path} {token}"))?;
         }
         if let Some(line) = first {
-            println!("{}", control::request_starting(&line)?);
+            println!("{}", sockets::request_starting(&line)?);
         }
         return Ok(());
     };

@@ -20,7 +20,7 @@ use xkbcommon::xkb;
 pub use xkbcommon::xkb::Keysym;
 
 use crate::desktop::describe::Keyboard;
-use crate::session::wire::Failure;
+use crate::server::wire::Failure;
 use typing::Step;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

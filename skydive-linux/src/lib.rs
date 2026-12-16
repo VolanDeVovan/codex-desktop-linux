@@ -12,20 +12,20 @@
 //!
 //! Nothing is shared between them but what goes through those channels.
 
-pub mod abs_capture_time;
-pub mod auth;
 pub mod clock;
 pub mod config;
-pub mod control;
 pub mod core;
 pub mod desktop;
 pub mod hands;
 pub mod ink;
 pub mod input;
 pub mod issue;
+pub mod media;
 pub mod memory;
 pub mod picture;
+pub mod server;
 pub mod session;
+pub mod sockets;
 pub mod state;
 pub mod ui;
 pub mod x11;

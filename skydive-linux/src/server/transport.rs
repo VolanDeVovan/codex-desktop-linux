@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use super::auth::Credentials;
 use super::wire::{COMMAND_EXTENSIONS, DRAWING};
-use crate::auth::Credentials;
 
 const SIGNALLING: &str = "https://chatgpt.com/realtime/sd";
 const PRIMARY_DOT: &str = "https://chatgpt.com/backend-api/tbo/primary";

@@ -15,13 +15,14 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{self, Change, Settings};
-use crate::control::{self, FromChatGpt, Request, Seat};
 use crate::desktop::exclude;
 use crate::desktop::lock::{self, Locker, Watched};
 use crate::desktop::shortcuts::{self, Desk, Shortcut};
 use crate::desktop::{Bus, Route, Surfaces, Survey, survey};
 use crate::issue;
-use crate::session::{Outcome, Post, Session, SessionEvent, Start, media};
+use crate::media;
+use crate::session::{Outcome, Post, Session, SessionEvent, Start};
+use crate::sockets::{self, FromChatGpt, Request, Seat};
 use crate::state::{DebugKind, Dismiss, HISTORY_KEPT, Phase, Snapshot, State};
 use crate::ui::UiAction;
 
@@ -198,7 +199,7 @@ impl Core {
         match seat.listener() {
             Ok(listener) => {
                 let sender = self.sender.clone();
-                tokio::task::spawn_local(control::serve(listener, move |request| {
+                tokio::task::spawn_local(sockets::serve(listener, move |request| {
                     let _ = sender.send(Event::Request(request));
                 }));
             }
@@ -456,7 +457,7 @@ impl Core {
         let id = self.connections;
         let (lines, outgoing) = mpsc::unbounded_channel();
         let sender = self.sender.clone();
-        tokio::task::spawn_local(control::chatgpt(path, token, outgoing, move |message| {
+        tokio::task::spawn_local(sockets::chatgpt(path, token, outgoing, move |message| {
             let _ = sender.send(Event::ChatGpt(id, message));
         }));
         self.chatgpt = Some(ChatGpt { id, lines, owner });

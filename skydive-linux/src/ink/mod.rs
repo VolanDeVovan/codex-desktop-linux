@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::session::wire::Field;
+use crate::server::wire::Field;
 use canvas::{Canvas, Label, Mark, Nib, Placed, Point, Stroke};
 pub use canvas::{DRAWING_GAP, Drawing, drawings, prefix};
 use decode::{Action, Decoded};

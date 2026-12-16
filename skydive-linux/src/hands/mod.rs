@@ -49,7 +49,7 @@ use crate::desktop::describe::Keyboard;
 use crate::desktop::portal::Clipboard;
 use crate::desktop::{Rect, Route, SharedOutput};
 use crate::input::{self, Button, Input, KeyboardState, Keysym, failure_of, modifier_name};
-use crate::session::wire::{Failure, Interruption, Outcome, ReviewEnd};
+use crate::server::wire::{Failure, Interruption, Outcome, ReviewEnd};
 use idle::Idle;
 
 /// Input that wakes the idle notifier this soon after the hands' own of a

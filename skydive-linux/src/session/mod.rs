@@ -23,15 +23,10 @@
 //! The model's commands go through the [`executor::Executor`]; this module
 //! carries out its effects on the devices, the pipeline and the channel.
 
-pub mod capture;
 pub mod debug;
 pub mod executor;
 pub mod link;
-pub mod media;
 pub mod record;
-pub mod sei;
-pub mod transport;
-pub mod wire;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,7 +34,6 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 use serde_json::{Value, json};
 
-use crate::auth::{self, Credentials, Unavailable};
 use crate::clock;
 use crate::config;
 use crate::desktop::describe::{self, Facts, Keyboard};
@@ -47,8 +41,11 @@ use crate::desktop::outputs::shared_output;
 use crate::desktop::{Bus, Plan, Rect, Refused, Route, ScreenShare, SharedOutput, survey};
 use crate::hands::{FromHands, Hands, Pace, Scope, Setup, ToHands};
 use crate::issue::{Issue, Kind};
+use crate::media::{self, capture};
 use crate::memory::{self, Conversation, NotRestored};
 use crate::picture::{Display, Picture};
+use crate::server::auth::{self, Credentials, Unavailable};
+use crate::server::{transport, wire};
 use crate::state::{DebugKind, DebugMark, Phase, Review, State, Step};
 use capture::CursorImage;
 use executor::{Effect, Executor};

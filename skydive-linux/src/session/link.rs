@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::media::{Counters, Equipment};
+use crate::media::{Counters, Equipment};
 use crate::picture::Picture;
 
 /// After this long without a message from the server, the line is marked.
@@ -223,8 +223,8 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::capture::Scaler;
-    use crate::session::media::Encoder;
+    use crate::media::Encoder;
+    use crate::media::capture::Scaler;
 
     fn counters(frames: u64, sent: u64, video: u64, audio: u64, received: u64) -> Counters {
         Counters {

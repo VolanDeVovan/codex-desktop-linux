@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use super::wire::{Incoming, Op};
+use crate::server::wire::{Incoming, Op};
 use crate::state::{DebugKind, DebugLog};
 
 /// The longest text the panel quotes.

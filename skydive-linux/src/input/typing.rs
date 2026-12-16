@@ -259,7 +259,7 @@ mod tests {
     use super::Step::{Group, Key, Paste};
     use super::*;
     use crate::input::failure_of;
-    use crate::session::wire::Failure;
+    use crate::server::wire::Failure;
 
     const SHIFT: u32 = 42;
     const CTRL: u32 = 29;

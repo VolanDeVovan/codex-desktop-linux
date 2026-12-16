@@ -53,8 +53,8 @@ use gstreamer_video as gst_video;
 use gstreamer_video::VideoOrientationMethod as Orientation;
 
 use super::sei;
-use crate::abs_capture_time;
 use crate::desktop::Stream;
+use crate::media::abs_capture_time;
 use crate::picture::{Display, Picture};
 
 const CURSOR_PNG: &[u8] = include_bytes!("cursor.png");

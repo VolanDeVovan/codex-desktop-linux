@@ -15,7 +15,7 @@ use skydive::hands::{Action, Coord, FromHands, Hands, Pace, Setup, ToHands};
 use skydive::input::{Button, KeyboardState, keysym_for_key};
 use skydive::issue::{Issue, Kind};
 use skydive::picture::{Display, Picture};
-use skydive::session::wire::Outcome;
+use skydive::server::wire::Outcome;
 use skydive::state::{DebugKind, DebugMark, Phase, Review, State};
 use skydive::ui;
 
@@ -34,7 +34,7 @@ steps: on:OUTPUT (first; the hands' monitor, else the first one) move:X,Y click:
 
 fn main() -> Result<()> {
     // SAFETY: the first thing the process does, before any thread.
-    unsafe { skydive::session::capture::gl_without_display() };
+    unsafe { skydive::media::capture::gl_without_display() };
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("ui-demo") => {
@@ -313,12 +313,12 @@ fn picture(file: &str, steps: Vec<String>) -> Result<()> {
             pace: Pace::Fast,
             sees_pointer: false,
         };
-        let screen = skydive::session::capture::branch(
+        let screen = skydive::media::capture::branch(
             share.pipewire.as_fd(),
             &share.stream,
             picture.size,
             None,
-            skydive::session::capture::scaler(),
+            skydive::media::capture::scaler(),
         );
         let file = file.to_string();
         let save = move || {
