@@ -279,6 +279,9 @@ pub struct Session {
     resumes: u32,
     /// The pipeline's generation: one more for each pipeline started.
     generation: u32,
+    /// What went to the server, for the tests (there is no channel).
+    #[cfg(test)]
+    sent: Vec<Value>,
 }
 
 /// Ask the desktop for the screen: look at it, plan, and open the first
@@ -453,6 +456,8 @@ impl Session {
             resuming: false,
             resumes: 0,
             generation: 0,
+            #[cfg(test)]
+            sent: Vec::new(),
         }
     }
 
@@ -911,6 +916,8 @@ impl Session {
     }
 
     fn send(&mut self, message: Value) {
+        #[cfg(test)]
+        self.sent.push(message.clone());
         self.record.write("out", &message);
         self.link.sent();
         if let Some(media) = &self.media
@@ -2103,6 +2110,9 @@ impl Session {
         Ok(false)
     }
 }
+
+#[cfg(test)]
+mod scenarios;
 
 #[cfg(test)]
 mod tests {

@@ -282,6 +282,20 @@ impl Hands {
     }
 }
 
+#[cfg(test)]
+impl Hands {
+    /// Hands without a thread or devices, for the session's tests: what the
+    /// session tells them is read back from the channel.
+    pub(crate) fn fake() -> (Self, Channel<ToHands>) {
+        let (sender, messages) = channel();
+        let hands = Self {
+            sender: Some(sender),
+            thread: None,
+        };
+        (hands, messages)
+    }
+}
+
 impl Drop for Hands {
     fn drop(&mut self) {
         // The closed channel is the thread's order to leave.

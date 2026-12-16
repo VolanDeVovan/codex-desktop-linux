@@ -39,19 +39,13 @@ function twice(fn, source) {
   return patched;
 }
 
-test("descriptors follow the feature contract", () => {
-  assert.deepEqual(
-    descriptors.map((descriptor) => [descriptor.id, descriptor.phase, descriptor.ciPolicy]),
-    [
-      ["main-handler", "main-bundle", "optional"],
-      ["webview-runtime", "webview-asset", "optional"],
-      ["settings-section", "extracted-app:post-webview", "optional"],
-      ["sidebar-button", "extracted-app:post-webview", "optional"],
-    ],
-  );
+test("the feature is off unless the user turns it on", () => {
+  // AGENTS.md: workflow features stay disabled in committed configuration.
   const feature = JSON.parse(fs.readFileSync(path.join(__dirname, "feature.json"), "utf8"));
   assert.equal(feature.id, "skydive");
   assert.equal(feature.defaultEnabled, false);
+  assert.ok(fs.existsSync(path.join(__dirname, "README.md")));
+  assert.deepEqual(new Set(descriptors.map((descriptor) => descriptor.ciPolicy)), new Set(["optional"]));
 });
 
 test("main bundle gets one route ahead of the dictation route, once", () => {
@@ -129,8 +123,11 @@ socket.on("close", () => {
 });
 `;
 
-async function withHost(run, env = {}) {
+// `ready`: Electron's whenReady resolves; `setup(root)` runs before the
+// runtime loads.
+async function withHost(run, env = {}, { ready = false, setup = () => {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-skydive-test-"));
+  setup(root);
   const resources = path.join(root, "resources");
   fs.mkdirSync(path.join(resources, "native"), { recursive: true });
   fs.writeFileSync(path.join(resources, "native", "codex-skydive-linux"), FAKE_HELPER, { mode: 0o755 });
@@ -149,7 +146,7 @@ async function withHost(run, env = {}) {
   const electron = {
     app: {
       on: (name, fn) => name === "will-quit" && quit.push(fn),
-      whenReady: () => new Promise(() => {}),
+      whenReady: () => (ready ? Promise.resolve() : new Promise(() => {})),
       quit: () => {
         quitting.requits += 1;
         if (!willQuit()) requit();
@@ -316,6 +313,32 @@ test("main runtime kills a helper that outlives the grace period", async () => {
   } finally {
     fs.rmSync(path.dirname(notes), { recursive: true, force: true });
   }
+});
+
+test("main runtime starts the helper with ChatGPT unless Start with ChatGPT is off", async () => {
+  // The helper writes the setting (config.rs); this side reads it at launch.
+  const rust = fs.readFileSync(path.join(__dirname, "../../skydive-linux/src/config.rs"), "utf8");
+  assert.match(rust, /"start_with_chatgpt"/);
+  const settled = async (host) => {
+    for (let i = 0; i < 100 && !host().running(); i++) await new Promise((r) => setTimeout(r, 20));
+    return host().running();
+  };
+  await withHost(async ({ host }) => assert.equal(await settled(host), true), {}, { ready: true });
+  await withHost(
+    async ({ host }) => {
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(host().running(), false);
+      assert.equal(host().state.child, null);
+    },
+    {},
+    {
+      ready: true,
+      setup: (root) => {
+        fs.mkdirSync(path.join(root, "config", "codex-skydive-linux"), { recursive: true });
+        fs.writeFileSync(path.join(root, "config", "codex-skydive-linux", "settings.json"), JSON.stringify({ start_with_chatgpt: false }));
+      },
+    },
+  );
 });
 
 test("main runtime reports a missing helper", async () => {

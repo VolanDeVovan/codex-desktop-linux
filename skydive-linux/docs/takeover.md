@@ -176,5 +176,7 @@ comes well inside 250 ms.
 - `cargo test`: the arbiter's state machine (`takeover`), the witnesses
   on an injected clock and a scripted idle notifier (`hands::witness`: what
   each compositor counts, the slow-text regression), the cut (`hands`,
-  with the late-frame regression), the gate (`session::executor`), and the
-  pill and halo (`state`).
+  with the late-frame regression), the gate (`session::executor`), the
+  pill and halo (`state`), and the session against the server's messages
+  in-process (`session::scenarios`: cut, held and stale commands, pause and
+  `Continue.`, reviews, errors, resume).
