@@ -105,10 +105,13 @@ is at `resources/native/codex-skydive-linux` inside the app: link it into
 itself. The helper belongs to the desktop session it was started in and
 leaves when that session ends; the next `toggle` starts a new one.
 
-In the composer: type and press Return; Up and Down bring back earlier
-requests; Esc clears the text, then leaves the keyboard to the
-applications. Esc never stops a task (macOS stops on Esc twice): stopping
-is the stop button and the stop shortcut. What you typed stays when the
+In the composer: type and press Return; Shift+Return starts a new line, and
+the composer grows with the text up to eight lines, then scrolls. It edits
+as any text field does: selection by keyboard and mouse, word moves with
+Control and the arrows, Control+A, C, X, V, Z and Y. Up on the first line
+and Down on the last bring back earlier requests; Esc clears the text, then
+leaves the keyboard to the applications. Esc never stops a task (macOS stops
+on Esc twice): stopping is the stop button and the stop shortcut. What you typed stays when the
 composer gives the keyboard back and takes it again. The empty composer
 names the stop and pause keys. Control+D switches to voice, where the
 status pill has **Mute**. While the composer has the keyboard the model is
@@ -316,6 +319,11 @@ Three keys of `settings.json` have no control on the page:
   it, and through the portal session's clipboard and Ctrl+V where it does
   not. Through an input method text is text, not keystrokes: an application
   that acts on a key (`=` in a calculator) sees it typed.
+- On niri 26.04 and earlier the model cannot press niri's own key bindings
+  (`Mod+D` and the like): niri passes a virtual keyboard's keys straight to
+  the focused window. Shortcuts of applications work, and the model is told
+  to use the pointer instead. niri's next release runs its bindings for them
+  (niri-wm/niri#4548, in main since October 2026).
 - The model scrolls by logical pixels; toolkits turn a pixel scroll into
   their own distance, so the same number moves a GTK or Qt view further
   than a browser page.

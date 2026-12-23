@@ -8,19 +8,26 @@
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, Entity, FontWeight, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point,
-    Rgba, SharedString, StrokeOptions, Subscription, Window, canvas, div, fill, point, prelude::*,
-    px, rgba,
+    AnyElement, Bounds, Context, Div, Entity, LineCap, LineJoin, PathBuilder, PathStyle, Pixels,
+    Point, Rgba, SharedString, StrokeOptions, Subscription, Window, canvas, div, ease_in_out, fill,
+    point, prelude::*, px, rgba, size,
 };
 
-use super::views::{DIM, TEXT, eased, with_alpha};
+use super::debug::debug_panel;
+use super::pill::{EASE, TEXT, button, with_alpha};
 use super::{Act, Shown, UiAction};
 use crate::ink::canvas::{Label, Mark, Nib, Stroke};
-use crate::ink::{self, Lasso};
-use crate::state::{DebugKind, DebugLine, DebugMark, DebugPanel, HALO_FADES, HALO_STAYS, Halo};
+use crate::ink::{self, Scene};
+use crate::state::{self, HALO_FADES, HALO_STAYS, Halo};
 
 const RIPPLE: f32 = 0.45;
 const HALO_RADIUS: f32 = 15.0;
+
+/// How far an ease that began at `since` has come, from 0 to 1.
+fn eased(since: Instant, now: Instant) -> f32 {
+    let passed = now.saturating_duration_since(since).as_secs_f32();
+    ease_in_out((passed / EASE.as_secs_f32()).min(1.0))
+}
 
 /// How the halo looks: its fill and rim (RGBA, 0 to 1) and how much of
 /// the pause mark shows. Looks blend, so a change of state eases.
@@ -89,6 +96,8 @@ fn color(c: [f32; 4]) -> Rgba {
 /// pointer is within `ERASE_HOVER` of the drawing, and stays while it is
 /// within `ERASE_KEEP` of the way from the drawing to the ×.
 const ERASE_SIZE: f32 = 20.0;
+/// Where it takes a click: a pixel more on every side.
+const ERASE_TARGET: f32 = ERASE_SIZE + 2.0;
 const ERASE_OFF: f32 = 10.0;
 const ERASE_MARGIN: f32 = 22.0;
 const ERASE_HOVER: f32 = 18.0;
@@ -195,7 +204,9 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(shown: Entity<Shown>, act: Act, cx: &mut Context<Self>) -> Self {
+    pub fn new(shown: Entity<Shown>, act: Act, window: &Window, cx: &mut Context<Self>) -> Self {
+        // Clicks go to what is underneath.
+        window.set_input_region(Some(&[]));
         Self {
             _watch: cx.observe(&shown, |_, _, cx| cx.notify()),
             shown,
@@ -213,6 +224,32 @@ impl Overlay {
     }
 }
 
+/// Where and when a frame of the overlay is drawn.
+#[derive(Clone, Copy)]
+struct Frame {
+    now: Instant,
+    /// The overlay's pixels in a display point, across and down.
+    scale: (f32, f32),
+}
+
+impl Frame {
+    fn at(&self, (x, y): Point2) -> Point<Pixels> {
+        point(px(x * self.scale.0), px(y * self.scale.1))
+    }
+
+    fn line(&self, points: &[Point2], drawn: f32) -> Vec<Point<Pixels>> {
+        ink::prefix(points, drawn)
+            .into_iter()
+            .map(|point| self.at(point))
+            .collect()
+    }
+
+    /// How wide something of that many points is, a pen or a letter.
+    fn wide(&self, points: f32) -> f32 {
+        points * self.scale.0.max(0.01)
+    }
+}
+
 /// A stroke as far as it is drawn, in overlay pixels, with its width.
 struct Line {
     points: Vec<Point<Pixels>>,
@@ -222,483 +259,361 @@ struct Line {
     head: Option<Point<Pixels>>,
 }
 
-impl Render for Overlay {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.shown.read(cx).0.clone();
-        let Some(overlay) = &snapshot.overlay else {
-            return div().size_full();
-        };
-        let viewport = window.viewport_size();
-        let sx = f32::from(viewport.width) / overlay.display.0.max(1.0) as f32;
-        let sy = f32::from(viewport.height) / overlay.display.1.max(1.0) as f32;
-        let at = move |(x, y): Point2| point(px(x * sx), px(y * sy));
-        let scale = sx.max(0.01);
-        let now = Instant::now();
-        let scene = &overlay.ink;
-
-        // The ink: the marker under everything, then label platters, pens
-        // and the lasso, then labels; a stroke grows at its speed, a label
-        // is written a few characters at a time.
-        let line = |stroke: &Stroke| {
-            let drawn = stroke.drawn(now);
-            let points: Vec<Point<Pixels>> = ink::prefix(&stroke.points, drawn)
-                .into_iter()
-                .map(at)
-                .collect();
+/// The strokes of a nib that have begun.
+fn strokes(scene: &Scene, nib: Nib, frame: Frame) -> Vec<Line> {
+    scene
+        .marks
+        .iter()
+        .filter_map(|placed| match &placed.mark {
+            Mark::Stroke(stroke) if stroke.nib == nib && stroke.start <= frame.now => Some(stroke),
+            _ => None,
+        })
+        .map(|stroke: &Stroke| {
+            let drawn = stroke.drawn(frame.now);
+            let points = frame.line(&stroke.points, drawn);
             Line {
-                head: (drawn > 0.0 && drawn < 1.0)
-                    .then(|| points.last().copied())
-                    .flatten(),
+                head: points
+                    .last()
+                    .copied()
+                    .filter(|_| drawn > 0.0 && drawn < 1.0),
                 points,
-                width: stroke.width * scale,
+                width: frame.wide(stroke.width),
                 color: stroke.color,
             }
-        };
-        let strokes = |nib: Nib| -> Vec<Line> {
-            scene
-                .marks
-                .iter()
-                .filter_map(|placed| match &placed.mark {
-                    Mark::Stroke(stroke) if stroke.nib == nib && stroke.start <= now => {
-                        Some(line(stroke))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        let (markers, pens) = (strokes(Nib::Marker), strokes(Nib::Pen));
-        let labels: Vec<&Label> = scene
-            .marks
-            .iter()
-            .filter_map(|placed| match &placed.mark {
-                Mark::Label(label) if label.written(now) > 0 => Some(label),
-                _ => None,
-            })
-            .collect();
-        let lasso = scene.lasso.as_ref().map(|lasso: &Lasso| {
-            let drawn = ink::lasso_drawn(lasso, now);
-            let points: Vec<Point<Pixels>> = ink::prefix(&lasso.points, drawn)
-                .into_iter()
-                .map(at)
-                .collect();
-            (points, lasso.closed && drawn >= 1.0)
-        });
+        })
+        .collect()
+}
 
-        let mut root = div().size_full().relative().child(
-            canvas(
-                |_, _, _| {},
-                move |_, _, window, _| {
-                    for line in &markers {
-                        // The colour's own alpha: `#161923ee` is a dark
-                        // board, `yellow` an opaque swatch.
-                        paint_line(
-                            window,
-                            &line.points,
-                            line.width,
-                            LineCap::Butt,
-                            rgba(line.color),
-                        );
-                    }
-                },
-            )
-            .absolute()
-            .size_full(),
-        );
-        let label_box = |label: &Label| {
-            let font = (label.size * scale).max(6.0);
-            let origin = at(label.at);
-            let text: String = label.text.chars().take(label.written(now)).collect();
-            div()
-                .absolute()
-                .left(origin.x)
-                .top(origin.y)
-                .text_size(px(font))
-                .line_height(px(font * LINE_HEIGHT))
-                .whitespace_nowrap()
-                .child(SharedString::from(text))
-        };
-        for label in labels.iter().filter(|label| label.background.is_some()) {
-            let pad = label.size * scale * PLATTER_PAD;
-            root = root.child(
-                label_box(label)
-                    .ml(px(-pad))
-                    .mt(px(-pad / 2.0))
-                    .px(px(pad))
-                    .py(px(pad / 2.0))
-                    .rounded(px(pad))
-                    .text_color(rgba(0))
-                    .bg(rgba(label.background.unwrap_or_default())),
+/// A label as far as it is written.
+fn label_box(label: &Label, frame: Frame) -> Div {
+    let font = frame.wide(label.size).max(6.0);
+    let origin = frame.at(label.at);
+    let written: String = label.text.chars().take(label.written(frame.now)).collect();
+    div()
+        .absolute()
+        .left(origin.x)
+        .top(origin.y)
+        .text_size(px(font))
+        .line_height(px(font * LINE_HEIGHT))
+        .whitespace_nowrap()
+        .child(SharedString::from(written))
+}
+
+fn painted(paint: impl FnOnce(&mut Window) + 'static) -> AnyElement {
+    canvas(|_, _, _| {}, move |_, _, window, _| paint(window))
+        .absolute()
+        .size_full()
+        .into_any_element()
+}
+
+/// The ink: the marker under everything, then label platters, pens and the
+/// lasso, then labels; a stroke grows at its speed, a label is written a
+/// few characters at a time.
+fn ink(scene: &Scene, frame: Frame) -> Vec<AnyElement> {
+    let labels: Vec<&Label> = scene
+        .marks
+        .iter()
+        .filter_map(|placed| match &placed.mark {
+            Mark::Label(label) if label.written(frame.now) > 0 => Some(label),
+            _ => None,
+        })
+        .collect();
+    let markers = strokes(scene, Nib::Marker, frame);
+    let mut layers = vec![painted(move |window| {
+        for line in &markers {
+            // The colour's own alpha: `#161923ee` is a dark board, `yellow`
+            // an opaque swatch.
+            paint_line(
+                window,
+                &line.points,
+                line.width,
+                LineCap::Butt,
+                rgba(line.color),
             );
         }
-        root = root.child(
-            canvas(
-                |_, _, _| {},
-                move |_, _, window, _| {
-                    for line in &pens {
-                        paint_pen(window, &line.points, line.width, rgba(line.color));
-                    }
-                    if let Some((points, closed)) = &lasso {
-                        let mut ring = points.clone();
-                        if *closed && let Some(first) = points.first() {
-                            ring.push(*first);
-                        }
-                        paint_line(window, &ring, 3.0, LineCap::Round, rgba(0x00000080));
-                        paint_line(window, &ring, 1.5, LineCap::Round, rgba(0xffffffe0));
-                    }
-                    // The ink cursor: a dot at each moving pen's head.
-                    for line in &pens {
-                        if let Some(head) = line.head {
-                            let r = (line.width / 2.0 + 3.0).max(4.0);
-                            let bounds = Bounds::from_corners(
-                                point(head.x - px(r), head.y - px(r)),
-                                point(head.x + px(r), head.y + px(r)),
-                            );
-                            window.paint_quad(
-                                fill(bounds, with_alpha(line.color, 0.35)).corner_radii(px(r)),
-                            );
-                        }
-                    }
-                },
-            )
-            .absolute()
-            .size_full(),
-        );
-        for label in &labels {
-            root = root.child(label_box(label).text_color(rgba(label.color)));
+    })];
+    layers.extend(labels.iter().filter_map(|label| {
+        let pad = frame.wide(label.size) * PLATTER_PAD;
+        let platter = label_box(label, frame)
+            .ml(px(-pad))
+            .mt(px(-pad / 2.0))
+            .px(px(pad))
+            .py(px(pad / 2.0))
+            .rounded(px(pad))
+            .text_color(rgba(0))
+            .bg(rgba(label.background?));
+        Some(platter.into_any_element())
+    }));
+    let pens = strokes(scene, Nib::Pen, frame);
+    let lasso = scene.lasso.as_ref().map(|lasso| {
+        let drawn = ink::lasso_drawn(lasso, frame.now);
+        let mut ring = frame.line(&lasso.points, drawn);
+        if lasso.closed && drawn >= 1.0 {
+            ring.extend(ring.first().copied());
         }
-        let mut moving = scene.drawing(now);
+        ring
+    });
+    layers.push(painted(move |window| {
+        for line in &pens {
+            paint_pen(window, &line.points, line.width, rgba(line.color));
+        }
+        if let Some(ring) = &lasso {
+            paint_line(window, ring, 3.0, LineCap::Round, rgba(0x00000080));
+            paint_line(window, ring, 1.5, LineCap::Round, rgba(0xffffffe0));
+        }
+        // The ink cursor: a dot at each moving pen's head.
+        for line in &pens {
+            if let Some(head) = line.head {
+                let r = px((line.width / 2.0 + 3.0).max(4.0));
+                let dot = Bounds::centered_at(head, size(r * 2.0, r * 2.0));
+                window.paint_quad(fill(dot, with_alpha(line.color, 0.35)).corner_radii(r));
+            }
+        }
+    }));
+    layers.extend(labels.iter().map(|label| {
+        label_box(label, frame)
+            .text_color(rgba(label.color))
+            .into_any_element()
+    }));
+    layers
+}
 
-        // The model's pointer: a halo on the pointer's own clock (the
-        // hands' glide), so the two never part; a ripple on clicks. Its
-        // look eases from one state to the next; at rest it stays a
-        // moment and fades.
-        if let Some(glide) = overlay.pointer {
-            let (x, y) = glide.at(now);
-            moving |= glide.moving(now);
-            let center = at((x as f32, y as f32));
-            let refill = match overlay.halo {
-                Halo::Ghost(Some(bar)) => {
-                    let left = bar.left(now);
-                    moving |= left > 0.0;
-                    1.0 - left
-                }
-                _ => 0.0,
+/// A ring around `center`.
+fn ring(center: Point<Pixels>, radius: f32) -> Div {
+    div()
+        .absolute()
+        .left(center.x - px(radius))
+        .top(center.y - px(radius))
+        .size(px(radius * 2.0))
+        .rounded_full()
+        .border_2()
+}
+
+/// A drawing's box in overlay pixels, and where its × is centred: off the
+/// ink nearest the drawing's top-left, kept inside the screen.
+fn erase_at(
+    drawing: &ink::Drawing,
+    frame: Frame,
+    window: &Window,
+) -> (Bounds<Pixels>, Point<Pixels>) {
+    let (low, high) = drawing.bounds;
+    let anchor = frame.at(drawing.anchor);
+    let inside = |at: Pixels, room: Pixels| {
+        let margin = px(ERASE_MARGIN);
+        (at - px(ERASE_OFF)).clamp(margin, (room - margin).max(margin))
+    };
+    let screen = window.viewport_size();
+    (
+        Bounds::from_corners(frame.at(low), frame.at(high)),
+        point(
+            inside(anchor.x, screen.width),
+            inside(anchor.y, screen.height),
+        ),
+    )
+}
+
+impl Overlay {
+    /// The model's pointer: a halo on the pointer's own clock (the hands'
+    /// glide), so the two never part; a ripple on clicks. Its look eases
+    /// from one state to the next; at rest it stays a moment and fades.
+    /// Also whether any of it still moves.
+    fn pointer(&mut self, overlay: &state::Overlay, frame: Frame) -> (Vec<Div>, bool) {
+        let now = frame.now;
+        let Some(glide) = overlay.pointer else {
+            return (Vec::new(), false);
+        };
+        let (x, y) = glide.at(now);
+        let center = frame.at((x as f32, y as f32));
+        let mut moving = glide.moving(now);
+        let refill = match overlay.halo {
+            Halo::Ghost(Some(bar)) => {
+                let left = bar.left(now);
+                moving |= left > 0.0;
+                1.0 - left
+            }
+            _ => 0.0,
+        };
+        let kind = std::mem::discriminant(&overlay.halo);
+        if kind != self.look.0 {
+            self.look = (kind, self.drawn, now);
+        }
+        let (_, from, since) = self.look;
+        let progress = eased(since, now);
+        moving |= progress < 1.0;
+        let mut look = from.blend(&Look::of(overlay.halo, refill), progress);
+        self.drawn = look;
+        if overlay.halo == Halo::Rest {
+            let rested = *self.rest.get_or_insert(overlay.rested.unwrap_or(now));
+            let gone = now
+                .saturating_duration_since(rested)
+                .saturating_sub(HALO_STAYS);
+            let alpha = 1.0 - (gone.as_secs_f32() / HALO_FADES.as_secs_f32()).min(1.0);
+            moving |= alpha > 0.0;
+            look = look.faded(alpha);
+        } else {
+            self.rest = None;
+        }
+        let mut rings = Vec::new();
+        if look.rim[3] > 0.0 {
+            let bar = || {
+                div()
+                    .w(px(3.))
+                    .h(px(10.))
+                    .rounded(px(1.))
+                    .bg(with_alpha(0xd8dce6ff, look.pause * 0.82))
             };
-            let kind = std::mem::discriminant(&overlay.halo);
-            if kind != self.look.0 {
-                self.look = (kind, self.drawn, now);
-            }
-            let (_, from, since) = self.look;
-            let progress = eased(since, now);
-            moving |= progress < 1.0;
-            let mut look = from.blend(&Look::of(overlay.halo, refill), progress);
-            self.drawn = look;
-            if overlay.halo == Halo::Rest {
-                let rested = *self.rest.get_or_insert(overlay.rested.unwrap_or(now));
-                let gone = now
-                    .saturating_duration_since(rested)
-                    .saturating_sub(HALO_STAYS);
-                let alpha = 1.0 - (gone.as_secs_f32() / HALO_FADES.as_secs_f32()).min(1.0);
-                moving |= alpha > 0.0;
-                look = look.faded(alpha);
-            } else {
-                self.rest = None;
-            }
-            if look.rim[3] > 0.0 {
-                let bar = || {
-                    div()
-                        .w(px(3.))
-                        .h(px(10.))
-                        .rounded(px(1.))
-                        .bg(with_alpha(0xd8dce6ff, look.pause * 0.82))
-                };
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(center.x - px(HALO_RADIUS))
-                        .top(center.y - px(HALO_RADIUS))
-                        .size(px(HALO_RADIUS * 2.0))
-                        .rounded_full()
-                        .bg(color(look.fill))
-                        .border_2()
-                        .border_color(color(look.rim))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.))
-                        .when(look.pause > 0.01, |ring| ring.child(bar()).child(bar())),
-                );
-            }
-            if let Some(t) = overlay
-                .clicked
-                .map(|at| now.saturating_duration_since(at).as_secs_f32())
-                .filter(|t| *t < RIPPLE)
-            {
-                moving = true;
-                let radius = HALO_RADIUS + t / RIPPLE * 26.0;
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(center.x - px(radius))
-                        .top(center.y - px(radius))
-                        .size(px(radius * 2.0))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(with_alpha(0xffffffe0, 1.0 - t / RIPPLE)),
-                );
-            }
+            rings.push(
+                ring(center, HALO_RADIUS)
+                    .bg(color(look.fill))
+                    .border_color(color(look.rim))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.))
+                    .when(look.pause > 0.01, |ring| ring.child(bar()).child(bar())),
+            );
         }
-        if let Some(panel) = &overlay.debug {
-            root = root.child(debug_panel(panel));
+        if let Some(t) = overlay
+            .clicked
+            .map(|at| now.saturating_duration_since(at).as_secs_f32() / RIPPLE)
+            .filter(|t| *t < 1.0)
+        {
+            moving = true;
+            rings.push(
+                ring(center, HALO_RADIUS + t * 26.0).border_color(with_alpha(0xffffffe0, 1.0 - t)),
+            );
         }
+        (rings, moving)
+    }
 
-        // One × per drawing, as macOS has it ("Erase this drawing"): marks
-        // that sit within 24 points of each other are one drawing. It shows
-        // on the drawing the pointer hovers; where the pointer is unknown
-        // (no session), on every drawing. The overlay takes clicks on the
-        // ×s only.
-        let mut region = Vec::new();
-        let mut hovered = None;
-        if overlay.erasable {
-            let marks = &scene.marks;
-            let drawings: Vec<ink::Drawing> = ink::drawings(marks, ink::DRAWING_GAP)
+    /// One × per drawing, as macOS has it ("Erase this drawing"): marks that
+    /// sit within 24 points of each other are one drawing. It shows on the
+    /// drawing the pointer hovers; where the pointer is unknown (no
+    /// session), on every drawing. The overlay takes clicks on the ×s only.
+    fn erasers(
+        &mut self,
+        overlay: &state::Overlay,
+        frame: Frame,
+        window: &Window,
+    ) -> Vec<gpui_base::Button> {
+        let marks = &overlay.ink.marks;
+        let done = |drawing: &ink::Drawing| {
+            marks
+                .iter()
+                .filter(|placed| drawing.ids.contains(&placed.id))
+                .all(|placed| placed.mark.done(frame.now))
+        };
+        let mut shown: Vec<ink::Drawing> = if overlay.erasable {
+            ink::drawings(marks, ink::DRAWING_GAP)
                 .into_iter()
-                .filter(|drawing| {
-                    marks
-                        .iter()
-                        .filter(|placed| drawing.ids.contains(&placed.id))
-                        .all(|placed| placed.mark.done(now))
-                })
-                .collect();
-            let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
-            let flat = |p: Point<Pixels>| (f32::from(p.x), f32::from(p.y));
-            // The ×'s centre: off the ink nearest the drawing's top-left,
-            // kept inside the screen.
-            let place = |drawing: &ink::Drawing| {
-                let (x, y) = flat(at(drawing.anchor));
-                (
-                    (x - ERASE_OFF).clamp(ERASE_MARGIN, (width - ERASE_MARGIN).max(ERASE_MARGIN)),
-                    (y - ERASE_OFF).clamp(ERASE_MARGIN, (height - ERASE_MARGIN).max(ERASE_MARGIN)),
-                )
+                .filter(done)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(pointer) = overlay.user_pointer.map(|at| frame.at(at)) {
+            // The one shown stays while the pointer is on the way from the
+            // drawing to its ×; otherwise the newest under the pointer.
+            let over = |drawing: &ink::Drawing| {
+                let (ink, _) = erase_at(drawing, frame, window);
+                ink.dilate(px(ERASE_HOVER)).contains(&pointer)
             };
-            let outset = |((x0, y0), (x1, y1)): (Point2, Point2), by: f32| {
-                ((x0 - by, y0 - by), (x1 + by, y1 + by))
+            let kept = |drawing: &ink::Drawing| {
+                let (ink, cross) = erase_at(drawing, frame, window);
+                let nearest = cross.clamp(&ink.origin, &ink.bottom_right());
+                let way = Bounds::centered_at(cross, size(px(ERASE_TARGET), px(ERASE_TARGET)))
+                    .union(&Bounds::new(nearest, size(px(0.), px(0.))));
+                over(drawing) || way.dilate(px(ERASE_KEEP)).contains(&pointer)
             };
-            let inside = |(x, y): Point2, ((x0, y0), (x1, y1)): (Point2, Point2)| {
-                x >= x0 && x <= x1 && y >= y0 && y <= y1
-            };
-            let screen_box = |drawing: &ink::Drawing| {
-                let (low, high) = drawing.bounds;
-                (flat(at(low)), flat(at(high)))
-            };
-            let shown: Vec<&ink::Drawing> = match overlay.user_pointer {
-                None => drawings.iter().collect(),
-                Some(pointer) => {
-                    let pointer = flat(at(pointer));
-                    // The one shown stays while the pointer is on the way
-                    // from the drawing to its ×; otherwise the newest
-                    // drawing under the pointer.
-                    let kept = self.hovered.as_ref().and_then(|ids| {
-                        let drawing = drawings.iter().find(|drawing| &drawing.ids == ids)?;
-                        let (cx, cy) = place(drawing);
-                        let ((x0, y0), (x1, y1)) = screen_box(drawing);
-                        let (nx, ny) = (cx.clamp(x0, x1), cy.clamp(y0, y1));
-                        let half = ERASE_SIZE / 2.0 + 1.0;
-                        let corridor = (
-                            ((cx - half).min(nx), (cy - half).min(ny)),
-                            ((cx + half).max(nx), (cy + half).max(ny)),
-                        );
-                        let near = inside(pointer, outset(corridor, ERASE_KEEP))
-                            || inside(pointer, outset(screen_box(drawing), ERASE_HOVER));
-                        near.then_some(drawing)
-                    });
-                    let newest = || {
-                        drawings
-                            .iter()
-                            .filter(|drawing| {
-                                inside(pointer, outset(screen_box(drawing), ERASE_HOVER))
-                            })
-                            .max_by_key(|drawing| drawing.newest)
-                    };
-                    kept.or_else(newest).into_iter().collect()
-                }
-            };
-            if overlay.user_pointer.is_some() {
-                hovered = shown.first().map(|drawing| drawing.ids.clone());
-            }
-            for drawing in shown {
-                let (cx, cy) = place(drawing);
-                let (x, y) = (cx - ERASE_SIZE / 2.0, cy - ERASE_SIZE / 2.0);
-                region.push(Bounds::new(
-                    point(px(x - 1.0), px(y - 1.0)),
-                    gpui::size(px(ERASE_SIZE + 2.0), px(ERASE_SIZE + 2.0)),
-                ));
-                let (act, ids) = (self.act.clone(), drawing.ids.clone());
-                root = root.child(
-                    div()
-                        .id(("erase", drawing.newest as usize))
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .size(px(ERASE_SIZE))
-                        .rounded_full()
-                        .bg(rgba(0x232848e0))
-                        .border_1()
-                        .border_color(rgba(0xffffff60))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.))
-                        .text_color(rgba(TEXT))
-                        .hover(|style| style.bg(rgba(0x3a4370f0)))
-                        .child("×")
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            act(UiAction::Erase(ids.clone()))
-                        }),
-                );
-            }
+            let chosen = shown
+                .iter()
+                .position(|drawing| self.hovered.as_ref() == Some(&drawing.ids) && kept(drawing))
+                .or_else(|| {
+                    (0..shown.len())
+                        .filter(|&at| over(&shown[at]))
+                        .max_by_key(|&at| shown[at].newest)
+                });
+            shown = chosen.map(|at| shown.swap_remove(at)).into_iter().collect();
+            self.hovered = shown.first().map(|drawing| drawing.ids.clone());
+        } else {
+            self.hovered = None;
         }
-        self.hovered = hovered;
+
+        let places: Vec<Point<Pixels>> = shown
+            .iter()
+            .map(|drawing| erase_at(drawing, frame, window).1)
+            .collect();
+        let region: Vec<Bounds<Pixels>> = places
+            .iter()
+            .map(|&cross| Bounds::centered_at(cross, size(px(ERASE_TARGET), px(ERASE_TARGET))))
+            .collect();
         if region != self.region {
             window.set_input_region(Some(&region));
             self.region = region;
         }
-        if moving {
-            window.request_animation_frame();
-        }
-        root
+        shown
+            .into_iter()
+            .zip(places)
+            .map(|(drawing, cross)| {
+                button(
+                    ("erase", drawing.newest as usize),
+                    "Erase this drawing",
+                    &self.act,
+                    UiAction::Erase(drawing.ids),
+                )
+                .absolute()
+                .left(cross.x - px(ERASE_SIZE / 2.0))
+                .top(cross.y - px(ERASE_SIZE / 2.0))
+                .size(px(ERASE_SIZE))
+                .bg(rgba(0x232848e0))
+                .border_1()
+                .border_color(rgba(0xffffff60))
+                .text_size(px(13.))
+                .text_color(rgba(TEXT))
+                .hover(|style| style.bg(rgba(0x3a4370f0)))
+                .child("×")
+            })
+            .collect()
     }
 }
 
-/// The debug panel: what the model sent and what came of it, the newest
-/// at the bottom, in the bottom-right corner.
-fn debug_panel(panel: &DebugPanel) -> impl IntoElement {
-    let lines = &panel.lines;
-    let row = |line: &DebugLine| {
-        let (who, color) = match line.kind {
-            DebugKind::User => ("you", 0x9fd3ffff),
-            DebugKind::Model => ("model", TEXT),
-            DebugKind::Server => ("server", 0xc9b6ffff),
-            DebugKind::Session => ("skydive", 0xf4f6ffa0),
+impl Render for Overlay {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.shown.read(cx).0.clone();
+        let Some(overlay) = &snapshot.overlay else {
+            return div();
         };
-        let (mark, mark_color) = match line.mark {
-            None => (String::new(), DIM),
-            Some(DebugMark::Running) => ("…".into(), DIM),
-            Some(DebugMark::Ended("succeeded", _)) => ("✓".into(), 0x32c276ff),
-            Some(DebugMark::Ended("failed", code)) => {
-                (format!("✗ {}", code.unwrap_or_default()), 0xff5148ff)
-            }
-            Some(DebugMark::Ended(status, code)) => {
-                (format!("{status} {}", code.unwrap_or_default()), 0xff9230ff)
-            }
+        let viewport = window.viewport_size();
+        let frame = Frame {
+            now: Instant::now(),
+            scale: (
+                f32::from(viewport.width) / overlay.display.0.max(1.0) as f32,
+                f32::from(viewport.height) / overlay.display.1.max(1.0) as f32,
+            ),
         };
-        let text = if line.repeats > 1 {
-            format!("{} ×{}", line.text, line.repeats)
-        } else {
-            line.text.clone()
-        };
+        let (pointer, moving) = self.pointer(overlay, frame);
+        if moving || overlay.ink.drawing(frame.now) {
+            window.request_animation_frame();
+        }
         div()
-            .w_full()
-            .flex()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(42.))
-                    .flex_none()
-                    .text_right()
-                    .text_color(rgba(DIM))
-                    .child(SharedString::from(format!("{:.1}", line.seconds))),
-            )
-            .child(
-                div()
-                    .w(px(50.))
-                    .flex_none()
-                    .text_color(rgba(DIM))
-                    .child(who),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_color(rgba(color))
-                    .child(SharedString::from(text)),
-            )
-            .when(!mark.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_color(rgba(mark_color))
-                        .child(SharedString::from(mark)),
-                )
-            })
-    };
-    div()
-        .absolute()
-        .right(px(16.))
-        .bottom(px(16.))
-        .w(px(520.))
-        .p(px(10.))
-        .rounded(px(10.))
-        .bg(rgba(0x0e1018e0))
-        .border_1()
-        .border_color(rgba(0xffffff30))
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .child(
-            div()
-                .pb(px(4.))
-                .text_color(rgba(DIM))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Skydive debug"),
-        )
-        // The connection, figure by figure; a figure that explains a slow
-        // or silent model is orange.
-        .when(!panel.link.is_empty(), |block| {
-            block.child(
-                div()
-                    .pb(px(6.))
-                    .mb(px(4.))
-                    .border_b_1()
-                    .border_color(rgba(0xffffff20))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .children(panel.link.iter().map(|line| {
-                        div()
-                            .truncate()
-                            .text_color(rgba(if line.warn { 0xff9230ff } else { 0x9fe3c0ff }))
-                            .child(SharedString::from(line.text.clone()))
-                    })),
-            )
-        })
-        // What the model's keyboard holds: nothing, once a command is over.
-        .when_some(panel.keys.clone(), |block, keys| {
-            block.child(
-                div()
-                    .pb(px(4.))
-                    .mb(px(4.))
-                    .border_b_1()
-                    .border_color(rgba(0xffffff20))
-                    .truncate()
-                    .text_color(rgba(if keys.contains("holds") {
-                        0xffd23cff
-                    } else {
-                        0x9fe3c0ff
-                    }))
-                    .child(SharedString::from(keys)),
-            )
-        })
-        .when(lines.is_empty(), |panel| {
-            panel.child(
-                div()
-                    .text_color(rgba(DIM))
-                    .child("Nothing yet: start a task to see what the model does."),
-            )
-        })
-        .children(lines.iter().map(row))
+            .size_full()
+            .children(ink(&overlay.ink, frame))
+            .children(pointer)
+            .children(overlay.debug.as_ref().map(debug_panel))
+            .children(self.erasers(overlay, frame, window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eases_are_smooth_and_end() {
+        let start = Instant::now();
+        assert_eq!(eased(start, start), 0.0);
+        assert_eq!(eased(start, start + EASE), 1.0);
+        let half = eased(start, start + EASE / 2);
+        assert!((half - 0.5).abs() < 1e-3);
+    }
 }

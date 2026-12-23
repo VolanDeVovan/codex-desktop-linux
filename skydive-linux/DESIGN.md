@@ -78,7 +78,8 @@ session/
   turn.rs            the model's turn from the server's tasks (`memory.update`)
   executor.rs        command lifecycle: batches, fence, gate, inspect, streamed text, results
   link.rs, debug.rs, record.rs   debug panel figures, command words, recordings
-ui/                  shell (layer-shell | X11), views (composer, status, overlay)
+ui/                  shell (layer-shell | X11: windows and their places), pill (glass,
+                     size, buttons), composer, status, overlay, debug (the panel)
 x11.rs               the X11 windows' needs without layer-shell: click-through, above, placement
 bin/                 skydive-desktop-test (--features desktop-test): the desktop tests, tests/README.md
 ```
@@ -262,12 +263,22 @@ moment" with a bar from full), a notice, the safety check, the title
 task (✓ and its title, 4 s). Issues are macOS's titles (`issue.rs`) with a
 plain line of what to do; the technical cause goes to the log. Buttons act
 on release; a turn button that just changed ignores clicks for 400 ms.
-Views ease into changes over 160 ms (a window appearing, new words, the
-halo's look) and draw bars, glides, the shimmer and the blossom's level
-(attack 50 ms, release 250 ms) per frame. The composer's draft belongs to
-the surfaces and survives its windows; surfaces already on the shared
-output stay when a session starts. After a session the halo stays 1.5 s
-and fades over 1 s.
+Views ease into changes over 160 ms (a pill appearing, new words, the
+halo's look) and draw bars, glides and the blossom's level (attack 50 ms,
+release 250 ms) per frame; the fades and the shimmer keep still where the
+desktop asks for reduced motion. The buttons and the composer's field are
+gpui-base's: a button has a name for assistive technology and never takes
+the focus from the field. A pill is as big as its content: the view lays it
+out and says its size (`ui::pill::Fit`), and the shell gives the window that
+size, puts the status pill under the composer and tells the session both
+places. The composer so grows with its lines (up to eight). A window that
+cannot change in place (the composer taking the keyboard; on layer-shell,
+whose margin GPUI sets once, a status pill moving) is replaced by a new one
+that is on the screen before the old one goes; only a composer giving the
+keyboard back goes first, as the model may type at once. The composer's
+draft belongs to the surfaces and survives its windows. Surfaces already on
+the shared output stay when a session starts. After a session the halo
+stays 1.5 s and fades over 1 s.
 
 **Electron.** Settings page with macOS's control kinds; the sidebar
 button; SIGTERM and a 30 s wait on quit.

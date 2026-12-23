@@ -10,9 +10,12 @@
 //! while something in it moves: a glide, a countdown, a fade, the
 //! thinking shimmer, the microphone level settling.
 
+mod composer;
+mod debug;
 mod overlay;
+mod pill;
 mod shell;
-mod views;
+mod status;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,7 +28,7 @@ use crate::desktop::{Rect, Surfaces};
 use crate::state::{Dismiss, Snapshot};
 
 /// What the user did on a surface, and what the surfaces found out.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum UiAction {
     /// A typed request.
     Submit(String),
@@ -98,6 +101,8 @@ pub fn run(
     let failed = failure.clone();
     application.run(move |cx: &mut App| {
         cx.set_quit_mode(gpui::QuitMode::Explicit);
+        pill::init(cx);
+        composer::init(cx);
         let first = snapshots.borrow().clone();
         let parts = Parts {
             composer: cx.new(|_| Shown(first.clone())),
@@ -106,6 +111,7 @@ pub fn run(
         };
         cx.spawn(async move |cx| {
             let mut windows = shell::Windows::new(shell, parts.clone(), act);
+            let laid_out = windows.laid_out();
             loop {
                 let snapshot = snapshots.borrow_and_update().clone();
                 let tell = |entity: &Entity<Shown>,
@@ -135,8 +141,12 @@ pub fn run(
                     *failed.borrow_mut() = Some(err);
                     break;
                 }
-                if snapshots.changed().await.is_err() {
-                    break;
+                // A pill laid out at another size moves the windows too.
+                tokio::select! {
+                    changed = snapshots.changed() => if changed.is_err() {
+                        break;
+                    },
+                    () = laid_out.notified() => {}
                 }
             }
             cx.update(|cx| cx.quit());
