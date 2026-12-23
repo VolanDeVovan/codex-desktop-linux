@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::record::{Ending, File, HistorySession, Invalid, Item, Kind, Mutation, Task};
+use super::record::{Ending, File, HistorySession, Invalid, Item, Kind, Mutation, Task, TaskState};
 
 /// macOS keeps the history this many days.
 pub const RETENTION_DAYS: i64 = 30;
@@ -350,17 +350,36 @@ impl State {
         self.items.clear();
     }
 
-    /// `state_snapshot`: the most recent visible tasks and their files,
-    /// with the sizes of what is left out; the rest goes as restore pages.
-    fn offer(&self) -> Offered {
-        let recent: std::collections::BTreeSet<i64> = self
-            .tasks
-            .values()
-            .rev()
-            .filter(|task| !task.hidden)
-            .take(SNAPSHOT_TASKS)
+    /// The tasks of a snapshot: the ten visible ones that came up last,
+    /// what is under way first, and every open one. The server holds the
+    /// client to it: a task left out that came up later than one of the
+    /// ten ends the session ("Invalid session stream.").
+    fn recent_tasks(&self) -> std::collections::BTreeSet<i64> {
+        let mut visible: Vec<&Task> = self.tasks.values().filter(|task| !task.hidden).collect();
+        let under_way = |task: &Task| task.state == TaskState::Active && task.deactivated.is_none();
+        visible.sort_by(|a, b| {
+            under_way(b)
+                .cmp(&under_way(a))
+                .then(b.touched().total_cmp(&a.touched()))
+                .then(
+                    b.activated
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.activated.unwrap_or(0.0)),
+                )
+                .then(a.id.cmp(&b.id))
+        });
+        visible.truncate(SNAPSHOT_TASKS);
+        visible
+            .into_iter()
+            .chain(self.tasks.values().filter(|task| task.open()))
             .map(|task| task.id)
-            .collect();
+            .collect()
+    }
+
+    /// `state_snapshot`: the recent tasks and their files, with the sizes
+    /// of what is left out; the rest goes as restore pages.
+    fn offer(&self) -> Offered {
+        let recent = self.recent_tasks();
         let in_snapshot = |file: &File| {
             file.owner_task_id
                 .is_none_or(|owner| recent.contains(&owner))
@@ -411,7 +430,10 @@ impl State {
                 .filter(|file| in_snapshot(file))
                 .map(File::encode)
                 .collect::<Vec<_>>(),
-            "deferred_tasks": {
+        });
+        // The server refuses a `deferred_tasks` without any.
+        if !deferred_tasks.is_empty() {
+            snapshot["deferred_tasks"] = json!({
                 "ids": deferred_tasks.iter().map(|task| task.id).collect::<Vec<_>>(),
                 "visible_count": deferred_tasks.iter().filter(|task| !task.hidden).count(),
                 "wire_bytes": tasks.iter().map(String::len).sum::<usize>(),
@@ -419,9 +441,9 @@ impl State {
                     .iter()
                     .filter_map(|task| task.submission_id.as_deref())
                     .collect::<Vec<_>>(),
-            },
-            "deferred_files": deferred_files,
-        });
+            });
+            snapshot["deferred_files"] = json!(deferred_files);
+        }
         if let Some(id) = &self.last_update_id {
             snapshot["last_update_id"] = json!(id);
         }
@@ -805,7 +827,7 @@ pub fn reset_all(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::record::{TaskState, tests::task};
+    use super::super::record::tests::task;
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -1116,14 +1138,11 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_carries_the_ten_latest_visible_tasks_as_macos_does() {
+    fn the_snapshot_carries_ten_visible_tasks_and_the_rest_is_paged() {
         let empty = State::default().offer();
         assert_eq!(
             empty.snapshot,
-            json!({"version": 1, "revision": 0, "next_task_id": 1, "tasks": [], "files": [],
-                   "deferred_tasks": {"ids": [], "visible_count": 0, "wire_bytes": 0,
-                                      "submission_ids": []},
-                   "deferred_files": []})
+            json!({"version": 1, "revision": 0, "next_task_id": 1, "tasks": [], "files": []})
         );
 
         // Fourteen tasks; 13 and 2 hidden, 3 with a submission.
@@ -1131,6 +1150,7 @@ mod tests {
         for id in 1..=14 {
             let mut value = task(id, "done");
             value["hidden"] = json!(id == 13 || id == 2);
+            value["changed"] = json!(2e9 + id as f64);
             if id == 3 {
                 value["submission_id"] = json!("S3");
             }
@@ -1199,6 +1219,43 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["d", "a", "b", "c"]);
+    }
+
+    /// Taken up again, an old task is a recent one: by its id it would be
+    /// left out, and the server ends such a session.
+    #[test]
+    fn the_snapshot_goes_by_when_a_task_came_up_not_by_its_id() {
+        let mut state = State::default();
+        let mut add = |id: i64, kind: &str, times: Value| {
+            let mut value = task(id, kind);
+            for key in ["changed", "activated", "deactivated", "last_accessed"] {
+                value.as_object_mut().unwrap().remove(key);
+            }
+            value["created"] = json!(id as f64);
+            for (key, time) in times.as_object().unwrap() {
+                value[key] = time.clone();
+            }
+            state.tasks.insert(id, Task::decode(&value).unwrap());
+        };
+        for id in 6..=16 {
+            add(id, "done", json!({}));
+        }
+        add(1, "done", json!({"changed": 100.0}));
+        add(2, "done", json!({"activated": 90.0, "deactivated": 101.0}));
+        // Read, not taken up: that does not count.
+        add(3, "done", json!({"last_accessed": 102.0}));
+        // Open: never left out, hidden or not.
+        add(4, "queued", json!({}));
+        add(5, "queued", json!({"hidden": true}));
+        let snapshot = state.offer().snapshot;
+        let ids: Vec<i64> = snapshot["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [1, 2, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(snapshot["deferred_tasks"]["ids"], json!([8, 7, 6, 3]));
     }
 
     #[test]

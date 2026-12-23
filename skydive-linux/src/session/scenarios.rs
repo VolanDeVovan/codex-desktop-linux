@@ -1367,7 +1367,16 @@ fn ended_failure(outcome: Option<Outcome>) -> Failure {
 #[test]
 fn one_history_request_streams_every_restore_page() {
     let mut rig = Rig::with(Tuning::default(), true);
-    let revision = rig.session.memory.as_ref().unwrap().store().state.revision;
+    let update = json!({"update_id": "u1", "base_revision": 0, "next_task_id": 1,
+        "upsert_tasks": [], "delete_task_ids": [], "upsert_files": [], "delete_file_ids": [],
+        "upsert_items": [{"id": "i", "kind": "user_text", "task_ids": [], "created": 1e9,
+                          "expires_at": 1e12, "revision": 1, "text": "hello"}]});
+    assert!(
+        rig.server(json!({"type": "memory.update", "update": update}))
+            .is_none()
+    );
+    let memory = rig.session.memory.as_mut().unwrap();
+    let revision = memory.offer(false, 1e9).unwrap().revision;
     assert!(
         rig.server(
             json!({"type": "memory.history.request", "origin_revision": revision,
@@ -1375,12 +1384,12 @@ fn one_history_request_streams_every_restore_page() {
         )
         .is_none()
     );
-    // An empty memory: the left-out tasks and their files, no history.
+    // No task is left out: the first page is the history's.
     let pages: Vec<u64> = rig
         .session
         .frames
         .iter()
         .map(|frame| u64::from_be_bytes(frame[8..16].try_into().unwrap()))
         .collect();
-    assert_eq!(pages, [0, 1]);
+    assert_eq!(pages, [0]);
 }

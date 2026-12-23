@@ -7,10 +7,10 @@
 //! session (`history`, numbered); a session that lost its connection offers
 //! the same history session with `resume` and the last item it holds of it
 //! (`last_item_sequence`). Either offers the task state as macOS does: the
-//! snapshot (`state_snapshot`) holds the ten most recent visible tasks and
-//! their files, and the sizes of the rest; the rest comes as restore pages
-//! when the server asks (`memory.history.request`): page 0 the tasks left
-//! out, page 1 their files, then the whole history, newest first, every
+//! snapshot (`state_snapshot`) holds the ten visible tasks that came up last,
+//! the open ones and their files, and the sizes of the rest; the rest comes
+//! as restore pages when the server asks (`memory.history.request`): the
+//! tasks left out, their files, then the whole history, newest first, every
 //! page sent at once from the one asked for. Attachment bytes go both ways
 //! by `memory.attachment.*`.
 //!
@@ -168,8 +168,10 @@ impl Conversation {
             state: offered.snapshot,
             revision: offered.revision,
         };
-        self.pages = vec![array(&offered.tasks), array(&offered.files)];
-        self.pages.extend(history_pages(&offered.items));
+        self.pages = [&offered.tasks, &offered.files, &offered.items]
+            .into_iter()
+            .flat_map(|records| restore_pages(records))
+            .collect();
         self.offer = Some(offer.clone());
         Ok(offer)
     }
@@ -408,13 +410,14 @@ fn array<S: AsRef<str>>(records: &[S]) -> Vec<u8> {
     bytes
 }
 
-/// The history pages: items in order, as many as fit [`PAGE_LIMIT`] bytes
-/// to a page (one larger item is a page of its own).
-fn history_pages(items: &[String]) -> Vec<Vec<u8>> {
+/// The restore pages of one kind of record, in order, as many as fit
+/// [`PAGE_LIMIT`] bytes to a page (one larger is a page of its own). None
+/// without records.
+fn restore_pages(records: &[String]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     let mut page: Vec<&str> = Vec::new();
     let mut size = 2;
-    for item in items {
+    for item in records {
         if !page.is_empty() && size + 1 + item.len() > PAGE_LIMIT {
             pages.push(array(&page));
             page.clear();
@@ -647,18 +650,18 @@ mod tests {
 
     #[test]
     fn history_pages_hold_whole_items_up_to_the_limit() {
-        let pages = history_pages(&items(5, PAGE_LIMIT / 3));
+        let pages = restore_pages(&items(5, PAGE_LIMIT / 3));
         let pages: Vec<Vec<String>> = pages.iter().map(|page| ids(page)).collect();
         assert_eq!(pages, [vec!["i0", "i1"], vec!["i2", "i3"], vec!["i4"]]);
-        for page in history_pages(&items(9, 1000)) {
+        for page in restore_pages(&items(9, 1000)) {
             assert!(page.len() <= PAGE_LIMIT);
         }
-        let huge = history_pages(&items(2, PAGE_LIMIT));
+        let huge = restore_pages(&items(2, PAGE_LIMIT));
         assert_eq!(
             (ids(&huge[0]), ids(&huge[1])),
             (vec!["i0".into()], vec!["i1".into()])
         );
-        assert!(history_pages(&[]).is_empty());
+        assert!(restore_pages(&[]).is_empty());
     }
 
     /// Reassemble a stream of binary frames into its pages.
@@ -692,7 +695,13 @@ mod tests {
     fn one_request_streams_every_page_from_the_one_asked() {
         let (mut conversation, root) = conversation("pages");
         // Eleven visible tasks: the oldest is left out, with its file.
-        let tasks: Vec<Value> = (1..=11).map(|id| task(id, "done")).collect();
+        let tasks: Vec<Value> = (1..=11)
+            .map(|id| {
+                let mut task = task(id, "done");
+                task["changed"] = json!(2e9 + id as f64);
+                task
+            })
+            .collect();
         let mut value = edit("u1", 0, json!(tasks));
         value["next_task_id"] = json!(12);
         value["upsert_files"] = json!([{"id": "f", "ciphertext": "c", "revision": 1,

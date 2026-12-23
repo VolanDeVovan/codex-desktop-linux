@@ -213,16 +213,21 @@ offer, so its DTLS certificate is the one the answer names. No
 directory per account under `$XDG_STATE_HOME/codex-skydive-linux/memory/`.
 Every session offers `history` (a new numbered history session, or the
 same one with `resume` and `last_item_sequence`) and a `state_snapshot` as
-macOS's: the ten latest visible tasks (by id) with their files and the
-shared ones; the other visible tasks, their files and every item are
-counted (`deferred_tasks` with ids, `visible_count`, `wire_bytes`,
-`submission_ids`; `deferred_files` per task; `remaining_items`) and served
-as restore pages. Page 0 is the deferred tasks, page 1 their files, pages
-2 on the items newest first (`created DESC, id ASC`), each page a JSON
-array of whole records up to 256 KiB. One `memory.history.request` streams
-every page from the one it asks for to the last, as gzip frames
-(`gzip-binary-v1`) or JSON chunks. `session.created` must echo the history
-and the revision. A
+macOS's: the ten visible tasks that came up last (the latest of `created`,
+`changed`, `activated` and `deactivated`; not `last_accessed`, not the id)
+and every open one, with their files and the shared ones. The server checks
+it once the pages come: a task left out that came up later than one of the
+ten is "Invalid session stream." and the end of the session. The other
+tasks, their files and every item are counted (`deferred_tasks` with ids,
+`visible_count`, `wire_bytes`, `submission_ids`; `deferred_files` per task;
+`remaining_items`) and served as restore pages: the deferred tasks, their files, then the items newest
+first (`created DESC, id ASC`), each page a JSON array of whole records of
+one kind up to 256 KiB, and no page for a kind without any. With no task
+left out there is no `deferred_tasks` (the server refuses an empty one).
+One `memory.history.request` streams every page from the one it asks for to
+the last, as gzip frames (`gzip-binary-v1`) or JSON chunks (its
+`max_bytes`, 128 MiB of history, is far past what 30 days hold).
+`session.created` must echo the history and the revision. A
 `memory.update` (whole or chunked) is applied as macOS applies it (a retry
 of the last update id with the same digest is answered again, a different
 one is `storage_failure`; a base other than the current revision is
