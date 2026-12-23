@@ -1301,7 +1301,7 @@ fn a_held_session_keeps_the_answer_until_the_request_and_uses_it() {
         .as_ref()
         .unwrap()
         .store()
-        .history(&offer, false, 0);
+        .history(&offer, false);
     assert!(
         rig.server(json!({"type": "session.created", "session": {"id": "S",
             "history": history.encode(), "state_revision": revision}}))

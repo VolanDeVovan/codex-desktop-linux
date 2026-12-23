@@ -67,7 +67,9 @@ input/               trait Input (output points), ei, wlr, typing, keymap
 hands/               physical execution: moves, clicks, keys, text, scroll, review;
   witness.rs         the cursor and seat witnesses of the user's hand; idle.rs the idle notifier
 ink/                 the ink engine: decode, per-tool state, playback, canvas, drawings
-memory/              the server's memory: records, the store (state file + journal), offer, edits, pages, attachments
+memory/              the server's memory: records, the store (state file + journal,
+                     attachments), the snapshot a session offers and its restore pages,
+                     the exchange
 server/              the server: Service (the seam the desktop test answers), auth (codex
                      app-server credentials), transport (offer, POST realtime/sd, error classes,
                      tbo/primary), wire (every data channel event, both ways)

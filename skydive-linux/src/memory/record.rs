@@ -205,15 +205,6 @@ impl Task {
         self.state != TaskState::Done
     }
 
-    /// When it last came up: the latest of its times but `last_accessed`,
-    /// as macOS and the server judge it.
-    pub fn touched(&self) -> f64 {
-        [self.changed, self.activated, self.deactivated]
-            .into_iter()
-            .flatten()
-            .fold(self.created, f64::max)
-    }
-
     /// End an open task, field for field as macOS does.
     pub fn end(&mut self, why: Ending, now: f64) {
         if self.state == TaskState::Active {

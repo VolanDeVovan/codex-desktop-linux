@@ -6,22 +6,20 @@
 //! answers `memory.updated`. Every fresh session offers a new history
 //! session (`history`, numbered); a session that lost its connection offers
 //! the same history session with `resume` and the last item it holds of it
-//! (`last_item_sequence`). Either offers the task state as macOS does: the
-//! snapshot (`state_snapshot`) holds the ten visible tasks that came up last,
-//! the open ones and their files, and the sizes of the rest; the rest comes
-//! as restore pages when the server asks (`memory.history.request`): the
-//! tasks left out, their files, then the whole history, newest first, every
-//! page sent at once from the one asked for. Attachment bytes go both ways
-//! by `memory.attachment.*`.
+//! (`last_item_sequence`). Either offers the task state as a snapshot, with
+//! the rest in restore pages when the server asks for them
+//! (`memory.history.request`). Attachment bytes go both ways by
+//! `memory.attachment.*`.
 //!
-//! [`record`] holds the records, [`store`] the disk, and [`Conversation`]
-//! one session's side of the exchange.
+//! [`record`] holds the records, [`store`] the disk, [`snapshot`] what of
+//! the state is offered and how, and [`Conversation`] one session's side of
+//! the exchange.
 
 pub mod record;
+pub mod snapshot;
 pub mod store;
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -30,14 +28,13 @@ use serde_json::Value;
 
 pub use record::Ending;
 use record::{HistorySession, Invalid, Mutation};
-pub use store::{Applied, Current, Offered, Store};
+pub use snapshot::PageChunk;
+use snapshot::Snapshot;
+pub use store::{Applied, Current, Store};
 
 /// The largest memory update macOS assembles from chunks, and the largest
 /// set of attachment bytes it takes for one.
 const LONGEST_UPDATE: usize = 32 << 20;
-/// A restore page's largest body ("History item exceeds the maximum
-/// restore page size."), before compression.
-pub const PAGE_LIMIT: usize = 0x40000;
 /// The bytes of one chunk of a page or an attachment.
 pub const CHUNK: usize = 32 << 10;
 /// The binary page stream macOS speaks.
@@ -72,32 +69,6 @@ pub struct Offer {
     /// `state_snapshot`.
     pub state: Value,
     pub revision: i64,
-}
-
-/// One chunk of a restore page.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PageChunk {
-    pub origin_revision: i64,
-    pub page_index: i64,
-    pub chunk_index: usize,
-    pub chunk_count: usize,
-    pub data: Vec<u8>,
-    /// Sent as a binary frame of the gzip stream, not as JSON.
-    pub binary: bool,
-}
-
-impl PageChunk {
-    /// The binary frame: a big-endian header (u64 origin revision, u64
-    /// page, u32 chunk, u32 chunks) and the chunk's bytes.
-    pub fn frame(&self) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(24 + self.data.len());
-        frame.extend((self.origin_revision as u64).to_be_bytes());
-        frame.extend((self.page_index as u64).to_be_bytes());
-        frame.extend((self.chunk_index as u32).to_be_bytes());
-        frame.extend((self.chunk_count as u32).to_be_bytes());
-        frame.extend(&self.data);
-        frame
-    }
 }
 
 /// Why the server's `session.created` does not continue what was offered.
@@ -162,16 +133,14 @@ impl Conversation {
             (true, None) => anyhow::bail!("no history session to resume"),
             (false, _) => self.store.begin(now)?,
         };
-        let offered = self.store.offer(now);
+        self.store.prune(now);
+        let Snapshot { value, pages } = Snapshot::of(&self.store.state);
         let offer = Offer {
-            history: self.store.history(&current, resume, offered.items.len()),
-            state: offered.snapshot,
-            revision: offered.revision,
+            history: self.store.history(&current, resume),
+            state: value,
+            revision: self.store.state.revision,
         };
-        self.pages = [&offered.tasks, &offered.files, &offered.items]
-            .into_iter()
-            .flat_map(|records| restore_pages(records))
-            .collect();
+        self.pages = pages;
         self.offer = Some(offer.clone());
         Ok(offer)
     }
@@ -309,25 +278,13 @@ impl Conversation {
             )));
         }
         let binary = stream == Some(GZIP_STREAM);
-        let mut chunks = Vec::new();
-        for (page, body) in self.pages.iter().enumerate().skip(page_index as usize) {
-            let bytes = if binary { gzip(body) } else { body.clone() };
-            let count = bytes.len().div_ceil(CHUNK);
-            chunks.extend(
-                bytes
-                    .chunks(CHUNK)
-                    .enumerate()
-                    .map(|(index, data)| PageChunk {
-                        origin_revision,
-                        page_index: page as i64,
-                        chunk_index: index,
-                        chunk_count: count,
-                        data: data.to_vec(),
-                        binary,
-                    }),
-            );
-        }
-        Ok(chunks)
+        Ok(self
+            .pages
+            .iter()
+            .enumerate()
+            .skip(page_index as usize)
+            .flat_map(|(page, body)| PageChunk::split(origin_revision, page, body, binary))
+            .collect())
     }
 
     /// The bytes of an attachment the server asks for, if kept here.
@@ -395,47 +352,6 @@ impl Conversation {
     pub fn attachment_unavailable(&mut self, transfer_id: &str) {
         self.transfers.remove(transfer_id);
     }
-}
-
-/// A JSON array of records already in JSON.
-fn array<S: AsRef<str>>(records: &[S]) -> Vec<u8> {
-    let mut bytes = vec![b'['];
-    for (index, record) in records.iter().enumerate() {
-        if index > 0 {
-            bytes.push(b',');
-        }
-        bytes.extend(record.as_ref().as_bytes());
-    }
-    bytes.push(b']');
-    bytes
-}
-
-/// The restore pages of one kind of record, in order, as many as fit
-/// [`PAGE_LIMIT`] bytes to a page (one larger is a page of its own). None
-/// without records.
-fn restore_pages(records: &[String]) -> Vec<Vec<u8>> {
-    let mut pages = Vec::new();
-    let mut page: Vec<&str> = Vec::new();
-    let mut size = 2;
-    for item in records {
-        if !page.is_empty() && size + 1 + item.len() > PAGE_LIMIT {
-            pages.push(array(&page));
-            page.clear();
-            size = 2;
-        }
-        size += item.len() + usize::from(!page.is_empty());
-        page.push(item);
-    }
-    if !page.is_empty() {
-        pages.push(array(&page));
-    }
-    pages
-}
-
-fn gzip(bytes: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(bytes).expect("writing to memory");
-    encoder.finish().expect("writing to memory")
 }
 
 /// Base64 of a chunk, as the JSON events carry it.
@@ -625,43 +541,6 @@ mod tests {
         assert!(other.update(chunk("u8", 1, b)).is_err());
         std::fs::remove_dir_all(root).unwrap();
         let _ = std::fs::remove_dir_all(other_root);
-    }
-
-    fn items(count: usize, size: usize) -> Vec<String> {
-        (0..count)
-            .map(|n| {
-                json!({"id": format!("i{n}"), "kind": "assistant_text", "task_ids": [],
-                       "created": 1.0, "expires_at": 2.0, "revision": 1,
-                       "text": "y".repeat(size)})
-                .to_string()
-            })
-            .collect()
-    }
-
-    fn ids(page: &[u8]) -> Vec<String> {
-        serde_json::from_slice::<Value>(page)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["id"].as_str().unwrap().to_string())
-            .collect()
-    }
-
-    #[test]
-    fn history_pages_hold_whole_items_up_to_the_limit() {
-        let pages = restore_pages(&items(5, PAGE_LIMIT / 3));
-        let pages: Vec<Vec<String>> = pages.iter().map(|page| ids(page)).collect();
-        assert_eq!(pages, [vec!["i0", "i1"], vec!["i2", "i3"], vec!["i4"]]);
-        for page in restore_pages(&items(9, 1000)) {
-            assert!(page.len() <= PAGE_LIMIT);
-        }
-        let huge = restore_pages(&items(2, PAGE_LIMIT));
-        assert_eq!(
-            (ids(&huge[0]), ids(&huge[1])),
-            (vec!["i0".into()], vec!["i1".into()])
-        );
-        assert!(restore_pages(&[]).is_empty());
     }
 
     /// Reassemble a stream of binary frames into its pages.
