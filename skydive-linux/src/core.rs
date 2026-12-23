@@ -29,6 +29,7 @@ use crate::desktop::shortcuts::{self, Desk, Shortcut};
 use crate::desktop::{Bus, Rect, Route, Surfaces, Survey, survey};
 use crate::issue;
 use crate::media;
+use crate::memory::Ending;
 use crate::server::Backend;
 use crate::session::{Outcome, Post, Session, SessionEvent, Start};
 use crate::sockets::{self, FromChatGpt, Request, Seat};
@@ -976,10 +977,16 @@ impl Core {
         }
     }
 
-    /// The session is over: drop it, which closes everything it had open,
-    /// and show how it went. The next one is held ready shortly after.
+    /// The session is over: end it, and show how it went. The next one is
+    /// held ready shortly after.
     fn ended(&mut self, outcome: Outcome) {
-        self.session = None;
+        if let Some(session) = self.session.take() {
+            session.end(if self.leaving {
+                Ending::AppQuit
+            } else {
+                Ending::Paused
+            });
+        }
         self.hold_at = Some(Instant::now() + HOLD_AFTER);
         let state = &mut self.state;
         state.phase = Phase::Idle;

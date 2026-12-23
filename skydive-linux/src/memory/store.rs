@@ -14,6 +14,10 @@
 //! under `attachments/`, written atomically. A state file that cannot be
 //! read is put aside and the store starts empty: the server takes whatever
 //! state the client offers.
+//!
+//! A task lives no longer than its session: the server takes up any open
+//! task it is offered, so [`Store::end`] ends them with the session, and
+//! [`Store::begin`] those of a session that never ended.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -22,7 +26,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::record::{File, HistorySession, Invalid, Item, Kind, Mutation, Task, TaskState};
+use super::record::{Ending, File, HistorySession, Invalid, Item, Kind, Mutation, Task};
 
 /// macOS keeps the history this many days.
 pub const RETENTION_DAYS: i64 = 30;
@@ -279,9 +283,7 @@ impl State {
         let mut kept: std::collections::BTreeSet<i64> = self
             .tasks
             .values()
-            .filter(|task| {
-                task.state != TaskState::Done || task.last_accessed.unwrap_or(task.created) > cutoff
-            })
+            .filter(|task| task.open() || task.last_accessed.unwrap_or(task.created) > cutoff)
             .map(|task| task.id)
             .collect();
         for file in self.files.values() {
@@ -330,43 +332,22 @@ impl State {
         self.drop_tasks_but(&kept) || items != self.items.len()
     }
 
-    /// Put the tasks still under way aside, as macOS does when it quits
-    /// or comes back after a crash: queued, with the reason the model
-    /// reads, so that a new session does not take them up by itself.
-    /// Whether any was.
-    fn pause_unfinished(&mut self, reason: &str, now: f64) -> bool {
-        let mut paused = false;
-        for task in self.tasks.values_mut() {
-            if task.state == TaskState::Active {
-                task.state = TaskState::Queued;
-                task.changed = Some(now);
-                task.deactivated = Some(now);
-                task.reason = Some(reason.to_string());
-                paused = true;
-            }
+    /// End every open task. Whether there was any.
+    fn end_open_tasks(&mut self, why: Ending, now: f64) -> bool {
+        let mut ended = false;
+        for task in self.tasks.values_mut().filter(|task| task.open()) {
+            task.end(why, now);
+            ended = true;
         }
-        paused
+        ended
     }
 
-    /// "Reset Skydive's memory": shared notes, completed tasks and the
-    /// session history go; unfinished tasks, their notes and the items
-    /// those still cite stay.
+    /// "Reset Skydive's memory": tasks, notes and history go. The revision
+    /// and the task ids count on, so that none is used twice.
     fn reset(&mut self) {
-        self.files.retain(|_, file| file.owner_task_id.is_some());
-        self.tasks.retain(|_, task| task.state != TaskState::Done);
-        let kept: std::collections::BTreeSet<i64> = self.tasks.keys().copied().collect();
-        self.drop_tasks_but(&kept);
-        let cited: std::collections::BTreeSet<&str> = self
-            .files
-            .values()
-            .flat_map(|file| file.referenced_item_ids.iter().map(String::as_str))
-            .chain(
-                self.tasks
-                    .values()
-                    .filter_map(|task| task.origin_item_id.as_deref()),
-            )
-            .collect();
-        self.items.retain(|id, _| cited.contains(id.as_str()));
+        self.tasks.clear();
+        self.files.clear();
+        self.items.clear();
     }
 
     /// `state_snapshot`: the most recent visible tasks and their files,
@@ -454,28 +435,6 @@ impl State {
             tasks,
             files: owners.into_values().rev().flatten().collect(),
             items: items.iter().map(|item| item.encode().to_string()).collect(),
-        }
-    }
-}
-
-/// Why the tasks still under way are paused, in macOS's words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pause {
-    /// The session ended with a task under way.
-    Quit,
-    /// A fresh session finds a task under way: the last one never ended.
-    Crashed,
-}
-
-impl Pause {
-    fn reason(self) -> &'static str {
-        match self {
-            Pause::Quit => {
-                "This task was automatically paused because the user quit the app. Resume this task on user request."
-            }
-            Pause::Crashed => {
-                "This task was automatically paused because the app crashed. Resume this task on user request."
-            }
         }
     }
 }
@@ -690,22 +649,35 @@ impl Store {
     }
 
     /// The history session of a fresh session: the next number, a new id.
-    /// Kept before it is offered, so that a number is never used twice.
-    pub fn begin(&mut self) -> Result<Current> {
+    /// Kept before it is offered, so that a number is never used twice. A
+    /// task still open was left by a session that never ended.
+    pub fn begin(&mut self, now: f64) -> Result<Current> {
         let current = Current {
             id: uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase(),
             number: self.number + 1,
             window: None,
         };
+        let state = self.state.clone();
         let (number, previous) = (self.number, self.current.take());
+        self.state.end_open_tasks(Ending::UnexpectedExit, now);
         self.number = current.number;
         self.current = Some(current.clone());
         if let Err(err) = self.save() {
+            self.state = state;
             self.number = number;
             self.current = previous;
             return Err(err);
         }
         Ok(current)
+    }
+
+    /// The session is over for good, and its open tasks with it. Where
+    /// that cannot be written, the next [`Store::begin`] ends them.
+    pub fn end(&mut self, why: Ending, now: f64) -> Result<()> {
+        if self.state.end_open_tasks(why, now) {
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// The server named the window the session writes in.
@@ -760,14 +732,6 @@ impl Store {
             self.forget_unused_attachments();
         }
         self.state.offer()
-    }
-
-    /// The tasks still under way are paused (see [`Pause`]), on the disk.
-    pub fn pause_unfinished(&mut self, why: Pause, now: f64) -> Result<()> {
-        if !self.state.pause_unfinished(why.reason(), now) {
-            return Ok(());
-        }
-        self.save()
     }
 
     /// "Reset Skydive's memory".
@@ -831,7 +795,7 @@ pub fn reset_all(root: &Path) -> Result<()> {
         return Ok(());
     };
     for entry in entries.flatten() {
-        if entry.path().join("memory.json").exists() {
+        if entry.path().is_dir() {
             let name = entry.file_name().to_string_lossy().into_owned();
             Store::open(root, &name).reset()?;
         }
@@ -841,7 +805,7 @@ pub fn reset_all(root: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::record::tests::task;
+    use super::super::record::{TaskState, tests::task};
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -939,7 +903,7 @@ mod tests {
     fn edits_go_to_the_journal_and_a_torn_line_is_dropped() {
         let root = scratch("journal");
         let mut store = Store::open(&root, "a");
-        store.begin().unwrap();
+        store.begin(1e9).unwrap();
         for (n, update) in ["u1", "u2"].iter().enumerate() {
             let edit = mutation(
                 update,
@@ -1059,8 +1023,8 @@ mod tests {
     fn history_sessions_count_up_and_resume_from_the_last_item() {
         let root = scratch("history");
         let mut store = Store::open(&root, "a");
-        let first = store.begin().unwrap();
-        let second = store.begin().unwrap();
+        let first = store.begin(1e9).unwrap();
+        let second = store.begin(1e9).unwrap();
         assert_eq!((first.number, second.number), (1, 2));
         assert_ne!(first.id, second.id);
         assert_eq!(second.id, second.id.to_uppercase());
@@ -1132,36 +1096,23 @@ mod tests {
     }
 
     #[test]
-    fn reset_keeps_unfinished_tasks_and_what_they_cite() {
-        let mut state = State::default();
-        for (id, kind) in [(1, "done"), (2, "active")] {
-            let task = Task::decode(&task(id, kind)).unwrap();
-            state.tasks.insert(task.id, task);
-        }
-        state.tasks.get_mut(&2).unwrap().origin_item_id = Some("origin".into());
-        for value in [
-            json!({"id": "shared", "ciphertext": "c", "revision": 1, "referenced_task_ids": []}),
-            json!({"id": "mine", "ciphertext": "c", "revision": 1, "owner_task_id": 2,
-                   "referenced_task_ids": [], "referenced_item_ids": ["cited"]}),
-            json!({"id": "theirs", "ciphertext": "c", "revision": 1, "owner_task_id": 1,
-                   "referenced_task_ids": []}),
-        ] {
-            let file = File::decode(&value).unwrap();
-            state.files.insert(file.id.clone(), file);
-        }
-        for id in ["origin", "cited", "chatter"] {
-            let item = Item::decode(&item(id, "user_text", 1.0, 2.0)).unwrap();
-            state.items.insert(item.id.clone(), item);
-        }
-        state.revision = 7;
-        state.reset();
-        assert_eq!(state.tasks.keys().copied().collect::<Vec<_>>(), [2]);
-        assert_eq!(state.files.keys().cloned().collect::<Vec<_>>(), ["mine"]);
-        assert_eq!(
-            state.items.keys().cloned().collect::<Vec<_>>(),
-            ["cited", "origin"]
+    fn a_reset_forgets_everything_but_the_counters() {
+        let root = scratch("reset");
+        let mut store = Store::open(&root, "a");
+        let edit = mutation(
+            "u1",
+            0,
+            json!({"next_task_id": 3, "upsert_tasks": [task(1, "done"), task(2, "queued")],
+                   "upsert_files": [{"id": "shared", "ciphertext": "c", "revision": 1,
+                                     "referenced_task_ids": []}],
+                   "upsert_items": [item("i", "user_text", 1.0, 1e12)]}),
         );
-        assert_eq!(state.revision, 7);
+        assert_eq!(store.apply(&edit), Applied::Committed(1));
+        reset_all(&root).unwrap();
+        let state = Store::open(&root, "a").state;
+        assert!(state.tasks.is_empty() && state.files.is_empty() && state.items.is_empty());
+        assert_eq!((state.revision, state.next_task_id), (1, 3));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

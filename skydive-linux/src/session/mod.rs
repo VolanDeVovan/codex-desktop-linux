@@ -65,7 +65,7 @@ use crate::hands::{FromHands, Hands, Pace, Setup, ToHands};
 use crate::issue::{Issue, Kind};
 use crate::media::capture::{self, CursorImage};
 use crate::media::{self, Media, MediaEvent, NoMedia, Part};
-use crate::memory::{self, Conversation, NotRestored};
+use crate::memory::{self, Conversation, Ending, NotRestored};
 use crate::picture::{Display, Picture};
 use crate::server::Service;
 use crate::server::auth::{Credentials, Unavailable};
@@ -429,16 +429,6 @@ fn ends_session(code: &str, kind: Option<&str>) -> bool {
                 | "service_unavailable_error"
                 | "usage_check_failed"
         )
-}
-
-impl Drop for Session {
-    /// Over for good (a lost connection resumes in the same session): a
-    /// task still under way waits for the user, as when macOS quits.
-    fn drop(&mut self) {
-        if let Some(memory) = &mut self.memory {
-            memory.ended(memory::now());
-        }
-    }
 }
 
 /// A session starts to show: what the last one left goes.
@@ -2290,6 +2280,14 @@ impl Session {
                 }
             }
             Err(invalid) => eprintln!("skydive: memory: {invalid}"),
+        }
+    }
+
+    /// The session is over for good: close everything it has open, and its
+    /// tasks.
+    pub fn end(self, why: Ending) {
+        if let Some(memory) = self.memory {
+            memory.end(why, memory::now());
         }
     }
 

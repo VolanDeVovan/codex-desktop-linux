@@ -250,9 +250,9 @@ sidebar button's **Skydive settings** and `codex-skydive-linux settings`.
   whether Skydive's own pills are in its picture) is worked out at the
   start of every session and sent along; it is not kept here.
 - **Mouse speed**, **Open with voice**, **Start with ChatGPT**.
-- **Memory → Reset Skydive's memory → Reset**: deletes the shared notes,
-  completed tasks and session history after asking, as macOS does. It is
-  refused while a session runs.
+- **Memory → Reset Skydive's memory → Reset**: deletes Skydive's notes,
+  tasks and session history after asking. It is refused while a session
+  runs.
 - **Screen sharing → Screen sharing choice → Forget**.
 
 The settings live in `~/.config/codex-skydive-linux/settings.json`.

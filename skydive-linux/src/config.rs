@@ -15,8 +15,9 @@ pub const APP_ID: &str = "io.github.volandevovan.CodexSkydiveLinux";
 /// The name of the helper's own directories; ChatGPT Community reads the
 /// settings there.
 const DIR_NAME: &str = "codex-skydive-linux";
-/// What "Reset Skydive's memory" does, in macOS's words.
-const RESET_MEMORY: &str = "This permanently deletes shared notes, completed tasks, and session history for this account on this computer. Unfinished tasks and items still in use are kept.";
+/// What "Reset Skydive's memory" does.
+const RESET_MEMORY: &str =
+    "This permanently deletes Skydive's notes, tasks and session history on this computer.";
 /// The server's limit for custom instructions.
 pub const INSTRUCTIONS_LIMIT: usize = 32_768;
 

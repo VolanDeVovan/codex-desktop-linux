@@ -158,6 +158,27 @@ pub enum TaskState {
     Done,
 }
 
+/// Why this client ended a task the server had not: macOS's reasons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// Its session stopped.
+    Paused,
+    /// Skydive quit.
+    AppQuit,
+    /// Its session never ended: Skydive crashed or was killed.
+    UnexpectedExit,
+}
+
+impl Ending {
+    fn reason(self) -> &'static str {
+        match self {
+            Ending::Paused => "paused",
+            Ending::AppQuit => "appQuit",
+            Ending::UnexpectedExit => "unexpectedExit",
+        }
+    }
+}
+
 /// `TaskStateTask`. Times are the server's seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
@@ -178,6 +199,23 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether the server still has work to do on it: it works on active
+    /// tasks and takes up queued ones by itself.
+    pub fn open(&self) -> bool {
+        self.state != TaskState::Done
+    }
+
+    /// End an open task, field for field as macOS does.
+    pub fn end(&mut self, why: Ending, now: f64) {
+        if self.state == TaskState::Active {
+            self.deactivated = Some(now);
+        }
+        self.state = TaskState::Done;
+        self.hidden = false;
+        self.changed = Some(now);
+        self.reason = Some(why.reason().to_string());
+    }
+
     pub fn decode(value: &Value) -> Result<Self, Invalid> {
         let fields = Fields::of(value, "task")?;
         Ok(Self {

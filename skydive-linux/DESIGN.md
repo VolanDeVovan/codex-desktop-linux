@@ -230,12 +230,18 @@ one is `storage_failure`; a base other than the current revision is
 folded into `memory.json` (temporary file, fsync, rename) when the store
 opens, when a session begins and past 8 MiB; a line a crash cut short was
 never answered and is dropped. Items and tasks older than 30 days are
-pruned as macOS's SQL prunes them, at each offer. A task still active
-when the session ends, or found active by a fresh session (the helper
-died), is queued with macOS's reason ("automatically paused because the
-user quit the app" / "the app crashed. Resume this task on user
-request."), so that the next session does not take it up by itself. A
-dropped transport or
+pruned as macOS's SQL prunes them, at each offer.
+
+A task lives no longer than its session, as on macOS. The server works
+through every open task it is offered, `queued` as well as `active`, so
+one left open would be taken up in a later session when that session's own
+task is done. `Session::end` therefore makes every open task `done`, with
+the reason `paused`, or `appQuit` when Skydive quits; a fresh session makes
+those of one that never ended (a crash) `done` with `unexpectedExit`, in
+the same write that begins it. The server still sees them, with their
+reason, and the user can ask for one again.
+
+A dropped transport or
 `task_state_conflict`, or the server closing the session as
 `server_closed` or `expired`, resumes up to three times (1, 2, 4 s) by the
 one path; a resume the server refuses is "Couldn’t restore the
